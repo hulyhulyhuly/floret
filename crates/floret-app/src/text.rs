@@ -66,6 +66,47 @@ app_text_catalog! {
     ActionFailed => "Something went wrong: {error}", "發生錯誤：{error}", "出现错误：{error}";
     SettingsSaveFailed => "Couldn't save settings: {error}", "無法儲存設定：{error}", "无法保存设置：{error}";
     HotkeyUnavailable => "Shortcut {shortcut} is unavailable: {error}", "快捷鍵 {shortcut} 無法使用：{error}", "快捷键 {shortcut} 不可用：{error}";
+    LaunchAtLoginFailed => "Couldn't change Launch at Login: {error}", "無法變更登入時自動啟動：{error}", "无法更改开机自动启动：{error}";
+    MigrateDataDone => "Notes now live in {path}", "筆記已移至 {path}", "笔记已移至 {path}";
+    MigrateDataFailed => "Couldn't move the data folder: {error}", "無法移動資料目錄：{error}", "无法移动数据文件夹：{error}";
+    CleanImagesFailed => "Couldn't clean images: {error}", "無法清除圖片：{error}", "无法清理图片：{error}";
+
+    // Tiles and quick notes.
+    PinToDesktop => "Pin to Desktop", "釘選到桌面", "固定到桌面";
+    OpenInMainWindow => "Open in Main Window", "在主視窗中開啟", "在主窗口中打开";
+    EditInPlace => "Edit Here (double-click)", "在此編輯（按兩下）", "在此编辑（双击）";
+    DoneEditing => "Done (Esc)", "完成（Esc）", "完成（Esc）";
+    SaveAndClose => "Save & Close", "儲存並關閉", "保存并关闭";
+    EmptyNote => "Empty note", "空白筆記", "空白笔记";
+
+    // Settings.
+    LanguageHint => "“System Default” follows your OS language.", "「跟隨系統」會使用作業系統的語言。", "“跟随系统”会使用操作系统的语言。";
+    LaunchAtLoginHint => "Starts quietly in the tray and reopens your desktop tiles.", "登入後在系統匣中安靜啟動，並重新開啟桌面磁貼。", "登录后在托盘中静默启动，并重新打开桌面磁贴。";
+    CloseToTrayHint => "Keep Floret running in the tray after closing the main window.", "關閉主視窗後，Floret 仍在系統匣中執行。", "关闭主窗口后，Floret 仍在托盘中运行。";
+    NoTrayHint => "No system tray is available on this desktop.", "此桌面環境沒有可用的系統匣。", "此桌面环境没有可用的托盘。";
+    TileOpacityHint => "Text stays fully opaque; only the paper becomes translucent.", "文字維持不透明，只有紙張背景會變得半透明。", "文字保持不透明，只有纸张背景会变得半透明。";
+    TileLayersUnavailable => "This desktop can't keep tiles above or below other windows.", "此桌面環境無法讓磁貼保持在其他視窗上方或下方。", "此桌面环境无法让磁贴保持在其他窗口上方或下方。";
+    ShortcutsHint => "System-wide shortcuts work even when Floret is in the background.", "全域快捷鍵在 Floret 位於背景時也能使用。", "全局快捷键在 Floret 位于后台时也能使用。";
+    ShortcutsUnavailable => "Global shortcuts are unavailable on this system; changes are saved for later.", "此系統無法使用全域快捷鍵；變更會先保存起來。", "此系统无法使用全局快捷键；更改会先保存下来。";
+    ShortcutRecord => "Record", "錄製", "录制";
+    ShortcutClear => "Disable", "停用", "停用";
+    ShortcutSaved => "Shortcut saved", "快捷鍵已儲存", "快捷键已保存";
+    ShortcutNeedsModifier => "Add Ctrl, Alt, Shift or Cmd/Win to the key.", "請搭配 Ctrl、Alt、Shift 或 Cmd/Win 鍵。", "请搭配 Ctrl、Alt、Shift 或 Cmd/Win 键。";
+    ShortcutUnsupportedKey => "This key can't be used in a global shortcut.", "此按鍵無法用於全域快捷鍵。", "此按键无法用于全局快捷键。";
+    ShortcutInUse => "Already used by “{action}”.", "已被「{action}」使用。", "已被“{action}”使用。";
+    ShortcutRejected => "Couldn't use this shortcut: {error}", "無法使用此快捷鍵：{error}", "无法使用此快捷键：{error}";
+    DataDirectoryHint => "Notes are plain .md files; images and metadata sit beside them.", "筆記是純 .md 檔案，圖片與中繼資料存放在旁邊。", "笔记是纯 .md 文件，图片和元数据存放在旁边。";
+    MigrateDataDirectory => "Move Data Folder", "移動資料目錄", "移动数据文件夹";
+    ChooseFolder => "Choose Folder…", "選擇資料夾…", "选择文件夹…";
+    CleanNow => "Clean Up", "立即清除", "立即清理";
+    MigrateDataHint => "Copies everything into an empty folder and switches to it. The old folder is kept.", "將所有資料複製到空的資料夾並切換過去，舊資料夾會保留。", "将所有数据复制到空文件夹并切换过去，旧文件夹会保留。";
+    CleanUnusedImagesHint => "Moves images that no note uses to the trash.", "將沒有任何筆記使用的圖片移至垃圾桶。", "将没有任何笔记使用的图片移至回收站。";
+
+    // About.
+    AboutTagline => "Lightweight local-first Markdown notes & desktop tiles", "輕巧、本機優先的 Markdown 筆記與桌面磁貼", "轻巧、本地优先的 Markdown 笔记与桌面磁贴";
+    AboutAcknowledgements => "Acknowledgements", "致謝", "致谢";
+    AboutFloralCredit => "Floret's look and feel is inspired by Floral Notepaper by Achilng, released under the MIT License.", "Floret 的外觀與操作靈感來自 Achilng 的 Floral Notepaper（MIT 授權）。", "Floret 的外观与操作灵感来自 Achilng 的 Floral Notepaper（MIT 许可）。";
+    AboutLicenseLink => "License", "授權條款", "许可证";
 
     // File dialog filters.
     MarkdownFiles => "Markdown", "Markdown", "Markdown";

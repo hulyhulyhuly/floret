@@ -53,6 +53,9 @@ impl From<ThemePreference> for TextKey {
 pub struct HotkeyConfig {
     pub new_note: Option<String>,
     pub toggle_notes: Option<String>,
+    /// Shows or hides the main window. Off by default: it is the shortcut
+    /// most likely to collide with other apps, and the tray covers it.
+    pub toggle_main: Option<String>,
 }
 
 impl Default for HotkeyConfig {
@@ -60,6 +63,7 @@ impl Default for HotkeyConfig {
         Self {
             new_note: Some("CmdOrCtrl+Alt+N".to_owned()),
             toggle_notes: Some("CmdOrCtrl+Alt+H".to_owned()),
+            toggle_main: None,
         }
     }
 }
@@ -76,6 +80,7 @@ impl HotkeyConfig {
         Self {
             new_note: clean(self.new_note.as_ref()),
             toggle_notes: clean(self.toggle_notes.as_ref()),
+            toggle_main: clean(self.toggle_main.as_ref()),
         }
     }
 }
@@ -104,7 +109,7 @@ pub struct AppConfig {
     pub auto_save_delay_ms: u64,
     /// Tiles show rendered Markdown instead of the raw source.
     pub tile_render_markdown: bool,
-    /// Double-clicking a tile opens the note in the editor.
+    /// Double-clicking a tile edits the note in place.
     pub tile_double_click_to_edit: bool,
     /// See [`TILE_OPACITY_RANGE`].
     pub tile_opacity: f32,
@@ -352,12 +357,26 @@ mod tests {
             hotkeys: HotkeyConfig {
                 new_note: Some("  Ctrl+N  ".into()),
                 toggle_notes: Some("   ".into()),
+                toggle_main: Some(" Alt+M".into()),
             },
             ..AppConfig::default()
         }
         .sanitized();
         assert_eq!(config.hotkeys.new_note.as_deref(), Some("Ctrl+N"));
         assert_eq!(config.hotkeys.toggle_notes, None);
+        assert_eq!(config.hotkeys.toggle_main.as_deref(), Some("Alt+M"));
+    }
+
+    #[test]
+    fn toggle_main_shortcut_is_optional_on_disk() {
+        // Files written before the shortcut existed keep loading, and the
+        // new shortcut starts disabled.
+        let config: AppConfig =
+            serde_json::from_str(r#"{"hotkeys": {"new_note": "Alt+N", "toggle_notes": null}}"#)
+                .expect("parse");
+        assert_eq!(config.hotkeys.new_note.as_deref(), Some("Alt+N"));
+        assert_eq!(config.hotkeys.toggle_main, None);
+        assert_eq!(HotkeyConfig::default().toggle_main, None);
     }
 
     #[test]

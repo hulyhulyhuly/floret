@@ -1,146 +1,524 @@
-//! The settings window.
+//! The settings window: every [`AppConfig`] option, in pages (General,
+//! Appearance, Editor, Desktop Tiles, Shortcuts, Storage).
 //!
-//! Wave 3A covers the settings with immediate, app-wide effects — theme,
-//! language, tray, launch at login, auto-save and raw HTML — each applied
-//! through [`AppState::save_config`]. Wave 3B adds the remaining pages
-//! (editor metrics, tiles, shortcuts, data folder).
+//! Each change is saved at once through [`AppState::save_config`], which
+//! also applies its side effects (locale, theme, launch at login, global
+//! shortcuts, data folder). Pages offer "reset" for options with a default.
 
-use floret_core::config::{AppConfig, ThemePreference};
+use std::path::PathBuf;
+
+use floret_core::config::{
+    AUTO_SAVE_DELAY_MS_RANGE, AppConfig, FONT_SIZE_RANGE, TAB_INDENT_SIZE_RANGE,
+    TILE_OPACITY_RANGE, ThemePreference,
+};
 use floret_core::i18n::{Locale, TextKey};
-use gpui_kit::component::button::{Button, ButtonGroup};
-use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::switch::Switch;
+use floret_core::model::ViewMode;
+use floret_platform::hotkey::HotkeyAction;
+use floret_platform::window_ext::WindowCapabilities;
+use gpui_kit::component::button::{Button, ButtonVariant};
+use gpui_kit::component::dialog::DialogButtonProps;
+use gpui_kit::component::setting::{
+    NumberFieldOptions, SettingField, SettingGroup, SettingItem, SettingPage, Settings,
+};
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::{
-    ActiveTheme as _, Selectable as _, Sizable as _, StyledExt as _, TitleBar, h_flex, v_flex,
+    ActiveTheme as _, Icon, Sizable as _, StyledExt as _, TitleBar, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, Window, div, size,
+    App, AppContext as _, Axis, Context, Entity, IntoElement, ParentElement as _, Render,
+    SharedString, Styled as _, Subscription, WeakEntity, Window, div, px, size,
 };
 
-use crate::state::{AppState, FloretAppGlobal, WindowSlot};
-use crate::text::tr;
-use crate::views::widgets::blossom_badge;
+use crate::assets::Lucide;
+use crate::state::{AppEvent, AppState, FloretAppGlobal, WindowSlot};
+use crate::text::{AppText, tr, tr_app, tr_app_fmt, tr_fmt};
+use crate::views::shortcuts::{ShortcutEditor, action_label};
+use crate::views::widgets::{blossom_badge, color_swatches, show_window_toast};
 use crate::views::{centered_window_options, open_in_slot};
 
 /// Opens the settings window, or focuses it.
 pub fn open_settings_window(cx: &mut App) {
-    let options = centered_window_options(560., 520., size(420., 360.), cx);
+    let options = centered_window_options(820., 600., size(620., 440.), cx);
     open_in_slot(WindowSlot::Settings, options, cx, |window, cx| {
         window.set_window_title(tr(cx, TextKey::Settings));
-        cx.new(SettingsView::new)
+        cx.new(|cx| SettingsView::new(window, cx))
     });
 }
 
+/// Value of the "follow the OS" language choice in the language dropdown.
+const SYSTEM_LOCALE: &str = "system";
+
 pub struct SettingsView {
     app: Entity<AppState>,
+    shortcuts: Vec<(HotkeyAction, Entity<ShortcutEditor>)>,
+    /// Tile opacity in percent.
+    opacity: Entity<SliderState>,
+    cleaning_images: bool,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl SettingsView {
-    fn new(cx: &mut Context<Self>) -> Self {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let app = FloretAppGlobal::state(cx);
-        cx.observe(&app, |_, _, cx| cx.notify()).detach();
-        Self { app }
+        let shortcuts = HotkeyAction::ALL
+            .into_iter()
+            .map(|action| (action, cx.new(|cx| ShortcutEditor::new(action, window, cx))))
+            .collect();
+        let percent = opacity_percent(app.read(cx).config().tile_opacity);
+        let opacity = cx.new(|_| {
+            SliderState::new()
+                .min(opacity_percent(*TILE_OPACITY_RANGE.start()))
+                .max(opacity_percent(*TILE_OPACITY_RANGE.end()))
+                .step(5.)
+                .default_value(percent)
+        });
+        let subscriptions = vec![
+            cx.observe(&app, |_, _, cx| cx.notify()),
+            cx.subscribe_in(&app, window, Self::on_app_event),
+            // Dragging previews the number; the tiles change on release.
+            cx.subscribe(&opacity, |_, _, event: &SliderEvent, cx| match event {
+                SliderEvent::Release(value) => {
+                    let opacity = value.end() / 100.;
+                    update_config(cx, |config| config.tile_opacity = opacity);
+                }
+                SliderEvent::Change(_) => cx.notify(),
+            }),
+        ];
+        Self {
+            app,
+            shortcuts,
+            opacity,
+            cleaning_images: false,
+            _subscriptions: subscriptions,
+        }
     }
-}
 
-/// Applies `change` to a copy of the config and saves it.
-fn update_config(cx: &mut App, change: impl FnOnce(&mut AppConfig)) {
-    let state = FloretAppGlobal::state(cx);
-    let mut config = state.read(cx).config().clone();
-    change(&mut config);
-    state.update(cx, |state, cx| state.save_config(&config, cx));
-}
+    fn on_app_event(
+        &mut self,
+        _: &Entity<AppState>,
+        event: &AppEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            AppEvent::ConfigChanged => {
+                window.set_window_title(tr(cx, TextKey::Settings));
+                // A page reset can change the opacity behind the slider.
+                let percent = opacity_percent(self.app.read(cx).config().tile_opacity);
+                if (self.opacity.read(cx).value().end() - percent).abs() > f32::EPSILON {
+                    self.opacity
+                        .update(cx, |slider, cx| slider.set_value(percent, window, cx));
+                }
+            }
+            AppEvent::Toast { message, is_error } if window.is_window_active() => {
+                show_window_toast(message.clone(), *is_error, window, cx);
+            }
+            _ => {}
+        }
+    }
 
-/// One labeled row.
-fn row(label: impl Into<SharedString>, control: impl IntoElement, cx: &App) -> AnyElement {
-    h_flex()
-        .w_full()
-        .py_2()
-        .gap_4()
-        .items_center()
-        .justify_between()
-        .border_b_1()
-        .border_color(cx.theme().border)
-        .child(div().text_sm().child(label.into()))
-        .child(control)
-        .into_any_element()
-}
+    // ----- Storage actions -----------------------------------------------
 
-fn section(title: impl Into<SharedString>, cx: &App) -> AnyElement {
-    div()
-        .pt_4()
-        .pb_1()
-        .text_xs()
-        .font_semibold()
-        .text_color(cx.theme().muted_foreground)
-        .child(title.into())
-        .into_any_element()
-}
-
-fn switch(
-    id: &'static str,
-    checked: bool,
-    apply: impl Fn(&mut AppConfig, bool) + 'static,
-) -> Switch {
-    Switch::new(id)
-        .checked(checked)
-        .on_click(move |checked: &bool, _, cx| {
-            let checked = *checked;
-            update_config(cx, |config| apply(config, checked));
+    fn choose_data_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dialog = rfd::AsyncFileDialog::new()
+            .set_parent(window)
+            .set_title(tr_app(cx, AppText::MigrateDataDirectory));
+        cx.spawn_in(window, async move |_, cx| {
+            let Some(folder) = dialog.pick_folder().await else {
+                return;
+            };
+            let target = folder.path().to_path_buf();
+            cx.update(|window, cx| confirm_migration(target, window, cx))
+                .ok();
         })
+        .detach();
+    }
+
+    fn clean_images(&mut self, cx: &mut Context<Self>) {
+        if self.cleaning_images {
+            return;
+        }
+        self.cleaning_images = true;
+        cx.notify();
+        // Unsaved text may reference a freshly pasted image.
+        self.app.update(cx, |state, cx| state.request_flush(cx));
+        let store = self.app.read(cx).shared_store();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { store.clean_unused_images() })
+                .await;
+            this.update(cx, |this, cx| {
+                this.cleaning_images = false;
+                let (message, is_error) = match result {
+                    Ok(count) => (
+                        tr_fmt(cx, TextKey::CleanUnusedImagesDone, &[("count", &count)]),
+                        false,
+                    ),
+                    Err(error) => (
+                        tr_app_fmt(cx, AppText::CleanImagesFailed, &[("error", &error)]),
+                        true,
+                    ),
+                };
+                this.app
+                    .update(cx, |state, cx| state.toast(message, is_error, cx));
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    // ----- Pages ---------------------------------------------------------
+
+    fn general_page(&self, cx: &App) -> SettingPage {
+        let defaults = AppConfig::default();
+        let mut languages: Vec<(SharedString, SharedString)> =
+            vec![(SYSTEM_LOCALE.into(), tr(cx, TextKey::LanguageSystem).into())];
+        languages.extend(
+            Locale::ALL
+                .into_iter()
+                .map(|locale| (locale.tag().into(), locale.native_name().into())),
+        );
+        let tray = crate::platform_runtime::tray_active(cx);
+
+        SettingPage::new(tr(cx, TextKey::SettingsGeneral))
+            .icon(Icon::new(Lucide::Settings2))
+            .group(
+                SettingGroup::new()
+                    .item(
+                        SettingItem::new(
+                            tr(cx, TextKey::Language),
+                            SettingField::dropdown(
+                                languages,
+                                |cx| {
+                                    read_config(cx, |c| {
+                                        c.locale.map_or(SYSTEM_LOCALE, Locale::tag).into()
+                                    })
+                                },
+                                |value, cx| {
+                                    update_config(cx, |c| {
+                                        c.locale = if value == SYSTEM_LOCALE {
+                                            None
+                                        } else {
+                                            Locale::from_tag(&value)
+                                        };
+                                    });
+                                },
+                            )
+                            .default_value(SYSTEM_LOCALE),
+                        )
+                        .description(tr_app(cx, AppText::LanguageHint)),
+                    )
+                    .item(
+                        switch_item(
+                            tr(cx, TextKey::LaunchAtLogin),
+                            |c| c.launch_at_login,
+                            |c, v| c.launch_at_login = v,
+                            defaults.launch_at_login,
+                        )
+                        .description(tr_app(cx, AppText::LaunchAtLoginHint)),
+                    )
+                    .item(
+                        switch_item(
+                            tr(cx, TextKey::CloseToTray),
+                            |c| c.close_to_tray,
+                            |c, v| c.close_to_tray = v,
+                            defaults.close_to_tray,
+                        )
+                        .description(tr_app(
+                            cx,
+                            if tray {
+                                AppText::CloseToTrayHint
+                            } else {
+                                AppText::NoTrayHint
+                            },
+                        ))
+                        .disabled(!tray),
+                    ),
+            )
+    }
+
+    fn appearance_page(&self, cx: &App) -> SettingPage {
+        let defaults = AppConfig::default();
+        let themes: Vec<(SharedString, SharedString)> = ThemePreference::ALL
+            .into_iter()
+            .map(|theme| (theme_value(theme).into(), tr(cx, theme.into()).into()))
+            .collect();
+        SettingPage::new(tr(cx, TextKey::SettingsAppearance))
+            .icon(Icon::new(Lucide::Palette))
+            .group(
+                SettingGroup::new()
+                    .item(SettingItem::new(
+                        tr(cx, TextKey::Theme),
+                        SettingField::dropdown(
+                            themes,
+                            |cx| read_config(cx, |c| theme_value(c.theme).into()),
+                            |value, cx| {
+                                if let Some(theme) = ThemePreference::ALL
+                                    .into_iter()
+                                    .find(|theme| theme_value(*theme) == value.as_ref())
+                                {
+                                    update_config(cx, |c| c.theme = theme);
+                                }
+                            },
+                        )
+                        .default_value(theme_value(defaults.theme)),
+                    ))
+                    .item(number_item(
+                        tr(cx, TextKey::FontSize),
+                        NumberFieldOptions {
+                            min: f64::from(*FONT_SIZE_RANGE.start()),
+                            max: f64::from(*FONT_SIZE_RANGE.end()),
+                            step: 1.,
+                        },
+                        |c| f64::from(c.font_size),
+                        |c, v| c.font_size = v.round() as u16,
+                        f64::from(defaults.font_size),
+                    ))
+                    .item(SettingItem::new(
+                        tr(cx, TextKey::DefaultNoteColor),
+                        SettingField::render(|_, _, cx| {
+                            let current = read_config(cx, |c| c.default_note_color);
+                            color_swatches(current, px(14.), cx, |color, _, cx| {
+                                update_config(cx, |c| c.default_note_color = color);
+                            })
+                        }),
+                    )),
+            )
+    }
+
+    fn editor_page(&self, cx: &App) -> SettingPage {
+        let defaults = AppConfig::default();
+        let auto_save = self.app.read(cx).config().auto_save;
+        let modes: Vec<(SharedString, SharedString)> = ViewMode::ALL
+            .into_iter()
+            .map(|mode| (view_mode_value(mode).into(), tr(cx, mode.into()).into()))
+            .collect();
+        SettingPage::new(tr(cx, TextKey::SettingsEditor))
+            .icon(Icon::new(Lucide::PencilLine))
+            .group(
+                SettingGroup::new()
+                    .item(SettingItem::new(
+                        tr(cx, TextKey::DefaultViewMode),
+                        SettingField::dropdown(
+                            modes,
+                            |cx| read_config(cx, |c| view_mode_value(c.default_view_mode).into()),
+                            |value, cx| {
+                                if let Some(mode) = ViewMode::ALL
+                                    .into_iter()
+                                    .find(|mode| view_mode_value(*mode) == value.as_ref())
+                                {
+                                    update_config(cx, |c| c.default_view_mode = mode);
+                                }
+                            },
+                        )
+                        .default_value(view_mode_value(defaults.default_view_mode)),
+                    ))
+                    .item(switch_item(
+                        tr(cx, TextKey::AutoSave),
+                        |c| c.auto_save,
+                        |c, v| c.auto_save = v,
+                        defaults.auto_save,
+                    ))
+                    .item(
+                        number_item(
+                            tr(cx, TextKey::AutoSaveDelay),
+                            NumberFieldOptions {
+                                min: *AUTO_SAVE_DELAY_MS_RANGE.start() as f64,
+                                max: *AUTO_SAVE_DELAY_MS_RANGE.end() as f64,
+                                step: 50.,
+                            },
+                            |c| c.auto_save_delay_ms as f64,
+                            |c, v| c.auto_save_delay_ms = v.round() as u64,
+                            defaults.auto_save_delay_ms as f64,
+                        )
+                        .disabled(!auto_save),
+                    )
+                    .item(number_item(
+                        tr(cx, TextKey::TabIndentSize),
+                        NumberFieldOptions {
+                            min: f64::from(*TAB_INDENT_SIZE_RANGE.start()),
+                            max: f64::from(*TAB_INDENT_SIZE_RANGE.end()),
+                            step: 1.,
+                        },
+                        |c| f64::from(c.tab_indent_size),
+                        |c, v| c.tab_indent_size = v.round() as u8,
+                        f64::from(defaults.tab_indent_size),
+                    ))
+                    .item(switch_item(
+                        tr(cx, TextKey::RenderRawHtml),
+                        |c| c.render_raw_html,
+                        |c, v| c.render_raw_html = v,
+                        defaults.render_raw_html,
+                    )),
+            )
+    }
+
+    fn tiles_page(&self, cx: &App) -> SettingPage {
+        let defaults = AppConfig::default();
+        let capabilities = WindowCapabilities::current();
+        let slider = self.opacity.clone();
+        let group = SettingGroup::new()
+            .item(switch_item(
+                tr(cx, TextKey::TileRenderMarkdown),
+                |c| c.tile_render_markdown,
+                |c, v| c.tile_render_markdown = v,
+                defaults.tile_render_markdown,
+            ))
+            .item(switch_item(
+                tr(cx, TextKey::TileDoubleClickToEdit),
+                |c| c.tile_double_click_to_edit,
+                |c, v| c.tile_double_click_to_edit = v,
+                defaults.tile_double_click_to_edit,
+            ))
+            .item(
+                SettingItem::new(
+                    tr(cx, TextKey::TileOpacity),
+                    SettingField::render(move |_, _, cx| {
+                        let percent = slider.read(cx).value().end().round();
+                        h_flex()
+                            .w(px(240.))
+                            .gap_3()
+                            .items_center()
+                            .child(div().flex_1().child(Slider::new(&slider)))
+                            .child(
+                                div()
+                                    .w(px(44.))
+                                    .text_sm()
+                                    .text_right()
+                                    .child(format!("{percent}%")),
+                            )
+                    }),
+                )
+                .description(tr_app(cx, AppText::TileOpacityHint)),
+            );
+        let page = SettingPage::new(tr(cx, TextKey::SettingsTiles))
+            .icon(Icon::new(Lucide::StickyNote))
+            .group(group);
+        if capabilities.always_on_top || capabilities.desktop_layer {
+            page
+        } else {
+            page.description(tr_app(cx, AppText::TileLayersUnavailable))
+        }
+    }
+
+    fn shortcuts_page(&self, cx: &App) -> SettingPage {
+        let hint = if crate::platform_runtime::hotkeys_available(cx) {
+            AppText::ShortcutsHint
+        } else {
+            AppText::ShortcutsUnavailable
+        };
+        let items = self.shortcuts.iter().map(|(action, editor)| {
+            let editor = editor.clone();
+            SettingItem::new(
+                tr(cx, action_label(*action)),
+                SettingField::render(move |_, _, _| editor.clone()),
+            )
+        });
+        SettingPage::new(tr(cx, TextKey::SettingsShortcuts))
+            .icon(Icon::new(Lucide::Keyboard))
+            .description(tr_app(cx, hint))
+            .resettable(false)
+            .group(SettingGroup::new().items(items))
+    }
+
+    fn storage_page(&self, cx: &mut Context<Self>) -> SettingPage {
+        let data_dir: PathBuf = self.app.read(cx).store().data_dir().to_path_buf();
+        let shown_dir: SharedString = data_dir.display().to_string().into();
+        let cleaning = self.cleaning_images;
+        let view = cx.entity().downgrade();
+        let migrate_view = view.clone();
+
+        SettingPage::new(tr(cx, TextKey::SettingsStorage))
+            .icon(Icon::new(Lucide::HardDrive))
+            .resettable(false)
+            .group(
+                SettingGroup::new()
+                    .item(
+                        SettingItem::new(
+                            tr(cx, TextKey::DataDirectory),
+                            SettingField::render(move |_, _, cx| {
+                                let dir = data_dir.clone();
+                                h_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_sm()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(shown_dir.clone()),
+                                    )
+                                    .child(
+                                        Button::new("open-data-folder")
+                                            .icon(Lucide::FolderOpen)
+                                            .label(tr(cx, TextKey::OpenDataFolder))
+                                            .outline()
+                                            .small()
+                                            .on_click(move |_, _, cx| cx.open_with_system(&dir)),
+                                    )
+                            }),
+                        )
+                        .layout(Axis::Vertical)
+                        .description(tr_app(cx, AppText::DataDirectoryHint)),
+                    )
+                    .item(
+                        SettingItem::new(
+                            tr_app(cx, AppText::MigrateDataDirectory),
+                            SettingField::render(move |_, _, cx| {
+                                let view = migrate_view.clone();
+                                Button::new("migrate-data")
+                                    .icon(Lucide::FolderInput)
+                                    .label(tr_app(cx, AppText::ChooseFolder))
+                                    .outline()
+                                    .small()
+                                    .on_click(move |_, window, cx| {
+                                        update_view(&view, cx, |this, cx| {
+                                            this.choose_data_folder(window, cx);
+                                        });
+                                    })
+                            }),
+                        )
+                        .description(tr_app(cx, AppText::MigrateDataHint)),
+                    )
+                    .item(
+                        SettingItem::new(
+                            tr(cx, TextKey::CleanUnusedImages),
+                            SettingField::render(move |_, _, cx| {
+                                let view = view.clone();
+                                Button::new("clean-images")
+                                    .icon(Lucide::Eraser)
+                                    .label(tr_app(cx, AppText::CleanNow))
+                                    .outline()
+                                    .small()
+                                    .loading(cleaning)
+                                    .on_click(move |_, _, cx| {
+                                        update_view(&view, cx, |this, cx| this.clean_images(cx));
+                                    })
+                            }),
+                        )
+                        .description(tr_app(cx, AppText::CleanUnusedImagesHint)),
+                    ),
+            )
+    }
 }
 
 impl Render for SettingsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let config = self.app.read(cx).config().clone();
         let theme = cx.theme().clone();
-
-        let themes = [
-            ThemePreference::System,
-            ThemePreference::Light,
-            ThemePreference::Dark,
+        let pages = vec![
+            self.general_page(cx),
+            self.appearance_page(cx),
+            self.editor_page(cx),
+            self.tiles_page(cx),
+            self.shortcuts_page(cx),
+            self.storage_page(cx),
         ];
-        let theme_group = themes.iter().enumerate().fold(
-            ButtonGroup::new("theme").small(),
-            |group, (ix, preference)| {
-                group.child(
-                    Button::new(("theme", ix))
-                        .label(tr(cx, TextKey::from(*preference)))
-                        .selected(config.theme == *preference),
-                )
-            },
-        );
-        let theme_group = theme_group.on_click(move |clicked: &Vec<usize>, _, cx| {
-            if let Some(preference) = clicked.first().and_then(|ix| themes.get(*ix)).copied() {
-                update_config(cx, |config| config.theme = preference);
-            }
-        });
-
-        // `None` follows the OS language.
-        let locales: Vec<Option<Locale>> = std::iter::once(None)
-            .chain(Locale::ALL.into_iter().map(Some))
-            .collect();
-        let language_group = locales.iter().enumerate().fold(
-            ButtonGroup::new("language").small(),
-            |group, (ix, locale)| {
-                let label: SharedString = match locale {
-                    None => tr(cx, TextKey::LanguageSystem).into(),
-                    Some(locale) => locale.native_name().into(),
-                };
-                group.child(
-                    Button::new(("language", ix))
-                        .label(label)
-                        .selected(config.locale == *locale),
-                )
-            },
-        );
-        let language_group = language_group.on_click(move |clicked: &Vec<usize>, _, cx| {
-            if let Some(locale) = clicked.first().and_then(|ix| locales.get(*ix)).copied() {
-                update_config(cx, |config| config.locale = locale);
-            }
-        });
-
         v_flex()
             .size_full()
             .bg(theme.background)
@@ -155,44 +533,157 @@ impl Render for SettingsView {
                 ),
             )
             .child(
-                v_flex()
-                    .id("settings-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .px_6()
-                    .pb_6()
-                    .overflow_y_scrollbar()
-                    .child(section(tr(cx, TextKey::SettingsAppearance), cx))
-                    .child(row(tr(cx, TextKey::Theme), theme_group, cx))
-                    .child(row(tr(cx, TextKey::Language), language_group, cx))
-                    .child(section(tr(cx, TextKey::SettingsGeneral), cx))
-                    .child(row(
-                        tr(cx, TextKey::CloseToTray),
-                        switch("close-to-tray", config.close_to_tray, |c, v| {
-                            c.close_to_tray = v;
-                        }),
-                        cx,
-                    ))
-                    .child(row(
-                        tr(cx, TextKey::LaunchAtLogin),
-                        switch("launch-at-login", config.launch_at_login, |c, v| {
-                            c.launch_at_login = v;
-                        }),
-                        cx,
-                    ))
-                    .child(section(tr(cx, TextKey::SettingsEditor), cx))
-                    .child(row(
-                        tr(cx, TextKey::AutoSave),
-                        switch("auto-save", config.auto_save, |c, v| c.auto_save = v),
-                        cx,
-                    ))
-                    .child(row(
-                        tr(cx, TextKey::RenderRawHtml),
-                        switch("raw-html", config.render_raw_html, |c, v| {
-                            c.render_raw_html = v;
-                        }),
-                        cx,
-                    )),
+                div().flex_1().min_h_0().child(
+                    Settings::new("floret-settings")
+                        .searchable(false)
+                        .sidebar_width(px(210.))
+                        .pages(pages),
+                ),
             )
+    }
+}
+
+// ----- Migration ---------------------------------------------------------
+
+/// Asks before copying the data folder to `target`.
+fn confirm_migration(target: PathBuf, window: &mut Window, cx: &mut App) {
+    window.open_alert_dialog(cx, move |alert, _, cx| {
+        let target = target.clone();
+        alert
+            .title(tr(cx, TextKey::MigrateDataConfirm))
+            .description(format!(
+                "{}\n\n{}",
+                target.display(),
+                tr_app(cx, AppText::MigrateDataHint)
+            ))
+            .confirm()
+            .button_props(
+                DialogButtonProps::default()
+                    .ok_text(tr_app(cx, AppText::MigrateDataDirectory))
+                    .ok_variant(ButtonVariant::Primary)
+                    .cancel_text(tr(cx, TextKey::Cancel)),
+            )
+            .on_ok(move |_, _, cx| {
+                migrate_to(target.clone(), cx);
+                true
+            })
+    });
+}
+
+/// Saves every editor, then copies the data folder and switches to it.
+/// The copy runs after the editors' flush: both are queued effects, and
+/// events are delivered before a later `defer`.
+fn migrate_to(target: PathBuf, cx: &mut App) {
+    let state = FloretAppGlobal::state(cx);
+    state.update(cx, |state, cx| state.request_flush(cx));
+    cx.defer(move |cx| {
+        let state = FloretAppGlobal::state(cx);
+        if state.update(cx, |state, cx| state.migrate_data_dir(&target, cx)) {
+            // Switching folders closed the tiles; reopen them from the copy.
+            crate::commands::restore_tiles(cx);
+        }
+    });
+}
+
+// ----- Config helpers ----------------------------------------------------
+
+fn read_config<T>(cx: &App, read: impl FnOnce(&AppConfig) -> T) -> T {
+    read(FloretAppGlobal::state(cx).read(cx).config())
+}
+
+/// Applies `change` to a copy of the config and saves it.
+fn update_config(cx: &mut App, change: impl FnOnce(&mut AppConfig)) {
+    let state = FloretAppGlobal::state(cx);
+    let mut config = state.read(cx).config().clone();
+    change(&mut config);
+    state.update(cx, |state, cx| state.save_config(&config, cx));
+}
+
+fn update_view(
+    view: &WeakEntity<SettingsView>,
+    cx: &mut App,
+    update: impl FnOnce(&mut SettingsView, &mut Context<SettingsView>),
+) {
+    view.update(cx, update).ok();
+}
+
+fn switch_item(
+    title: &'static str,
+    get: fn(&AppConfig) -> bool,
+    set: fn(&mut AppConfig, bool),
+    default: bool,
+) -> SettingItem {
+    SettingItem::new(
+        title,
+        SettingField::switch(
+            move |cx| read_config(cx, get),
+            move |value, cx| update_config(cx, |c| set(c, value)),
+        )
+        .default_value(default),
+    )
+}
+
+/// A number field; the setter receives values already clamped to `options`.
+fn number_item(
+    title: &'static str,
+    options: NumberFieldOptions,
+    get: fn(&AppConfig) -> f64,
+    set: fn(&mut AppConfig, f64),
+    default: f64,
+) -> SettingItem {
+    SettingItem::new(
+        title,
+        SettingField::number_input(
+            options,
+            move |cx| read_config(cx, get),
+            move |value, cx| update_config(cx, |c| set(c, value)),
+        )
+        .default_value(default),
+    )
+}
+
+fn opacity_percent(opacity: f32) -> f32 {
+    (opacity * 100.).round()
+}
+
+const fn theme_value(theme: ThemePreference) -> &'static str {
+    match theme {
+        ThemePreference::System => "system",
+        ThemePreference::Light => "light",
+        ThemePreference::Dark => "dark",
+    }
+}
+
+const fn view_mode_value(mode: ViewMode) -> &'static str {
+    match mode {
+        ViewMode::Edit => "edit",
+        ViewMode::Split => "split",
+        ViewMode::Preview => "preview",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropdown_values_are_distinct() {
+        let themes: Vec<_> = ThemePreference::ALL.map(theme_value).into();
+        let modes: Vec<_> = ViewMode::ALL.map(view_mode_value).into();
+        for values in [themes, modes] {
+            let mut sorted = values.clone();
+            sorted.sort_unstable();
+            sorted.dedup();
+            assert_eq!(sorted.len(), values.len());
+        }
+        // "system" must not parse as a shipped locale.
+        assert_eq!(Locale::from_tag(SYSTEM_LOCALE), None);
+    }
+
+    #[test]
+    fn opacity_round_trips_through_percent() {
+        assert_eq!(opacity_percent(0.4), 40.);
+        assert_eq!(opacity_percent(1.0), 100.);
+        assert_eq!(opacity_percent(0.85), 85.);
     }
 }

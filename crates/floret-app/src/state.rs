@@ -13,8 +13,9 @@ use std::path::Path;
 use floret_core::Result;
 use floret_core::config::AppConfig;
 use floret_core::i18n::Locale;
-use floret_core::model::{CategoryName, Note, NoteColor, NoteGeometry, NoteId, ViewMode};
+use floret_core::model::{CategoryName, Note, NoteColor, NoteGeometry, NoteId, NoteKind, ViewMode};
 use floret_core::storage::{AppDirs, DeleteMode, FsNoteStore};
+use floret_platform::window_ext::{WindowCapabilities, WindowLayer};
 use gpui_kit::{
     AnyWindowHandle, App, Context, Entity, EventEmitter, Global, SharedString, WindowId,
 };
@@ -29,6 +30,10 @@ pub enum AppEvent {
     NotesChanged,
     ActiveNoteChanged(Option<NoteId>),
     ConfigChanged,
+    /// Every editor should write its unsaved text now (e.g. before the data
+    /// folder is copied). Subscribers run before work deferred after the
+    /// request, so `cx.defer` after [`AppState::request_flush`] sees it done.
+    FlushEditors,
     /// A transient message for the user; the main window shows it.
     Toast {
         message: SharedString,
@@ -173,6 +178,70 @@ impl WindowRegistry {
     }
 }
 
+/// Where a note's tile sits in the window stack.
+///
+/// Persisted through two existing note fields: [`NoteKind::Tile`] means
+/// "pinned to the desktop" and `always_on_top` means floating above other
+/// windows. The two are mutually exclusive; turning one on turns the other
+/// off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TileLayer {
+    #[default]
+    Normal,
+    AlwaysOnTop,
+    Desktop,
+}
+
+impl TileLayer {
+    pub fn of(note: &Note) -> Self {
+        if note.kind == NoteKind::Tile {
+            Self::Desktop
+        } else if note.always_on_top {
+            Self::AlwaysOnTop
+        } else {
+            Self::Normal
+        }
+    }
+
+    /// The note fields encoding this layer: `(kind, always_on_top)`.
+    pub const fn note_fields(self) -> (NoteKind, bool) {
+        match self {
+            Self::Normal => (NoteKind::Sticky, false),
+            Self::AlwaysOnTop => (NoteKind::Sticky, true),
+            Self::Desktop => (NoteKind::Tile, false),
+        }
+    }
+
+    /// The layer after clicking the "always on top" toggle.
+    pub fn toggle_on_top(self) -> Self {
+        if self == Self::AlwaysOnTop {
+            Self::Normal
+        } else {
+            Self::AlwaysOnTop
+        }
+    }
+
+    /// The layer after clicking the "pin to desktop" toggle.
+    pub fn toggle_desktop(self) -> Self {
+        if self == Self::Desktop {
+            Self::Normal
+        } else {
+            Self::Desktop
+        }
+    }
+
+    /// The native layer to request, degraded to what the platform supports
+    /// (an unsupported layer falls back to a normal window rather than
+    /// failing).
+    pub fn window_layer(self, capabilities: &WindowCapabilities) -> WindowLayer {
+        match self {
+            Self::AlwaysOnTop if capabilities.always_on_top => WindowLayer::AlwaysOnTop,
+            Self::Desktop if capabilities.desktop_layer => WindowLayer::Desktop,
+            _ => WindowLayer::Normal,
+        }
+    }
+}
+
 /// Notes, configuration and UI selection shared by every window.
 pub struct AppState {
     dirs: AppDirs,
@@ -222,6 +291,11 @@ impl AppState {
 
     pub fn store(&self) -> &FsNoteStore {
         self.library.store()
+    }
+
+    /// The store, shareable with background work (it locks internally).
+    pub fn shared_store(&self) -> std::sync::Arc<FsNoteStore> {
+        self.library.store().clone()
     }
 
     /// Every note in sidebar order.
@@ -374,8 +448,11 @@ impl AppState {
         self.apply(result, cx);
     }
 
-    pub fn set_note_always_on_top(&mut self, id: NoteId, on_top: bool, cx: &mut Context<Self>) {
-        let result = self.library.set_always_on_top(id, on_top);
+    /// Moves the note's tile to `layer` (floating above other windows,
+    /// pinned to the desktop, or normal); see [`TileLayer`].
+    pub fn set_note_layer(&mut self, id: NoteId, layer: TileLayer, cx: &mut Context<Self>) {
+        let (kind, on_top) = layer.note_fields();
+        let result = self.library.set_layer(id, kind, on_top);
         self.apply(result, cx);
     }
 
@@ -535,9 +612,23 @@ impl AppState {
     /// integrations that then fail are toasted but keep the saved choice, so
     /// the next launch retries them.
     pub fn save_config(&mut self, config: &AppConfig, cx: &mut Context<Self>) -> bool {
-        let config = config.sanitized();
+        let mut config = config.sanitized();
         if config == self.config {
             return true;
+        }
+        // Launch at login is the one setting whose OS side is checked first:
+        // a switch that shows "on" while the OS refused the entry would lie,
+        // and nothing retries it later. The other settings still save.
+        if config.launch_at_login != self.config.launch_at_login
+            && let Err(error) = crate::platform_runtime::sync_autostart(config.launch_at_login)
+        {
+            self.toast_error(AppText::LaunchAtLoginFailed, &format!("{error:#}"), cx);
+            config.launch_at_login = self.config.launch_at_login;
+            if config == self.config {
+                // Re-render so the switch snaps back.
+                cx.notify();
+                return false;
+            }
         }
         if let Err(error) = config.save(&self.dirs.config_file()) {
             self.toast_error(AppText::SettingsSaveFailed, &error, cx);
@@ -554,12 +645,6 @@ impl AppState {
 
         if old.theme != self.config.theme {
             crate::theme::sync_theme(self.config.theme, Some(cx.window_appearance()), cx);
-        }
-
-        if old.launch_at_login != self.config.launch_at_login
-            && let Err(error) = crate::platform_runtime::sync_autostart(self.config.launch_at_login)
-        {
-            self.toast_error(AppText::SettingsSaveFailed, &error, cx);
         }
 
         if old.hotkeys != self.config.hotkeys {
@@ -583,6 +668,35 @@ impl AppState {
 
         cx.emit(AppEvent::ConfigChanged);
         cx.notify();
+        true
+    }
+
+    // ----- Data folder ---------------------------------------------------
+
+    /// Asks every editor to save now; see [`AppEvent::FlushEditors`].
+    pub fn request_flush(&mut self, cx: &mut Context<Self>) {
+        cx.emit(AppEvent::FlushEditors);
+    }
+
+    /// Copies the data folder to `target` (which must be empty of Floret
+    /// data), then switches to it by saving `data_dir_override`. The old
+    /// folder is left in place. Call after editors flushed (see
+    /// [`Self::request_flush`]); runs on the main thread, so no save can
+    /// touch the source while it is copied.
+    pub fn migrate_data_dir(&mut self, target: &Path, cx: &mut Context<Self>) -> bool {
+        let source = self.store().data_dir().to_path_buf();
+        if let Err(error) = floret_core::storage::migrate_data_dir(&source, target) {
+            self.toast_error(AppText::MigrateDataFailed, &error, cx);
+            return false;
+        }
+        let mut config = self.config.clone();
+        config.data_dir_override = Some(target.to_path_buf());
+        if !self.save_config(&config, cx) {
+            return false;
+        }
+        let path = target.display();
+        let message = self.text_fmt(AppText::MigrateDataDone, &[("path", &path)]);
+        self.toast(message, false, cx);
         true
     }
 
@@ -702,22 +816,17 @@ pub fn resolve_locale(config: &AppConfig) -> Locale {
     config.locale.unwrap_or_else(system_locale)
 }
 
-/// Best-effort OS language from the POSIX locale variables.
-///
-/// Windows and macOS GUI sessions rarely set these, so there the app falls
-/// back to English until the user picks a language in Settings; asking the OS
-/// directly would need a new dependency.
+/// The OS language (see `floret_platform::locale`), else English.
 pub fn system_locale() -> Locale {
-    for var in ["LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"] {
-        let Ok(value) = std::env::var(var) else {
-            continue;
-        };
-        // LANGUAGE is a colon-separated preference list.
-        if let Some(locale) = value.split(':').find_map(Locale::from_tag) {
-            return locale;
-        }
-    }
-    Locale::default()
+    supported_locale(&floret_platform::locale::system_locale_tags())
+}
+
+/// The first of `tags` (most preferred first) that Floret ships, so a
+/// French-then-Chinese preference list picks Chinese; English otherwise.
+fn supported_locale(tags: &[String]) -> Locale {
+    tags.iter()
+        .find_map(|tag| Locale::from_tag(tag))
+        .unwrap_or_default()
 }
 
 /// Opens the store and library at the configured data folder.
@@ -757,5 +866,89 @@ mod tests {
         // The environment is not under test control; the result must simply
         // be one of the supported locales.
         assert!(Locale::ALL.contains(&system_locale()));
+    }
+
+    #[test]
+    fn supported_locale_takes_the_first_shipped_language() {
+        let tags = |tags: &[&str]| tags.iter().map(|t| (*t).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            supported_locale(&tags(&["zh-TW", "en-US"])),
+            Locale::TraditionalChinese
+        );
+        assert_eq!(
+            supported_locale(&tags(&["fr-FR", "zh-Hans-CN"])),
+            Locale::SimplifiedChinese
+        );
+        assert_eq!(
+            supported_locale(&tags(&["zh-Hant-HK"])),
+            Locale::TraditionalChinese
+        );
+        assert_eq!(supported_locale(&tags(&["en-GB"])), Locale::English);
+        assert_eq!(supported_locale(&tags(&["de-DE"])), Locale::English);
+        assert_eq!(supported_locale(&[]), Locale::English);
+    }
+
+    fn note_with(kind: NoteKind, always_on_top: bool) -> Note {
+        let mut note = Note::new("x");
+        note.kind = kind;
+        note.always_on_top = always_on_top;
+        note
+    }
+
+    #[test]
+    fn tile_layer_round_trips_through_note_fields() {
+        for layer in [
+            TileLayer::Normal,
+            TileLayer::AlwaysOnTop,
+            TileLayer::Desktop,
+        ] {
+            let (kind, on_top) = layer.note_fields();
+            assert_eq!(TileLayer::of(&note_with(kind, on_top)), layer);
+        }
+        // A desktop tile that somehow also has the on-top flag stays pinned.
+        assert_eq!(
+            TileLayer::of(&note_with(NoteKind::Tile, true)),
+            TileLayer::Desktop
+        );
+    }
+
+    #[test]
+    fn tile_layer_toggles_are_mutually_exclusive() {
+        use TileLayer::*;
+        assert_eq!(Normal.toggle_on_top(), AlwaysOnTop);
+        assert_eq!(AlwaysOnTop.toggle_on_top(), Normal);
+        assert_eq!(Desktop.toggle_on_top(), AlwaysOnTop);
+        assert_eq!(Normal.toggle_desktop(), Desktop);
+        assert_eq!(Desktop.toggle_desktop(), Normal);
+        assert_eq!(AlwaysOnTop.toggle_desktop(), Desktop);
+    }
+
+    #[test]
+    fn unsupported_layers_degrade_to_normal() {
+        let none = WindowCapabilities {
+            always_on_top: false,
+            desktop_layer: false,
+            skip_taskbar: false,
+            click_through: false,
+        };
+        let all = WindowCapabilities {
+            always_on_top: true,
+            desktop_layer: true,
+            skip_taskbar: true,
+            click_through: true,
+        };
+        for layer in [
+            TileLayer::Normal,
+            TileLayer::AlwaysOnTop,
+            TileLayer::Desktop,
+        ] {
+            assert_eq!(layer.window_layer(&none), WindowLayer::Normal);
+        }
+        assert_eq!(
+            TileLayer::AlwaysOnTop.window_layer(&all),
+            WindowLayer::AlwaysOnTop
+        );
+        assert_eq!(TileLayer::Desktop.window_layer(&all), WindowLayer::Desktop);
+        assert_eq!(TileLayer::Normal.window_layer(&all), WindowLayer::Normal);
     }
 }

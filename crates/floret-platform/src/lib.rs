@@ -14,6 +14,7 @@ compile_error!("floret-platform supports only Windows, macOS and Linux");
 
 pub mod autostart;
 pub mod hotkey;
+pub mod locale;
 pub mod single_instance;
 pub mod tray;
 pub mod window_ext;

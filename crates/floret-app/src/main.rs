@@ -46,8 +46,8 @@ fn main() -> ExitCode {
     match action {
         cli::CliAction::PrintVersion => cli::print_stdout(&cli::version_text()),
         cli::CliAction::PrintHelp => cli::print_stdout(&cli::help_text()),
-        cli::CliAction::Run { open_file } => {
-            if let Err(err) = run(open_file) {
+        cli::CliAction::Run { open_file, hidden } => {
+            if let Err(err) = run(open_file, hidden) {
                 cli::print_stderr(&format!("floret: {err:#}"));
                 return ExitCode::FAILURE;
             }
@@ -56,11 +56,12 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn run(open_file: Option<PathBuf>) -> anyhow::Result<()> {
+fn run(open_file: Option<PathBuf>, hidden: bool) -> anyhow::Result<()> {
     init_tracing()?;
     tracing::info!(
         version = floret_core::VERSION,
         os = ?floret_platform::Os::current(),
+        hidden,
         "starting {}",
         floret_core::APP_NAME,
     );
@@ -81,6 +82,12 @@ fn run(open_file: Option<PathBuf>) -> anyhow::Result<()> {
     {
         let message = match open_file {
             Some(path) => InstanceMessage::OpenFile(path),
+            // A login item starting while Floret already runs must not pop
+            // the main window up.
+            None if hidden => {
+                tracing::info!("already running; nothing to do for a hidden start");
+                return Ok(());
+            }
             None => InstanceMessage::Activate,
         };
         guard
@@ -93,7 +100,7 @@ fn run(open_file: Option<PathBuf>) -> anyhow::Result<()> {
     gpui_kit::application()
         .with_assets(assets::FloretAssets)
         .run(move |cx: &mut App| {
-            if let Err(error) = start(guard, instance_messages, open_file.as_deref(), cx) {
+            if let Err(error) = start(guard, instance_messages, open_file.as_deref(), hidden, cx) {
                 tracing::error!("failed to start: {error:#}");
                 cli::print_stderr(&format!("floret: {error:#}"));
                 cx.quit();
@@ -107,6 +114,7 @@ fn start(
     guard: Option<NativeInstanceGuard>,
     instance_messages: Option<Receiver<InstanceMessage>>,
     open_file: Option<&Path>,
+    hidden: bool,
     cx: &mut App,
 ) -> anyhow::Result<()> {
     gpui_kit::init(cx);
@@ -140,12 +148,22 @@ fn start(
     platform_runtime::install(guard, instance_messages, locale, &hotkeys, cx);
     platform_runtime::start_platform_event_pump(cx);
 
-    commands::restore_tiles(cx);
+    let restored_tiles = commands::restore_tiles(cx);
     match open_file {
         Some(path) => commands::open_file(path, cx),
-        None => views::main_window::open_or_focus_main_window(cx),
+        None if commands::should_open_main_window(
+            hidden,
+            platform_runtime::tray_active(cx),
+            restored_tiles,
+        ) =>
+        {
+            views::main_window::open_or_focus_main_window(cx);
+        }
+        None => tracing::info!(restored_tiles, "started hidden"),
     }
-    cx.activate(true);
+    if !hidden || open_file.is_some() {
+        cx.activate(true);
+    }
     Ok(())
 }
 

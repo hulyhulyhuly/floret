@@ -5,6 +5,13 @@
 //! includes GPUI's `Window`, so the app calls `window.apply_hints(&hints)`
 //! without touching raw handles. Call it on the main thread: AppKit requires
 //! it, and Win32 window styles belong to the window's owning thread.
+//!
+//! On Windows the calls make the system send the window synchronous messages
+//! (`WM_SHOWWINDOW`, `WM_WINDOWPOSCHANGED`, …). GPUI handles those by
+//! borrowing its app state, which fails while an update is running and drops
+//! frames and input. From GPUI code, take the handle with [`raw_handle`]
+//! inside an update and apply the hints with [`apply_hints_to_raw_handle`]
+//! once that update has returned.
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -97,6 +104,12 @@ pub fn apply_hints_to_window<W: HasWindowHandle + ?Sized>(
     // SAFETY: a `WindowHandle` borrowed from `window` refers to a live window
     // for as long as the borrow lasts, which spans this call.
     unsafe { apply_hints_to_raw_handle(handle.as_raw(), hints) }
+}
+
+/// The raw handle behind `window`, for [`apply_hints_to_raw_handle`] once
+/// the borrow of `window` has ended.
+pub fn raw_handle<W: HasWindowHandle + ?Sized>(window: &W) -> Result<RawWindowHandle> {
+    Ok(window.window_handle()?.as_raw())
 }
 
 /// Applies `hints` to the window behind a raw handle.
@@ -670,6 +683,23 @@ mod tests {
             // Re-applying the same hints is a no-op.
             apply_hints_to_window(&window, &WindowHints::default()).expect("idempotent");
             assert_eq!(window.ex_style(), style);
+        }
+
+        #[test]
+        fn hints_apply_through_a_raw_handle_taken_earlier() {
+            let window = TestWindow::new();
+            let handle = raw_handle(&window).expect("handle");
+            assert!(matches!(handle, RawWindowHandle::Win32(_)));
+            let hints = WindowHints {
+                layer: WindowLayer::AlwaysOnTop,
+                skip_taskbar: true,
+                click_through: false,
+            };
+            // SAFETY: `window` is alive until the end of this test.
+            unsafe { apply_hints_to_raw_handle(handle, &hints) }.expect("apply");
+            let style = window.ex_style();
+            assert_ne!(style & WS_EX_TOPMOST, 0);
+            assert_ne!(style & WS_EX_TOOLWINDOW, 0);
         }
     }
 }

@@ -1,6 +1,5 @@
 //! Note and category commands that need a window (file dialogs, confirmation
-//! dialogs, menus). Shared by the main window and, for Wave 3B, tiles and
-//! quick notes.
+//! dialogs, menus). Shared by the main window, tiles and quick notes.
 
 use floret_core::i18n::TextKey;
 use floret_core::model::{NoteColor, NoteId};
@@ -11,9 +10,11 @@ use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::{Icon, WindowExt as _};
 use gpui_kit::{App, AppContext as _, ClipboardItem, Context, ParentElement as _, Window};
 
+use floret_platform::window_ext::WindowCapabilities;
+
 use crate::assets::Lucide;
-use crate::state::{AppEvent, FloretAppGlobal};
-use crate::text::{tr, tr_fmt};
+use crate::state::{AppEvent, FloretAppGlobal, TileLayer};
+use crate::text::{AppText, tr, tr_app, tr_fmt};
 use crate::views::widgets::{export_file_name, markdown_open_dialog, markdown_save_dialog};
 
 /// Asks for confirmation, then moves the note to the trash.
@@ -118,69 +119,80 @@ pub fn note_menu(
         TextKey::PinAsTile
     };
     let current_color = note.color;
-    let always_on_top = note.always_on_top;
+    let layer = TileLayer::of(&note);
+    let capabilities = WindowCapabilities::current();
     let current_category = note.category;
+    let set_layer = move |layer: TileLayer, cx: &mut App| {
+        let state = FloretAppGlobal::state(cx);
+        state.update(cx, |state, cx| state.set_note_layer(id, layer, cx));
+    };
 
-    menu.item(
-        PopupMenuItem::new(tr(cx, pin_label))
-            .icon(Icon::new(pin_icon))
-            .on_click(move |_, _, cx| {
-                let state = FloretAppGlobal::state(cx);
-                state.update(cx, |state, cx| state.toggle_note_pinned(id, cx));
-            }),
-    )
-    .item(
-        PopupMenuItem::new(tr(cx, tile_label))
-            .icon(Icon::new(Lucide::StickyNote))
-            .on_click(move |_, _, cx| toggle_tile(id, cx)),
-    )
-    .item(
-        PopupMenuItem::new(tr(cx, TextKey::AlwaysOnTop))
-            .checked(always_on_top)
-            .on_click(move |_, _, cx| {
-                let state = FloretAppGlobal::state(cx);
-                state.update(cx, |state, cx| {
-                    state.set_note_always_on_top(id, !always_on_top, cx);
-                });
-            }),
-    )
-    .separator()
-    .submenu(
-        tr(cx, TextKey::ColorLabel),
-        window,
-        cx,
-        move |menu, _, cx| {
-            NoteColor::ALL.into_iter().fold(menu, |menu, color| {
-                menu.item(
-                    PopupMenuItem::new(tr(cx, TextKey::from(color)))
-                        .checked(color == current_color)
-                        .on_click(move |_, _, cx| {
-                            let state = FloretAppGlobal::state(cx);
-                            state.update(cx, |state, cx| state.set_note_color(id, color, cx));
-                        }),
-                )
-            })
-        },
-    )
-    .submenu(
-        tr(cx, TextKey::MoveToCategory),
-        window,
-        cx,
-        move |menu, _, cx| category_items(menu, id, &current_category, cx),
-    )
-    .separator()
-    .item(
-        PopupMenuItem::new(tr(cx, TextKey::ExportMarkdown))
-            .icon(Icon::new(Lucide::Upload))
-            .on_click(move |_, window, cx| export_note(id, window, cx)),
-    )
-    .separator()
-    .item(
-        PopupMenuItem::new(tr(cx, TextKey::DeleteNote))
-            .icon(Icon::new(Lucide::Trash))
-            .danger()
-            .on_click(move |_, window, cx| confirm_delete_note(id, window, cx)),
-    )
+    let mut menu = menu
+        .item(
+            PopupMenuItem::new(tr(cx, pin_label))
+                .icon(Icon::new(pin_icon))
+                .on_click(move |_, _, cx| {
+                    let state = FloretAppGlobal::state(cx);
+                    state.update(cx, |state, cx| state.toggle_note_pinned(id, cx));
+                }),
+        )
+        .item(
+            PopupMenuItem::new(tr(cx, tile_label))
+                .icon(Icon::new(Lucide::StickyNote))
+                .on_click(move |_, _, cx| toggle_tile(id, cx)),
+        );
+    // Tile layers only where the platform can keep them (see TileLayer).
+    if capabilities.always_on_top {
+        menu = menu.item(
+            PopupMenuItem::new(tr(cx, TextKey::AlwaysOnTop))
+                .checked(layer == TileLayer::AlwaysOnTop)
+                .on_click(move |_, _, cx| set_layer(layer.toggle_on_top(), cx)),
+        );
+    }
+    if capabilities.desktop_layer {
+        menu = menu.item(
+            PopupMenuItem::new(tr_app(cx, AppText::PinToDesktop))
+                .checked(layer == TileLayer::Desktop)
+                .on_click(move |_, _, cx| set_layer(layer.toggle_desktop(), cx)),
+        );
+    }
+    menu.separator()
+        .submenu(
+            tr(cx, TextKey::ColorLabel),
+            window,
+            cx,
+            move |menu, _, cx| {
+                NoteColor::ALL.into_iter().fold(menu, |menu, color| {
+                    menu.item(
+                        PopupMenuItem::new(tr(cx, TextKey::from(color)))
+                            .checked(color == current_color)
+                            .on_click(move |_, _, cx| {
+                                let state = FloretAppGlobal::state(cx);
+                                state.update(cx, |state, cx| state.set_note_color(id, color, cx));
+                            }),
+                    )
+                })
+            },
+        )
+        .submenu(
+            tr(cx, TextKey::MoveToCategory),
+            window,
+            cx,
+            move |menu, _, cx| category_items(menu, id, &current_category, cx),
+        )
+        .separator()
+        .item(
+            PopupMenuItem::new(tr(cx, TextKey::ExportMarkdown))
+                .icon(Icon::new(Lucide::Upload))
+                .on_click(move |_, window, cx| export_note(id, window, cx)),
+        )
+        .separator()
+        .item(
+            PopupMenuItem::new(tr(cx, TextKey::DeleteNote))
+                .icon(Icon::new(Lucide::Trash))
+                .danger()
+                .on_click(move |_, window, cx| confirm_delete_note(id, window, cx)),
+        )
 }
 
 /// "Uncategorized" plus every category, the note's current one checked.

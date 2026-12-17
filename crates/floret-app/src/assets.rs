@@ -15,20 +15,25 @@ pub use gpui_kit::assets::IconName as Lucide;
 gpui_kit::assets::icon_assets!(
     FloretIcons,
     [
+        AppWindow,
         Bold,
         BookOpenText,
+        BringToFront,
         Clipboard,
         ClipboardPaste,
         Code,
         Columns2,
         Download,
+        Eraser,
         FilePlus,
         Flower2,
+        FolderInput,
         FolderPlus,
         Heading,
         Image,
         ImagePlus,
         Italic,
+        Keyboard,
         Lightbulb,
         Link,
         List,
@@ -42,7 +47,10 @@ gpui_kit::assets::icon_assets!(
         Pin,
         PinOff,
         Quote,
+        RotateCcw,
         Save,
+        Scale,
+        SendToBack,
         SquareCode,
         SquarePen,
         StickyNote,
@@ -51,7 +59,6 @@ gpui_kit::assets::icon_assets!(
         Tag,
         Trash,
         Upload,
-        AppWindow,
     ]
 );
 
@@ -87,6 +94,25 @@ mod tests {
             Lucide::Flower2,
             Lucide::ListTodo,
             Lucide::Trash,
+            // Tile, quick-note, settings and about windows.
+            Lucide::AppWindow,
+            Lucide::BringToFront,
+            Lucide::SendToBack,
+            Lucide::Keyboard,
+            Lucide::FolderInput,
+            Lucide::Eraser,
+            Lucide::RotateCcw,
+            Lucide::Scale,
+            Lucide::PencilLine,
+            // Component icons Floret relies on through the fallback.
+            Lucide::Close,
+            Lucide::Check,
+            Lucide::FolderOpen,
+            Lucide::HardDrive,
+            Lucide::Palette,
+            Lucide::Settings2,
+            Lucide::Github,
+            Lucide::Heart,
         ] {
             let path = icon.path();
             let bytes = FloretAssets.load(&path).expect("load").expect("embedded");

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use floret_core::i18n::TextKey;
-use floret_core::model::{Note, NoteColor, NoteId, ViewMode};
+use floret_core::model::{Note, NoteId, ViewMode};
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
@@ -34,7 +34,9 @@ use crate::theme::note_palette_for;
 use crate::views::editor::{NoteEditorEvent, NoteEditorPane, SaveStatus};
 use crate::views::note_actions;
 use crate::views::preview::{MarkdownPreviewPane, PreviewEvent};
-use crate::views::widgets::{blossom_badge, color_dot, empty_state, relative_time};
+use crate::views::widgets::{
+    blossom_badge, color_dot, color_swatches, empty_state, relative_time, title_bar_controls,
+};
 use crate::views::{centered_window_options, open_in_slot};
 
 /// How long a toast stays in the status bar.
@@ -221,7 +223,8 @@ impl MainWindow {
             AppEvent::Toast { message, is_error } => {
                 self.show_toast(message.clone(), *is_error, cx);
             }
-            AppEvent::RequestOpenTile(_)
+            AppEvent::FlushEditors
+            | AppEvent::RequestOpenTile(_)
             | AppEvent::RequestOpenQuickNote
             | AppEvent::RequestOpenSettings
             | AppEvent::RequestOpenAbout
@@ -419,10 +422,8 @@ impl MainWindow {
                         }),
                 )
                 .child(
-                    h_flex()
-                        .flex_none()
+                    title_bar_controls()
                         .gap_1()
-                        .items_center()
                         .child(mode_group)
                         .child(div().w(px(6.)))
                         .child(
@@ -852,25 +853,9 @@ impl MainWindow {
             note.category.clone().into()
         };
         let current_category = note.category.clone();
-        let colors = NoteColor::ALL.into_iter().map(|color| {
-            let selected = color == note.color;
-            let palette = note_palette_for(color, cx);
-            div()
-                .id(("note-color", color as usize))
-                .p(px(2.))
-                .rounded_full()
-                .border_1()
-                .border_color(if selected {
-                    palette.accent
-                } else {
-                    gpui_kit::transparent_black()
-                })
-                .cursor_pointer()
-                .child(color_dot(color, px(12.), cx))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.app
-                        .update(cx, |state, cx| state.set_note_color(id, color, cx));
-                }))
+        let colors = color_swatches(note.color, px(12.), cx, move |color, _, cx| {
+            let state = FloretAppGlobal::state(cx);
+            state.update(cx, |state, cx| state.set_note_color(id, color, cx));
         });
 
         h_flex()
@@ -888,7 +873,7 @@ impl MainWindow {
                         .bordered(false),
                 ),
             )
-            .child(h_flex().gap_0p5().items_center().children(colors))
+            .child(colors)
             .child(
                 Button::new("note-category")
                     .icon(Lucide::Tag)

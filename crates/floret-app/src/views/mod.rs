@@ -11,6 +11,7 @@ pub mod note_actions;
 pub mod notepad;
 pub mod preview;
 pub mod settings;
+pub mod shortcuts;
 pub mod tile;
 pub(crate) mod widgets;
 
@@ -31,14 +32,29 @@ pub(crate) fn open_in_slot<V: Render + 'static>(
     cx: &mut App,
     build: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
 ) {
+    open_in_slot_with(slot, options, true, cx, build);
+}
+
+/// [`open_in_slot`], optionally without activating the window (and the
+/// app): restored desktop tiles must not steal focus at login.
+pub(crate) fn open_in_slot_with<V: Render + 'static>(
+    slot: WindowSlot,
+    mut options: WindowOptions,
+    activate: bool,
+    cx: &mut App,
+    build: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
+) {
     let state = FloretAppGlobal::state(cx);
     if let Some(handle) = state.read(cx).windows.get(slot) {
-        focus_window(handle, cx);
+        if activate {
+            focus_window(handle, cx);
+        }
         return;
     }
     if !state.update(cx, |state, _| state.windows.begin_open(slot)) {
         return;
     }
+    options.focus = activate;
     let task = gpui_kit::open_window(options, cx, build);
     cx.spawn(async move |cx| {
         let handle = match task.await {
@@ -50,7 +66,9 @@ pub(crate) fn open_in_slot<V: Render + 'static>(
         };
         cx.update(|cx| {
             state.update(cx, |state, _| state.windows.finish_open(slot, handle));
-            if let Some(handle) = handle {
+            if let Some(handle) = handle
+                && activate
+            {
                 focus_window(handle, cx);
             }
         });

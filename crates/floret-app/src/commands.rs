@@ -41,6 +41,7 @@ fn route_window_requests(state: &Entity<AppState>, cx: &mut App) {
         AppEvent::NotesChanged
         | AppEvent::ActiveNoteChanged(_)
         | AppEvent::ConfigChanged
+        | AppEvent::FlushEditors
         | AppEvent::Toast { .. } => {}
     })
     .detach();
@@ -125,8 +126,9 @@ pub fn open_file(path: &std::path::Path, cx: &mut App) {
     views::main_window::open_or_focus_main_window(cx);
 }
 
-/// Reopens the tiles that were open when the app last quit.
-pub fn restore_tiles(cx: &mut App) {
+/// Reopens the tiles that were open when the app last quit, without taking
+/// focus. Returns how many tiles were requested.
+pub fn restore_tiles(cx: &mut App) -> usize {
     let state = FloretAppGlobal::state(cx);
     let tiles: Vec<_> = state
         .read(cx)
@@ -135,9 +137,18 @@ pub fn restore_tiles(cx: &mut App) {
         .filter(|note| note.tile_open)
         .map(|note| note.id)
         .collect();
-    for id in tiles {
-        views::tile::open_tile_window(id, cx);
+    for &id in &tiles {
+        views::tile::restore_tile_window(id, cx);
     }
+    tiles.len()
+}
+
+/// Whether startup should open the main window. A hidden start (launch at
+/// login) stays out of the way only while something else keeps the app
+/// reachable: the tray icon or at least one restored tile. Otherwise the
+/// user would be left with an invisible process.
+pub fn should_open_main_window(hidden: bool, tray_active: bool, restored_tiles: usize) -> bool {
+    !hidden || !(tray_active || restored_tiles > 0)
 }
 
 /// Reopens every note marked as a tile and brings note windows forward.
@@ -210,4 +221,22 @@ fn notes_hidden(cx: &App) -> bool {
 
 fn set_notes_hidden(hidden: bool, cx: &mut App) {
     cx.set_global(NotesHidden(hidden));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_open_main_window;
+
+    #[test]
+    fn hidden_start_needs_a_way_back() {
+        // A normal start always shows the main window.
+        assert!(should_open_main_window(false, true, 3));
+        assert!(should_open_main_window(false, false, 0));
+        // Hidden: the tray or a restored tile keeps Floret reachable.
+        assert!(!should_open_main_window(true, true, 0));
+        assert!(!should_open_main_window(true, false, 2));
+        assert!(!should_open_main_window(true, true, 1));
+        // Nothing visible at all: fall back to the main window.
+        assert!(should_open_main_window(true, false, 0));
+    }
 }

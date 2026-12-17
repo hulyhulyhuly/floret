@@ -247,6 +247,7 @@ text_catalog! {
     TileDoubleClickToEdit => "Double-Click Tile to Edit", "按兩下磁貼以編輯", "双击磁贴进行编辑";
     ShortcutNewNote => "New note", "新增筆記", "新建笔记";
     ShortcutToggleNotes => "Show / hide notes", "顯示／隱藏筆記", "显示/隐藏笔记";
+    ShortcutToggleMain => "Show / hide main window", "顯示／隱藏主視窗", "显示/隐藏主窗口";
     ShortcutDisabled => "Disabled", "已停用", "已禁用";
     ShortcutRecordHint => "Press a key combination…", "請按下快捷鍵組合…", "请按下快捷键组合…";
     DataDirectory => "Data Directory", "資料目錄", "数据目录";

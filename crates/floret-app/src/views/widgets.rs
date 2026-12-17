@@ -1,13 +1,21 @@
 //! Small building blocks shared by several windows.
 
+use std::rc::Rc;
+
 use chrono::{DateTime, Local, Utc};
+use floret_core::i18n::TextKey;
 use floret_core::model::NoteColor;
 use floret_core::storage::IMAGE_EXTENSIONS;
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _};
-use gpui_kit::{App, Div, IntoElement, ParentElement as _, Pixels, Styled as _, Window, div, px};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, WindowExt as _, h_flex};
+use gpui_kit::{
+    App, Div, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+};
 
 use crate::assets::Lucide;
-use crate::text::{AppText, tr_app, tr_app_fmt};
+use crate::text::{AppText, tr, tr_app, tr_app_fmt};
 use crate::theme::{blossom_heart, blossom_petal, note_palette_for};
 
 /// A round swatch of a note color.
@@ -20,6 +28,70 @@ pub(crate) fn color_dot(color: NoteColor, diameter: Pixels, cx: &App) -> Div {
         .bg(palette.dot)
         .border_1()
         .border_color(palette.border)
+}
+
+/// A row for clickable controls inside a `TitleBar`.
+///
+/// The bar is a window drag region. On Windows the OS asks GPUI which area
+/// is under the pointer and starts a native move for the drag region, so a
+/// control's press would never reach it; on macOS and Linux the bar starts
+/// the move itself. Occluding the row keeps the drag region out of the hit
+/// test (and the bar's handlers quiet) wherever a control sits, while the
+/// rest of the bar still drags the window.
+pub(crate) fn title_bar_controls() -> Div {
+    h_flex().flex_none().items_center().occlude()
+}
+
+/// One clickable dot per note color, the `current` one ringed. Usable in a
+/// title bar when placed inside [`title_bar_controls`].
+pub(crate) fn color_swatches(
+    current: NoteColor,
+    diameter: Pixels,
+    cx: &App,
+    on_pick: impl Fn(NoteColor, &mut Window, &mut App) + 'static,
+) -> Div {
+    let on_pick = Rc::new(on_pick);
+    h_flex()
+        .flex_none()
+        .gap_0p5()
+        .items_center()
+        .children(NoteColor::ALL.into_iter().map(|color| {
+            let palette = note_palette_for(color, cx);
+            let name: SharedString = tr(cx, TextKey::from(color)).into();
+            let on_pick = on_pick.clone();
+            div()
+                .id(("note-color", color as usize))
+                .flex_none()
+                .p(px(2.))
+                .rounded_full()
+                .border_1()
+                .border_color(if color == current {
+                    palette.accent
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .cursor_pointer()
+                .hover(|this| this.border_color(palette.border))
+                .tooltip(move |window, cx| Tooltip::new(name.clone()).build(window, cx))
+                .child(color_dot(color, diameter, cx))
+                .on_click(move |_, window, cx| on_pick(color, window, cx))
+        }))
+}
+
+/// Shows an app toast in `window` (the main window has its own status-bar
+/// toasts; other windows use the component notification layer).
+pub(crate) fn show_window_toast(
+    message: SharedString,
+    is_error: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let notification = if is_error {
+        Notification::error(message)
+    } else {
+        Notification::success(message)
+    };
+    window.push_notification(notification, cx);
 }
 
 /// Floret's blossom mark, used in title bars.

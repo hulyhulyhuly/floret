@@ -27,7 +27,7 @@ use gpui_kit::{
 
 use crate::actions::{EDITOR_CONTEXT, PasteImage, SaveNote};
 use crate::assets::Lucide;
-use crate::state::{AppState, FloretAppGlobal};
+use crate::state::{AppEvent, AppState, FloretAppGlobal};
 use crate::text::{AppText, tr, tr_app, tr_app_fmt};
 use crate::views::widgets::image_open_dialog;
 
@@ -93,6 +93,12 @@ impl NoteEditorPane {
             cx.subscribe_in(&editor, window, Self::on_editor_event),
             cx.observe_in(&app, window, |this, app, window, cx| {
                 this.on_app_changed(&app, window, cx);
+            }),
+            // Moving the data folder copies it; unsaved text must be in it.
+            cx.subscribe(&app, |this, _, event: &AppEvent, cx| {
+                if matches!(event, AppEvent::FlushEditors) {
+                    this.flush(cx);
+                }
             }),
             // Unsaved text must survive quitting from the tray or a shortcut.
             cx.on_app_quit(|this, cx| {

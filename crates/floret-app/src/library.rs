@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use floret_core::model::{
-    CategoryName, Note, NoteColor, NoteGeometry, NoteId, display_order, search_notes,
+    CategoryName, Note, NoteColor, NoteGeometry, NoteId, NoteKind, display_order, search_notes,
 };
 use floret_core::storage::{DeleteMode, FsNoteStore, NoteStore as _};
 use floret_core::{CoreError, Result};
@@ -181,8 +181,13 @@ impl NoteLibrary {
         self.modify(id, |note| replace(&mut note.tile_open, open))
     }
 
-    pub fn set_always_on_top(&mut self, id: NoteId, on_top: bool) -> Result<bool> {
-        self.modify(id, |note| replace(&mut note.always_on_top, on_top))
+    /// Sets the note's presentation kind and always-on-top flag together,
+    /// so a layer change is one write.
+    pub fn set_layer(&mut self, id: NoteId, kind: NoteKind, on_top: bool) -> Result<bool> {
+        self.modify(id, |note| {
+            let kind_changed = replace(&mut note.kind, kind);
+            replace(&mut note.always_on_top, on_top) | kind_changed
+        })
     }
 
     /// Stores window geometry (sanitized, so it always round-trips as JSON).
@@ -559,5 +564,54 @@ mod tests {
         assert!(library.update_geometry(note.id, broken).expect("save"));
         let stored = reloaded(&library).note(note.id).expect("note").geometry;
         assert_eq!(stored, broken.sanitized());
+    }
+
+    #[test]
+    fn tile_state_round_trips_through_the_store() {
+        let (_dir, mut library) = library();
+        let note = library
+            .create_note("x", "", NoteColor::Yellow)
+            .expect("create");
+        let geometry = NoteGeometry {
+            x: -40.0,
+            y: 12.5,
+            width: 260.0,
+            height: 180.0,
+        };
+        assert!(library.set_tile_open(note.id, true).expect("open"));
+        assert!(
+            library
+                .update_geometry(note.id, geometry)
+                .expect("geometry")
+        );
+        assert!(
+            library
+                .set_layer(note.id, NoteKind::Tile, false)
+                .expect("layer")
+        );
+        assert!(
+            !library
+                .set_layer(note.id, NoteKind::Tile, false)
+                .expect("unchanged"),
+            "an unchanged layer is not a write"
+        );
+
+        let disk = reloaded(&library);
+        let stored = disk.note(note.id).expect("note");
+        assert!(stored.tile_open);
+        assert_eq!(stored.geometry, geometry);
+        assert_eq!(stored.kind, NoteKind::Tile);
+        assert!(!stored.always_on_top);
+
+        assert!(
+            library
+                .set_layer(note.id, NoteKind::Sticky, true)
+                .expect("on top")
+        );
+        let stored = reloaded(&library).note(note.id).expect("note").clone();
+        assert_eq!(
+            (stored.kind, stored.always_on_top),
+            (NoteKind::Sticky, true)
+        );
     }
 }
