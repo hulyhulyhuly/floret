@@ -1,0 +1,111 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/floret-core",
+    "crates/floret-platform",
+    "crates/floret-app",
+]
+default-members = ["crates/floret-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["Huly"]
+repository = "https://github.com/hulyhulyhuly/floret"
+publish = false
+
+[workspace.dependencies]
+# Internal crates
+floret-core = { path = "crates/floret-core" }
+floret-platform = { path = "crates/floret-platform" }
+
+# GUI: gpui-kit is the single facade over GPUI, GPUI Base, GPUI Component and
+# the bundled icon assets. Default features are disabled to drop `web-threads`
+# (only meaningful for wasm builds) while keeping the native desktop stack.
+gpui-kit = { version = "1.0.0", default-features = false, features = [
+    "gpui-pre",
+    "component",
+    "assets",
+    "x11",
+    "syntect",
+] }
+
+# Core (GUI-free)
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+chrono = { version = "0.4.46", default-features = false, features = ["clock", "std", "serde"] }
+uuid = { version = "1.29.3", features = ["v7", "serde"] }
+thiserror = "2.0.21"
+dirs = "7.0.0"
+trash = "5.4.2"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
+anyhow = "1.0.105"
+tempfile = "3.27.0"
+# Same parser gpui-component uses for `TextView::markdown`, so derived titles
+# match what the renderer shows and the crate is compiled only once.
+markdown = "1.0.0"
+
+# Platform / app integration
+# `ksni` replaces the default GTK/libappindicator backend on Linux: GPUI runs no
+# GTK main loop, and ksni needs no libgtk-3/libappindicator system packages.
+# The feature has no effect on Windows or macOS.
+tray-icon = { version = "0.28.0", default-features = false, features = ["ksni"] }
+global-hotkey = "0.11.0"
+arboard = "3.7.0"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
+rfd = "0.18.0"
+open = "5.4.5"
+# 0.12 matches GPUI's own parking_lot, avoiding a second copy of the crate (0.13 exists).
+parking_lot = "0.12.5"
+
+[workspace.lints.cargo]
+# Temporary: `arboard`, `rfd` and `open` are vetted and pinned above for the app
+# layer but not consumed yet. Restore the default (`warn`) once they are used,
+# or drop them if GPUI's built-ins (clipboard images, `open_url`,
+# `open_with_system`, `prompt_for_paths`) turn out to be sufficient.
+unused_workspace_dependencies = "allow"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+redundant_clone = "deny"
+print_stdout = "warn"
+print_stderr = "warn"
+large_enum_variant = "warn"
+needless_pass_by_value = "warn"
+manual_let_else = "warn"
+semicolon_if_nothing_returned = "warn"
+type_complexity = "allow"
+
+[profile.dev]
+debug = "limited"
+
+# GPUI and its rendering/text/layout stack are unusably slow at opt-level 0;
+# optimizing just these packages keeps incremental builds of our own crates fast.
+[profile.dev.package.gpui]
+opt-level = 3
+[profile.dev.package.gpui_platform]
+opt-level = 3
+[profile.dev.package.taffy]
+opt-level = 3
+[profile.dev.package.ttf-parser]
+opt-level = 3
+[profile.dev.package.resvg]
+opt-level = 3
+[profile.dev.package.smol]
+opt-level = 3
+[profile.dev.package.markdown]
+opt-level = 3
+[profile.dev.package.syntect]
+opt-level = 3
+
+[profile.release]
+strip = "symbols"
+lto = "thin"

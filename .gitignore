@@ -1,0 +1,32 @@
+# Rust build output
+/target/
+**/*.rs.bk
+*.pdb
+
+# IDE / editor
+.idea/
+.vscode/
+.fleet/
+.zed/
+*.iml
+*.swp
+*.swo
+*~
+
+# OS files
+.DS_Store
+.AppleDouble
+.LSOverride
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# Local runtime data (dev-time note stores, configs, logs)
+/data/
+/.floret/
+*.log
+
+# Environment / secrets
+.env
+.env.*

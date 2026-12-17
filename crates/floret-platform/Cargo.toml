@@ -1,0 +1,20 @@
+[package]
+name = "floret-platform"
+description = "Floret OS integration: tray, global hotkeys, autostart, single-instance and native window hints."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+tracing.workspace = true
+parking_lot.workspace = true
+tray-icon.workspace = true
+global-hotkey.workspace = true
+image.workspace = true
+
+[lints]
+workspace = true
