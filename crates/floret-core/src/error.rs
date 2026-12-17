@@ -31,6 +31,34 @@ pub enum CoreError {
         #[source]
         source: trash::Error,
     },
+
+    /// The name violates [`crate::model::CategoryName`]'s rules.
+    #[error("invalid category name {0:?}")]
+    InvalidCategory(String),
+
+    #[error("category {0:?} already exists")]
+    CategoryExists(String),
+
+    #[error("category {0:?} not found")]
+    CategoryNotFound(String),
+
+    /// The extension is not in [`crate::storage::IMAGE_EXTENSIONS`].
+    #[error("unsupported image extension {0:?}")]
+    InvalidImageExtension(String),
+
+    #[error("refusing to store an empty image")]
+    EmptyImage,
+
+    /// A relative path tried to escape the directory it is confined to.
+    #[error("path {0} escapes its allowed directory")]
+    PathTraversal(PathBuf),
+
+    /// Only Markdown and plain-text files can be imported as notes.
+    #[error("unsupported import file {0}")]
+    UnsupportedImportFile(PathBuf),
+
+    #[error("data directory migration failed: {0}")]
+    Migration(String),
 }
 
 impl CoreError {
@@ -47,6 +75,41 @@ impl CoreError {
             source,
         }
     }
+
+    /// Whether this is an I/O error caused by a missing file or directory.
+    pub fn is_not_found(&self) -> bool {
+        matches!(self, Self::Io { source, .. } if source.kind() == std::io::ErrorKind::NotFound)
+    }
 }
 
 pub type Result<T, E = CoreError> = std::result::Result<T, E>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn not_found_is_detected_only_for_io_not_found() {
+        let missing = CoreError::io("x", std::io::Error::from(std::io::ErrorKind::NotFound));
+        let denied = CoreError::io(
+            "x",
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+        );
+        assert!(missing.is_not_found());
+        assert!(!denied.is_not_found());
+        assert!(!CoreError::EmptyImage.is_not_found());
+    }
+
+    #[test]
+    fn messages_include_the_offending_value() {
+        assert_eq!(
+            CoreError::InvalidCategory("a/b".into()).to_string(),
+            r#"invalid category name "a/b""#
+        );
+        assert!(
+            CoreError::PathTraversal(PathBuf::from("images/../x"))
+                .to_string()
+                .contains("images")
+        );
+    }
+}

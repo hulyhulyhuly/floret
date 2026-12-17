@@ -18,6 +18,9 @@ pub mod single_instance;
 pub mod tray;
 pub mod window_ext;
 
+#[cfg(target_os = "windows")]
+mod win32;
+
 /// Desktop operating systems Floret supports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Os {
@@ -48,8 +51,24 @@ pub enum PlatformError {
     #[error("{feature} is not supported on {os:?}")]
     Unsupported { feature: &'static str, os: Os },
 
+    #[error("invalid {what} {value:?}: {reason}")]
+    InvalidArgument {
+        what: &'static str,
+        value: String,
+        reason: &'static str,
+    },
+
+    #[error("the {0} directory could not be determined")]
+    DirectoryUnavailable(&'static str),
+
     #[error("invalid accelerator {accelerator:?}: {reason}")]
     InvalidAccelerator { accelerator: String, reason: String },
+
+    #[error("accelerator {accelerator:?} is already bound to {action:?}")]
+    HotkeyInUse {
+        accelerator: String,
+        action: hotkey::HotkeyAction,
+    },
 
     #[error("global hotkey error: {0}")]
     Hotkey(#[from] global_hotkey::Error),
@@ -65,6 +84,18 @@ pub enum PlatformError {
 
     #[error("failed to decode image: {0}")]
     Image(#[from] image::ImageError),
+
+    #[error("only a secondary instance can notify the primary")]
+    NotSecondary,
+
+    #[error("invalid instance message: {0}")]
+    InstanceMessage(#[from] serde_json::Error),
+
+    #[error("window handle unavailable: {0}")]
+    WindowHandle(#[from] raw_window_handle::HandleError),
+
+    #[error("invalid window handle: {0}")]
+    InvalidWindowHandle(&'static str),
 
     #[error(transparent)]
     Io(#[from] std::io::Error),
@@ -101,5 +132,18 @@ mod tests {
     fn unsupported_error_names_feature() {
         let message = PlatformError::unsupported("desktop layer").to_string();
         assert!(message.contains("desktop layer"));
+    }
+
+    #[test]
+    fn invalid_argument_error_names_value_and_reason() {
+        let message = PlatformError::InvalidArgument {
+            what: "app id",
+            value: "a/b".to_owned(),
+            reason: "must not contain path separators",
+        }
+        .to_string();
+        assert!(message.contains("app id"));
+        assert!(message.contains("\"a/b\""));
+        assert!(message.contains("path separators"));
     }
 }

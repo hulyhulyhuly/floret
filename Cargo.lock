@@ -1703,12 +1703,21 @@ dependencies = [
 name = "floret-platform"
 version = "0.1.0"
 dependencies = [
+ "dirs 7.0.0",
  "global-hotkey",
  "image",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
  "parking_lot",
+ "raw-window-handle",
+ "serde",
+ "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tracing",
  "tray-icon",
+ "uuid",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

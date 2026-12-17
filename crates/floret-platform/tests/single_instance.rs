@@ -1,0 +1,212 @@
+//! End-to-end single-instance tests over the real OS transport (named mutex +
+//! named pipe on Windows, `flock` + Unix domain socket elsewhere).
+//!
+//! Every test uses its own random key, so tests run in parallel and never
+//! interfere with a Floret instance the developer has running.
+
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use floret_platform::PlatformError;
+use floret_platform::single_instance::{
+    InstanceGuard, InstanceMessage, InstanceRole, NativeInstanceGuard,
+};
+
+const RECEIVE_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn unique_key() -> String {
+    format!("floret-test-{}", uuid::Uuid::now_v7().simple())
+}
+
+fn acquire_primary(key: &str) -> (NativeInstanceGuard, Receiver<InstanceMessage>) {
+    let (guard, receiver) = NativeInstanceGuard::acquire_with_key(key).expect("acquire primary");
+    assert_eq!(guard.role(), InstanceRole::Primary);
+    (guard, receiver.expect("primary gets a receiver"))
+}
+
+fn acquire_secondary(key: &str) -> NativeInstanceGuard {
+    let (guard, receiver) = NativeInstanceGuard::acquire_with_key(key).expect("acquire secondary");
+    assert_eq!(guard.role(), InstanceRole::Secondary);
+    assert!(receiver.is_none(), "secondary must not get a receiver");
+    guard
+}
+
+#[test]
+fn primary_receives_every_message_kind_from_a_secondary() {
+    let key = unique_key();
+    let (primary, receiver) = acquire_primary(&key);
+    let secondary = acquire_secondary(&key);
+
+    let messages = [
+        InstanceMessage::Activate,
+        InstanceMessage::NewNote,
+        InstanceMessage::OpenFile(PathBuf::from("test.md")),
+    ];
+    for message in &messages {
+        secondary.notify_primary(message).expect("notify primary");
+        assert_eq!(
+            receiver.recv_timeout(RECEIVE_TIMEOUT).expect("delivered"),
+            *message
+        );
+    }
+
+    drop(secondary);
+    drop(primary);
+    // The listener thread owned the sender; it is gone once the guard dropped.
+    assert_eq!(
+        receiver.recv_timeout(RECEIVE_TIMEOUT),
+        Err(RecvTimeoutError::Disconnected)
+    );
+}
+
+#[test]
+fn only_a_secondary_may_notify() {
+    let key = unique_key();
+    let (primary, _receiver) = acquire_primary(&key);
+    assert!(matches!(
+        primary.notify_primary(&InstanceMessage::Activate),
+        Err(PlatformError::NotSecondary)
+    ));
+}
+
+#[test]
+fn dropping_the_primary_releases_the_instance() {
+    let key = unique_key();
+    let (primary, _receiver) = acquire_primary(&key);
+    let stale_secondary = acquire_secondary(&key);
+    drop(primary);
+
+    // A secondary elected under the old primary fails fast instead of hanging.
+    let started = Instant::now();
+    let result = stale_secondary
+        .notify_primary_with_timeout(&InstanceMessage::Activate, Duration::from_millis(300));
+    assert!(result.is_err(), "nobody is listening any more");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "notify must respect its timeout, took {:?}",
+        started.elapsed()
+    );
+
+    // The next launch becomes primary and is reachable again.
+    let (_primary, receiver) = acquire_primary(&key);
+    let secondary = acquire_secondary(&key);
+    secondary
+        .notify_primary(&InstanceMessage::NewNote)
+        .expect("notify new primary");
+    assert_eq!(
+        receiver.recv_timeout(RECEIVE_TIMEOUT).expect("delivered"),
+        InstanceMessage::NewNote
+    );
+}
+
+#[test]
+fn repeated_acquire_and_release_cycles_stay_clean() {
+    let key = unique_key();
+    for _ in 0..5 {
+        let (primary, receiver) = acquire_primary(&key);
+        let secondary = acquire_secondary(&key);
+        secondary
+            .notify_primary(&InstanceMessage::Activate)
+            .expect("notify");
+        assert_eq!(
+            receiver.recv_timeout(RECEIVE_TIMEOUT).expect("delivered"),
+            InstanceMessage::Activate
+        );
+        drop(secondary);
+        drop(primary);
+    }
+}
+
+#[test]
+fn concurrent_secondaries_are_all_delivered() {
+    const SENDERS: usize = 4;
+    const MESSAGES_PER_SENDER: usize = 5;
+
+    let key = unique_key();
+    let (_primary, receiver) = acquire_primary(&key);
+
+    let senders: Vec<_> = (0..SENDERS)
+        .map(|sender| {
+            let key = key.clone();
+            thread::spawn(move || {
+                let secondary = acquire_secondary(&key);
+                for index in 0..MESSAGES_PER_SENDER {
+                    let path = PathBuf::from(format!("sender-{sender}/note-{index}.md"));
+                    secondary
+                        .notify_primary_with_timeout(
+                            &InstanceMessage::OpenFile(path),
+                            Duration::from_secs(10),
+                        )
+                        .expect("notify primary");
+                }
+            })
+        })
+        .collect();
+    for sender in senders {
+        sender.join().expect("sender thread");
+    }
+
+    let mut received: Vec<_> = (0..SENDERS * MESSAGES_PER_SENDER)
+        .map(|_| receiver.recv_timeout(RECEIVE_TIMEOUT).expect("delivered"))
+        .collect();
+    received.sort_by_key(|message| format!("{message:?}"));
+    let mut expected: Vec<_> = (0..SENDERS)
+        .flat_map(|sender| {
+            (0..MESSAGES_PER_SENDER).map(move |index| {
+                InstanceMessage::OpenFile(PathBuf::from(format!("sender-{sender}/note-{index}.md")))
+            })
+        })
+        .collect();
+    expected.sort_by_key(|message| format!("{message:?}"));
+    assert_eq!(received, expected);
+}
+
+#[test]
+fn a_silent_client_cannot_block_the_primary_forever() {
+    let key = unique_key();
+    let (primary, receiver) = acquire_primary(&key);
+
+    // A peer that connects and never writes; the primary hangs up on it after
+    // its per-connection deadline and keeps serving.
+    let _silent = open_silent_connection(&key);
+
+    let secondary = acquire_secondary(&key);
+    secondary
+        .notify_primary_with_timeout(&InstanceMessage::Activate, Duration::from_secs(10))
+        .expect("notify despite silent peer");
+    assert_eq!(
+        receiver.recv_timeout(RECEIVE_TIMEOUT).expect("delivered"),
+        InstanceMessage::Activate
+    );
+
+    // Dropping must not hang on the silent peer either.
+    let started = Instant::now();
+    drop(primary);
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[cfg(unix)]
+fn open_silent_connection(key: &str) -> std::os::unix::net::UnixStream {
+    let dir = dirs::runtime_dir().unwrap_or_else(std::env::temp_dir);
+    std::os::unix::net::UnixStream::connect(dir.join(format!("{key}.sock"))).expect("connect")
+}
+
+#[cfg(target_os = "windows")]
+fn open_silent_connection(key: &str) -> std::fs::File {
+    // Session-suffixed pipe name, as the guard builds it.
+    let mut session = 0;
+    // SAFETY: valid out-pointer.
+    let ok = unsafe {
+        windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId(
+            std::process::id(),
+            &mut session,
+        )
+    };
+    assert_ne!(ok, 0);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(format!(r"\\.\pipe\{key}-{session}"))
+        .expect("connect")
+}

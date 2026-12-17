@@ -1,5 +1,19 @@
 //! Persistence primitives: directory layout, crash-safe writes and the
 //! [`NoteStore`] contract implemented by concrete backends.
+//!
+//! [`FsNoteStore`] is the production backend; its on-disk layout under the
+//! data directory is:
+//!
+//! ```text
+//! notes/<uuid>.md     Markdown body only, readable by any editor
+//! meta/<uuid>.json    metadata sidecar (color, geometry, category, …)
+//! images/<uuid>.<ext> pasted or imported images
+//! categories.json     category names, so empty categories persist
+//! .seeded             marker: the first-run welcome note was handled
+//! ```
+
+mod fs_store;
+mod migrate;
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -8,6 +22,28 @@ use std::sync::RwLock;
 
 use crate::error::{CoreError, Result};
 use crate::model::{Note, NoteId};
+
+pub use fs_store::FsNoteStore;
+pub use migrate::migrate_data_dir;
+
+/// Directory of note bodies, relative to the data directory.
+pub const NOTES_DIR_NAME: &str = "notes";
+/// Directory of metadata sidecars, relative to the data directory.
+pub const META_DIR_NAME: &str = "meta";
+/// Directory of note images, relative to the data directory. Notes refer to
+/// images as `images/<file>`, relative to the data directory.
+pub const IMAGES_DIR_NAME: &str = "images";
+/// Category list, relative to the data directory.
+pub const CATEGORIES_FILE_NAME: &str = "categories.json";
+/// First-run marker, relative to the data directory.
+pub const SEEDED_MARKER_FILE_NAME: &str = ".seeded";
+/// Image file extensions accepted for storage (lowercase).
+pub const IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "webp", "gif", "svg"];
+
+/// Prefix and suffix of the temp files [`write_atomic`] creates; anything
+/// matching both is an in-flight or crashed write, never user data.
+pub(crate) const TEMP_FILE_PREFIX: &str = ".floret-";
+pub(crate) const TEMP_FILE_SUFFIX: &str = ".tmp";
 
 /// Resolved on-disk locations for configuration and user data.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,7 +80,19 @@ impl AppDirs {
     }
 
     pub fn notes_dir(&self) -> PathBuf {
-        self.data_dir.join("notes")
+        self.data_dir.join(NOTES_DIR_NAME)
+    }
+
+    pub fn meta_dir(&self) -> PathBuf {
+        self.data_dir.join(META_DIR_NAME)
+    }
+
+    pub fn images_dir(&self) -> PathBuf {
+        self.data_dir.join(IMAGES_DIR_NAME)
+    }
+
+    pub fn categories_file(&self) -> PathBuf {
+        self.data_dir.join(CATEGORIES_FILE_NAME)
     }
 }
 
@@ -66,6 +114,13 @@ pub trait NoteStore: Send + Sync {
     /// Inserts or replaces the note with the same id.
     fn save(&self, note: &Note) -> Result<()>;
     fn delete(&self, id: NoteId, mode: DeleteMode) -> Result<()>;
+
+    /// Notes matching `query` in `category`, in sidebar order; see
+    /// [`crate::model::search_notes`] for the exact semantics. UIs that
+    /// already hold the note list should call that function directly.
+    fn search(&self, query: &str, category: Option<&str>) -> Result<Vec<Note>> {
+        Ok(crate::model::search_notes(self.list()?, query, category))
+    }
 }
 
 /// Volatile store for tests and previews. `DeleteMode` is irrelevant here.
@@ -100,13 +155,14 @@ impl NoteStore for InMemoryNoteStore {
 }
 
 // A poisoned lock only means another thread panicked mid-operation; every
-// operation above leaves the map consistent, so recovering the guard is sound.
-fn read_lock<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+// operation guarded by these locks leaves the protected state consistent (or
+// is itself crash-safe on disk), so recovering the guard is sound.
+pub(crate) fn read_lock<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
     lock.read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn write_lock<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+pub(crate) fn write_lock<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
     lock.write()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -124,8 +180,8 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     std::fs::create_dir_all(dir).map_err(|e| CoreError::io(dir, e))?;
 
     let mut tmp = tempfile::Builder::new()
-        .prefix(".floret-")
-        .suffix(".tmp")
+        .prefix(TEMP_FILE_PREFIX)
+        .suffix(TEMP_FILE_SUFFIX)
         .tempfile_in(dir)
         .map_err(|e| CoreError::io(dir, e))?;
     tmp.write_all(bytes)
@@ -150,6 +206,11 @@ pub fn remove_file(path: &Path, mode: DeleteMode) -> Result<()> {
     }
 }
 
+/// Whether `name` is a temp file left by [`write_atomic`].
+pub(crate) fn is_temp_file_name(name: &str) -> bool {
+    name.starts_with(TEMP_FILE_PREFIX) && name.ends_with(TEMP_FILE_SUFFIX)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,6 +233,28 @@ mod tests {
             store.load(note.id),
             Err(CoreError::NoteNotFound(id)) if id == note.id
         ));
+        assert!(matches!(
+            store.delete(note.id, DeleteMode::Permanent),
+            Err(CoreError::NoteNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn in_memory_store_searches_through_trait_default() {
+        let store = InMemoryNoteStore::default();
+        let mut pinned = Note::new("alpha pinned");
+        pinned.pinned = true;
+        let plain = Note::new("alpha plain");
+        let other = Note::new("beta");
+        for note in [&plain, &pinned, &other] {
+            store.save(note).expect("save");
+        }
+        let found = store.search("ALPHA", None).expect("search");
+        assert_eq!(
+            found.iter().map(|n| n.id).collect::<Vec<_>>(),
+            vec![pinned.id, plain.id]
+        );
+        assert_eq!(store.search("", None).expect("search").len(), 3);
     }
 
     #[test]
@@ -197,6 +280,11 @@ mod tests {
 
         remove_file(&target, DeleteMode::Permanent).expect("remove");
         assert!(!target.exists());
+        assert!(
+            remove_file(&target, DeleteMode::Permanent)
+                .expect_err("already gone")
+                .is_not_found()
+        );
     }
 
     #[test]
@@ -204,5 +292,23 @@ mod tests {
         let dirs = AppDirs::rooted_at("/tmp/floret-test");
         assert!(dirs.config_file().ends_with("config/config.json"));
         assert!(dirs.notes_dir().ends_with("data/notes"));
+        assert!(dirs.meta_dir().ends_with("data/meta"));
+        assert!(dirs.images_dir().ends_with("data/images"));
+        assert!(dirs.categories_file().ends_with("data/categories.json"));
+    }
+
+    #[test]
+    fn temp_file_names_are_recognized() {
+        assert!(is_temp_file_name(".floret-abc123.tmp"));
+        assert!(!is_temp_file_name("floret-abc.tmp"));
+        assert!(!is_temp_file_name(".floret-abc.md"));
+    }
+
+    #[test]
+    fn image_prefix_matches_markdown_extraction() {
+        // `markdown::extract_local_images` and `FsNoteStore` agree on the
+        // `images/` prefix through this constant.
+        let refs = crate::markdown::extract_local_images("![x](images/a.png)");
+        assert_eq!(refs, vec![format!("{IMAGES_DIR_NAME}/a.png")]);
     }
 }

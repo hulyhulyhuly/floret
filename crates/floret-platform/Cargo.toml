@@ -15,6 +15,42 @@ parking_lot.workspace = true
 tray-icon.workspace = true
 global-hotkey.workspace = true
 image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# Same version GPUI uses, so `gpui::Window` handles flow in without conversion.
+raw-window-handle = { version = "0.6.2", features = ["std"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    # Gates the `SECURITY_ATTRIBUTES` parameter of the Create* functions below.
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    # `ProcessIdToSessionId`: named pipes are machine-global, so their names
+    # carry the session id that `Local\` mutex names get implicitly.
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSResponder",
+    "NSView",
+    "NSWindow",
+] }
+
+[target.'cfg(unix)'.dependencies]
+dirs.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+uuid.workspace = true
 
 [lints]
 workspace = true
