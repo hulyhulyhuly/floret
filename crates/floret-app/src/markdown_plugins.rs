@@ -1,0 +1,676 @@
+//! Markdown rendering for note previews.
+//!
+//! Three things the stock `TextView` does not do on its own:
+//!
+//! - **GitHub alerts** (`> [!NOTE]` …) render as tinted callouts with an
+//!   icon and a localized title ([`floret_markdown_extensions`]).
+//! - **Local images.** Notes reference pasted images as `images/<file>`,
+//!   relative to the data folder. The preview rewrites those references to
+//!   absolute `file:` URLs ([`prepare_markdown_for_preview`]) and installs an
+//!   image resolver that loads `file:` URLs from disk, because `TextView`
+//!   otherwise treats every image URL as a web address.
+//! - **Task checkboxes.** `TextView` reports clicks with byte ranges in the
+//!   text it shows; [`PreparedMarkdown`] maps them back to the task index
+//!   that `floret_core::markdown::toggle_task_checkbox` expects.
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use floret_core::storage::IMAGES_DIR_NAME;
+use gpui_kit::component::text::{MarkdownExtensions, TaskToggleEvent, TextView};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::{
+    App, Div, ElementId, Hsla, Image, ImageFormat, ImageSource, ParentElement as _, SharedString,
+    SharedUri, Styled as _, Window,
+};
+use markdown::mdast::Node;
+
+use crate::assets::Lucide;
+use crate::text::{AppText, tr_app};
+
+/// Called with the index of the clicked task checkbox, in document order.
+pub type TaskToggleHandler = Arc<dyn Fn(usize, &mut Window, &mut App) + Send + Sync>;
+
+/// GitHub alert kinds, rendered as block surfaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AlertKind {
+    Note,
+    Tip,
+    Important,
+    Warning,
+    Caution,
+}
+
+impl AlertKind {
+    const ALL: [Self; 5] = [
+        Self::Note,
+        Self::Tip,
+        Self::Important,
+        Self::Warning,
+        Self::Caution,
+    ];
+
+    /// The marker name (`[!NOTE]` matches case-insensitively).
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Note => "note",
+            Self::Tip => "tip",
+            Self::Important => "important",
+            Self::Warning => "warning",
+            Self::Caution => "caution",
+        }
+    }
+
+    const fn title(self) -> AppText {
+        match self {
+            Self::Note => AppText::AlertNote,
+            Self::Tip => AppText::AlertTip,
+            Self::Important => AppText::AlertImportant,
+            Self::Warning => AppText::AlertWarning,
+            Self::Caution => AppText::AlertCaution,
+        }
+    }
+
+    const fn icon(self) -> Lucide {
+        match self {
+            Self::Note => Lucide::Info,
+            Self::Tip => Lucide::Lightbulb,
+            Self::Important => Lucide::MessageSquareWarning,
+            Self::Warning => Lucide::TriangleAlert,
+            Self::Caution => Lucide::OctagonAlert,
+        }
+    }
+
+    /// Read at render time so theme switches need no re-parse.
+    fn accent(self, cx: &App) -> Hsla {
+        let colors = &cx.theme().colors;
+        match self {
+            Self::Note => colors.info,
+            Self::Tip => colors.success,
+            Self::Important => colors.magenta,
+            Self::Warning => colors.warning,
+            Self::Caution => colors.danger,
+        }
+    }
+}
+
+/// Markdown extensions for note previews: optional raw HTML, hidden front
+/// matter (core parses it too, so titles and task indices agree) and
+/// GitHub alert callouts.
+pub fn floret_markdown_extensions(raw_html: bool) -> MarkdownExtensions {
+    // The revision tells the view when a cached parse is stale; the HTML
+    // switch changes how the source parses.
+    let revision = if raw_html { 2 } else { 1 };
+    let mut extensions = MarkdownExtensions::default()
+        .raw_html(raw_html)
+        .frontmatter()
+        .parser_revision(revision);
+    for kind in AlertKind::ALL {
+        extensions = extensions.block_surface(kind.name(), move |_, cx: &mut App| {
+            alert_container(kind, cx)
+        });
+    }
+    extensions
+}
+
+fn alert_container(kind: AlertKind, cx: &App) -> Div {
+    let accent = kind.accent(cx);
+    v_flex()
+        .w_full()
+        .gap_1()
+        .py_2()
+        .px_3()
+        .border_l_4()
+        .border_color(accent)
+        .bg(accent.opacity(0.08))
+        .rounded_r(cx.theme().radius)
+        .child(
+            h_flex()
+                .gap_1p5()
+                .items_center()
+                .text_color(accent)
+                .font_semibold()
+                .child(Icon::new(kind.icon()).small())
+                .child(tr_app(cx, kind.title())),
+        )
+}
+
+/// A note body ready for `TextView`, with what is needed to map task clicks
+/// back and to load local images. Build it when the body changes, not on
+/// every frame.
+#[derive(Clone)]
+pub struct PreparedMarkdown {
+    text: SharedString,
+    images_dir: PathBuf,
+    has_local_images: bool,
+    /// Byte offsets of each task item's `[` in `text`, in document order.
+    task_markers: Arc<[usize]>,
+    /// Byte offsets where each task item starts in `text`.
+    task_items: Arc<[usize]>,
+    decoded_images: DecodedImages,
+}
+
+impl PreparedMarkdown {
+    pub fn new(markdown: &str, data_dir: &Path) -> Self {
+        let text = prepare_markdown_for_preview(markdown, data_dir);
+        // Only local image references are rewritten.
+        let has_local_images = text != markdown;
+        let (task_items, task_markers) = task_offsets(&text);
+        Self {
+            text: text.into(),
+            images_dir: data_dir.join(IMAGES_DIR_NAME),
+            has_local_images,
+            task_markers: task_markers.into(),
+            task_items: task_items.into(),
+            decoded_images: DecodedImages::default(),
+        }
+    }
+
+    /// The task index a checkbox click refers to.
+    pub fn task_index(&self, event: &TaskToggleEvent) -> Option<usize> {
+        self.task_index_at(event.marker_range().start, event.item_range().start)
+    }
+
+    fn task_index_at(&self, marker_start: usize, item_start: usize) -> Option<usize> {
+        self.task_markers
+            .iter()
+            .position(|offset| *offset == marker_start)
+            .or_else(|| {
+                self.task_items
+                    .iter()
+                    .position(|offset| *offset == item_start)
+            })
+    }
+
+    /// A selectable Markdown view of the note. Without a task handler the
+    /// checkboxes are display-only.
+    pub fn view(
+        &self,
+        id: impl Into<ElementId>,
+        raw_html: bool,
+        on_toggle_task: Option<TaskToggleHandler>,
+    ) -> TextView {
+        let mut view = TextView::markdown(id, self.text.clone())
+            .markdown_extensions(floret_markdown_extensions(raw_html))
+            .selectable(true);
+        if self.has_local_images {
+            view = view.image_source(image_resolver(
+                self.images_dir.clone(),
+                self.decoded_images.clone(),
+            ));
+        }
+        if let Some(handler) = on_toggle_task {
+            let prepared = self.clone();
+            view = view.on_task_toggle(move |event, window, cx| {
+                if let Some(index) = prepared.task_index(event) {
+                    handler(index, window, cx);
+                }
+            });
+        }
+        view
+    }
+}
+
+/// Rewrites `images/<file>` references (Markdown images, reference
+/// definitions and HTML `<img src>`) to absolute `file:` URLs under
+/// `data_dir`, leaving the note itself untouched. Code is never rewritten,
+/// and other URLs (web, `data:`, absolute paths) are kept as written.
+pub fn prepare_markdown_for_preview(markdown: &str, data_dir: &Path) -> String {
+    let Some(root) = floret_core::markdown::parse(markdown) else {
+        return markdown.to_owned();
+    };
+    let images_dir = data_dir.join(IMAGES_DIR_NAME);
+    let mut edits = Vec::new();
+    collect_image_edits(&root, markdown, &images_dir, &mut edits);
+    if edits.is_empty() {
+        return markdown.to_owned();
+    }
+    edits.sort_by_key(|(range, _)| range.start);
+    let mut out = String::with_capacity(markdown.len() + edits.len() * 64);
+    let mut cursor = 0;
+    for (range, replacement) in edits {
+        if range.start < cursor {
+            continue; // Overlap cannot happen for distinct nodes; stay safe.
+        }
+        out.push_str(&markdown[cursor..range.start]);
+        out.push_str(&replacement);
+        cursor = range.end;
+    }
+    out.push_str(&markdown[cursor..]);
+    out
+}
+
+fn collect_image_edits(
+    node: &Node,
+    source: &str,
+    images_dir: &Path,
+    edits: &mut Vec<(Range<usize>, String)>,
+) {
+    let span = node
+        .position()
+        .map(|position| position.start.offset..position.end.offset)
+        .filter(|span| span.end <= source.len());
+    if let Some(span) = span {
+        let found = match node {
+            Node::Image(_) => find_after(source, span.clone(), "](")
+                .into_iter()
+                .filter_map(|start| destination_at(source, start, span.end))
+                .find(|range| local_image_name(&source[range.clone()]).is_some())
+                .map(|range| vec![range]),
+            Node::Definition(_) => find_after(source, span.clone(), "]:")
+                .into_iter()
+                .next()
+                .and_then(|start| destination_at(source, start, span.end))
+                .map(|range| vec![range]),
+            Node::Html(_) => Some(html_img_sources(source, span)),
+            _ => None,
+        };
+        for range in found.into_iter().flatten() {
+            let raw = &source[range.clone()];
+            if let Some(name) = local_image_name(raw) {
+                let path = images_dir.join(name);
+                edits.push((range, path_to_file_url(&path.to_string_lossy())));
+            }
+        }
+    }
+    for child in node.children().into_iter().flatten() {
+        collect_image_edits(child, source, images_dir, edits);
+    }
+}
+
+/// Offsets just past each occurrence of `needle` within `span`.
+fn find_after(source: &str, span: Range<usize>, needle: &str) -> Vec<usize> {
+    let slice = &source[span.clone()];
+    slice
+        .match_indices(needle)
+        .map(|(index, _)| span.start + index + needle.len())
+        .collect()
+}
+
+/// The link destination starting at `start` (after optional whitespace):
+/// `<…>` including the brackets, or a run without spaces and with balanced
+/// parentheses.
+fn destination_at(source: &str, start: usize, end: usize) -> Option<Range<usize>> {
+    let bytes = source.as_bytes();
+    let mut i = start;
+    while i < end && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= end {
+        return None;
+    }
+    let begin = i;
+    if bytes[i] == b'<' {
+        let close = source[i..end].find('>')?;
+        return Some(begin..i + close + 1);
+    }
+    let mut depth = 0usize;
+    while i < end {
+        match bytes[i] {
+            b' ' | b'\t' | b'\r' | b'\n' => break,
+            b'(' => depth += 1,
+            b')' if depth == 0 => break,
+            b')' => depth -= 1,
+            b'\\' => i += 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    (i > begin).then_some(begin..i.min(end))
+}
+
+/// Value ranges of `src` attributes of `<img>` tags inside `span`.
+fn html_img_sources(source: &str, span: Range<usize>) -> Vec<Range<usize>> {
+    let slice = &source[span.clone()];
+    let lower = slice.to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut search = 0;
+    while let Some(tag) = lower[search..].find("<img") {
+        let tag_start = search + tag;
+        let tag_end = lower[tag_start..]
+            .find('>')
+            .map_or(lower.len(), |end| tag_start + end);
+        let tag_text = &lower[tag_start..tag_end];
+        if let Some(src) = find_attribute(tag_text, "src") {
+            out.push(span.start + tag_start + src.start..span.start + tag_start + src.end);
+        }
+        search = tag_end;
+    }
+    out
+}
+
+/// The value range of `name="…"`, `name='…'` or `name=…` in a lowercase tag.
+fn find_attribute(tag: &str, name: &str) -> Option<Range<usize>> {
+    let bytes = tag.as_bytes();
+    let mut from = 0;
+    while let Some(found) = tag[from..].find(name) {
+        let at = from + found;
+        from = at + name.len();
+        // Must be a whole attribute name: preceded by whitespace.
+        if at == 0 || !bytes[at - 1].is_ascii_whitespace() {
+            continue;
+        }
+        let mut i = at + name.len();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b'=') {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        return match bytes.get(i)? {
+            quote @ (b'"' | b'\'') => {
+                let close = tag[i + 1..].find(*quote as char)?;
+                Some(i + 1..i + 1 + close)
+            }
+            _ => {
+                let end = tag[i..]
+                    .find(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
+                    .map_or(tag.len(), |end| i + end);
+                Some(i..end)
+            }
+        };
+    }
+    None
+}
+
+/// The file name of an `images/<file>` destination (optionally `./`-prefixed
+/// or `<…>`-wrapped, percent-encoded, with a query or fragment), if it is a
+/// plain file directly inside the images folder.
+fn local_image_name(raw: &str) -> Option<String> {
+    let raw = raw
+        .strip_prefix('<')
+        .and_then(|inner| inner.strip_suffix('>'))
+        .unwrap_or(raw);
+    let raw = raw.strip_prefix("./").unwrap_or(raw);
+    let rest = raw.strip_prefix(IMAGES_DIR_NAME)?.strip_prefix('/')?;
+    let rest = rest.split(['?', '#']).next().unwrap_or_default();
+    let name = percent_decode(rest)?;
+    let valid = !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\\', ':'])
+        && !name.chars().any(char::is_control);
+    valid.then_some(name)
+}
+
+/// Item and `[` marker offsets of every task list item, in document order —
+/// the order `toggle_task_checkbox` counts in.
+fn task_offsets(text: &str) -> (Vec<usize>, Vec<usize>) {
+    fn walk(node: &Node, text: &str, items: &mut Vec<usize>, markers: &mut Vec<usize>) {
+        if let Node::ListItem(item) = node
+            && item.checked.is_some()
+            && let Some(position) = &item.position
+        {
+            let start = position.start.offset;
+            items.push(start);
+            // Only indentation, quote markers and the list marker precede
+            // the task marker, none of which contain `[`.
+            let marker = text[start..].find('[').map_or(start, |at| start + at);
+            markers.push(marker);
+        }
+        for child in node.children().into_iter().flatten() {
+            walk(child, text, items, markers);
+        }
+    }
+    let mut items = Vec::new();
+    let mut markers = Vec::new();
+    if let Some(root) = floret_core::markdown::parse(text) {
+        walk(&root, text, &mut items, &mut markers);
+    }
+    (items, markers)
+}
+
+// ----- URLs ------------------------------------------------------------------
+
+/// `file:` URL of an absolute path. Backslashes become `/`, and everything
+/// except unreserved characters, `/` and `:` is percent-encoded, so the URL
+/// never ends a Markdown destination or an HTML attribute early.
+pub fn path_to_file_url(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    let mut url = String::with_capacity(normalized.len() + 8);
+    if normalized.starts_with("//") {
+        url.push_str("file:"); // UNC: //server/share → file://server/share
+    } else if normalized.starts_with('/') {
+        url.push_str("file://");
+    } else {
+        url.push_str("file:///"); // Drive path: C:/… → file:///C:/…
+    }
+    for byte in normalized.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~/:".contains(&byte) {
+            url.push(char::from(byte));
+        } else {
+            // Writing into a String cannot fail.
+            let _ = write!(url, "%{byte:02X}");
+        }
+    }
+    url
+}
+
+/// The path a `file:` URL names, as written by [`path_to_file_url`].
+pub fn file_url_to_path(url: &str) -> Option<String> {
+    let rest = url
+        .get(..7)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("file://"))
+        .map(|_| &url[7..])?;
+    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+    let decoded = percent_decode(rest)?;
+    let bytes = decoded.as_bytes();
+    let path = if !decoded.starts_with('/') {
+        format!("//{decoded}") // file://server/share → //server/share
+    } else if bytes.len() >= 3 && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
+        decoded[1..].to_owned() // /C:/… → C:/…
+    } else {
+        decoded
+    };
+    Some(path)
+}
+
+fn percent_decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = text.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+// ----- Image loading -----------------------------------------------------------
+
+/// `data:` images decoded once per prepared note, so frames don't decode
+/// (and re-upload) the same bytes again.
+#[derive(Clone, Default)]
+struct DecodedImages(Arc<Mutex<HashMap<String, Arc<Image>>>>);
+
+impl DecodedImages {
+    fn get(&self, url: &str) -> Option<Arc<Image>> {
+        let mut cache = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(image) = cache.get(url) {
+            return Some(image.clone());
+        }
+        let image = Arc::new(decode_data_url(url)?);
+        cache.insert(url.to_owned(), image.clone());
+        Some(image)
+    }
+}
+
+/// Resolves the URLs of a prepared note: `file:` URLs and leftover
+/// `images/…` paths load from disk, `data:` URLs decode inline, anything
+/// else goes to GPUI's default loader.
+fn image_resolver(
+    images_dir: PathBuf,
+    decoded: DecodedImages,
+) -> impl Fn(&SharedUri) -> ImageSource + Send + Sync + 'static {
+    move |uri| {
+        let url: &str = uri.as_ref();
+        if let Some(path) = file_url_to_path(url) {
+            return ImageSource::from(PathBuf::from(path));
+        }
+        if url.starts_with("data:")
+            && let Some(image) = decoded.get(url)
+        {
+            return ImageSource::from(image);
+        }
+        if let Some(name) = local_image_name(url) {
+            return ImageSource::from(images_dir.join(name));
+        }
+        ImageSource::from(uri.clone())
+    }
+}
+
+/// Decodes `data:image/<type>[;base64],<data>`.
+fn decode_data_url(url: &str) -> Option<Image> {
+    let (header, data) = url.strip_prefix("data:")?.split_once(',')?;
+    let mut params = header.split(';');
+    let mime = params.next()?.trim();
+    let base64 = params.any(|param| param.trim().eq_ignore_ascii_case("base64"));
+    let format = ImageFormat::from_mime_type(mime)?;
+    let bytes = if base64 {
+        decode_base64(data)?
+    } else {
+        percent_decode(data)?.into_bytes()
+    };
+    Some(Image::from_bytes(format, bytes))
+}
+
+/// Standard or URL-safe base64; whitespace and padding are ignored.
+fn decode_base64(text: &str) -> Option<Vec<u8>> {
+    fn value(byte: u8) -> Option<u32> {
+        Some(match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        } as u32)
+    }
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let mut buffer = 0u32;
+    let mut bits = 0;
+    for byte in text.bytes() {
+        if byte.is_ascii_whitespace() || byte == b'=' {
+            continue;
+        }
+        buffer = (buffer << 6) | value(byte)?;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+            buffer &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const UNIX_DATA: &str = "/home/ann/.local/share/floret";
+    const WINDOWS_DATA: &str = r"C:\Users\Ann Lee\AppData\Roaming\floret";
+
+    fn prepare(markdown: &str, data_dir: &str) -> String {
+        prepare_markdown_for_preview(markdown, Path::new(data_dir))
+    }
+
+    #[test]
+    fn rewrites_images_to_unix_file_urls() {
+        assert_eq!(
+            prepare("![cat](images/cat.png)", UNIX_DATA),
+            "![cat](file:///home/ann/.local/share/floret/images/cat.png)"
+        );
+        assert_eq!(
+            prepare("![c](./images/cat%20b.png \"Title\")", UNIX_DATA),
+            "![c](file:///home/ann/.local/share/floret/images/cat%20b.png \"Title\")"
+        );
+    }
+
+    #[test]
+    fn rewrites_images_to_windows_file_urls() {
+        assert_eq!(
+            prepare("![](<images/a b.png>)", WINDOWS_DATA),
+            "![](file:///C:/Users/Ann%20Lee/AppData/Roaming/floret/images/a%20b.png)"
+        );
+    }
+
+    #[test]
+    fn rewrites_reference_definitions_and_html() {
+        let source =
+            "![x][pic]\n\n[pic]: images/p.png\n\n<img src=\"images/q.png\" width=\"40\">\n";
+        let out = prepare(source, UNIX_DATA);
+        assert!(out.contains("[pic]: file:///home/ann/.local/share/floret/images/p.png"));
+        assert!(out.contains(
+            "<img src=\"file:///home/ann/.local/share/floret/images/q.png\" width=\"40\">"
+        ));
+    }
+
+    #[test]
+    fn leaves_code_and_other_urls_alone() {
+        let source = "```\n![x](images/a.png)\n```\n\n`![y](images/b.png)`\n\n\
+                      ![web](https://example.com/images/c.png)\n\n![d](data:image/png;base64,AAAA)\n\n\
+                      ![up](images/../secret.png)\n";
+        assert_eq!(prepare(source, UNIX_DATA), source);
+        let prepared = PreparedMarkdown::new(source, Path::new(UNIX_DATA));
+        assert!(!prepared.has_local_images);
+    }
+
+    #[test]
+    fn file_urls_round_trip() {
+        for path in [
+            "/home/ann/images/a b(1).png",
+            "C:/Users/Ann Lee/images/日本.png",
+            "//server/share/images/x.png",
+        ] {
+            assert_eq!(
+                file_url_to_path(&path_to_file_url(path)).as_deref(),
+                Some(path)
+            );
+        }
+        assert_eq!(
+            path_to_file_url(r"C:\notes\images\x.png"),
+            "file:///C:/notes/images/x.png"
+        );
+        assert_eq!(file_url_to_path("https://example.com/x.png"), None);
+    }
+
+    #[test]
+    fn task_indices_survive_rewritten_urls() {
+        let source = "![a](images/a.png)\n\n- [ ] one\n  - [x] two\n> - [ ] three\n";
+        let prepared = PreparedMarkdown::new(source, Path::new(UNIX_DATA));
+        let text = prepared.text.to_string();
+        let markers: Vec<usize> = text.match_indices("- [").map(|(at, _)| at + 2).collect();
+        assert_eq!(markers.len(), 3);
+        for (index, marker) in markers.into_iter().enumerate() {
+            assert_eq!(prepared.task_index_at(marker, usize::MAX), Some(index));
+        }
+        assert_eq!(prepared.task_index_at(0, 0), None);
+    }
+
+    #[test]
+    fn decodes_data_urls() {
+        assert_eq!(decode_base64("aGVsbG8=").as_deref(), Some(&b"hello"[..]));
+        assert_eq!(decode_base64("aGVs bG8").as_deref(), Some(&b"hello"[..]));
+        assert!(decode_base64("a*b").is_none());
+        let image = decode_data_url("data:image/png;base64,iVBORw0KGgo=").expect("png");
+        assert_eq!(image.format, ImageFormat::Png);
+        assert!(decode_data_url("data:text/plain,hi").is_none());
+    }
+}

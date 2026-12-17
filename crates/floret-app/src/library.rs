@@ -1,0 +1,563 @@
+//! The in-memory note library: a write-through cache over [`FsNoteStore`].
+//!
+//! Every mutation is written to disk first and only then applied to the
+//! cache, so the cache never shows a state the store failed to persist. The
+//! type is GPUI-free so its rules are unit-tested without a window system;
+//! [`crate::state::AppState`] wraps it and turns changes into events.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use floret_core::model::{
+    CategoryName, Note, NoteColor, NoteGeometry, NoteId, display_order, search_notes,
+};
+use floret_core::storage::{DeleteMode, FsNoteStore, NoteStore as _};
+use floret_core::{CoreError, Result};
+
+/// Sidebar category selection.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub enum CategoryFilter {
+    #[default]
+    All,
+    Uncategorized,
+    Named(String),
+}
+
+impl CategoryFilter {
+    /// The `category` argument of [`floret_core::model::search_notes`].
+    pub fn as_query(&self) -> Option<&str> {
+        match self {
+            Self::All => None,
+            Self::Uncategorized => Some(""),
+            Self::Named(name) => Some(name),
+        }
+    }
+
+    pub fn matches(&self, note: &Note) -> bool {
+        note.in_category(self.as_query())
+    }
+
+    /// The category new notes get while this filter is selected, so a note
+    /// created inside a category view stays visible there.
+    pub fn category_for_new_note(&self) -> &str {
+        match self {
+            Self::Named(name) => name,
+            Self::All | Self::Uncategorized => "",
+        }
+    }
+}
+
+/// Write-through cache of every note and category.
+pub struct NoteLibrary {
+    store: Arc<FsNoteStore>,
+    /// Always sorted by [`display_order`].
+    notes: Vec<Note>,
+    categories: Vec<CategoryName>,
+}
+
+impl NoteLibrary {
+    /// Loads every note and category from `store`.
+    pub fn load(store: FsNoteStore) -> Result<Self> {
+        let mut library = Self {
+            store: Arc::new(store),
+            notes: Vec::new(),
+            categories: Vec::new(),
+        };
+        library.reload()?;
+        Ok(library)
+    }
+
+    /// Re-reads everything from disk, e.g. after an external change.
+    pub fn reload(&mut self) -> Result<()> {
+        let mut notes = self.store.list()?;
+        notes.sort_by(display_order);
+        let categories = self.store.list_categories()?;
+        self.notes = notes;
+        self.categories = categories;
+        Ok(())
+    }
+
+    /// Shared handle to the store, e.g. for background work.
+    pub fn store(&self) -> &Arc<FsNoteStore> {
+        &self.store
+    }
+
+    /// Every note in sidebar order.
+    pub fn notes(&self) -> &[Note] {
+        &self.notes
+    }
+
+    pub fn categories(&self) -> &[CategoryName] {
+        &self.categories
+    }
+
+    pub fn note(&self, id: NoteId) -> Option<&Note> {
+        self.notes.iter().find(|note| note.id == id)
+    }
+
+    /// Ids of the notes matching `query` in `filter`, in sidebar order.
+    pub fn search_ids(&self, query: &str, filter: &CategoryFilter) -> Vec<NoteId> {
+        search_notes(self.notes.iter().cloned(), query, filter.as_query())
+            .into_iter()
+            .map(|note| note.id)
+            .collect()
+    }
+
+    /// How many notes `filter` shows when nothing is searched.
+    pub fn count(&self, filter: &CategoryFilter) -> usize {
+        self.notes
+            .iter()
+            .filter(|note| filter.matches(note))
+            .count()
+    }
+
+    // ----- Notes ---------------------------------------------------------
+
+    /// Creates and persists a note.
+    pub fn create_note(&mut self, body: &str, category: &str, color: NoteColor) -> Result<Note> {
+        let mut note = Note::new(body);
+        note.category = normalized_category(category)?;
+        note.color = color;
+        self.store.save(&note)?;
+        if !note.category.is_empty() {
+            self.refresh_categories()?;
+        }
+        self.insert_sorted(note.clone());
+        Ok(note)
+    }
+
+    /// Replaces the body, bumping `updated_at`. `Ok(false)` if unchanged.
+    pub fn update_body(&mut self, id: NoteId, body: &str) -> Result<bool> {
+        self.modify(id, |note| {
+            if note.body == body {
+                return false;
+            }
+            note.set_body(body);
+            true
+        })
+    }
+
+    /// Sets or (with `None` / a blank string) clears the title override.
+    pub fn update_title(&mut self, id: NoteId, title_override: Option<&str>) -> Result<bool> {
+        let title = title_override
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .map(str::to_owned);
+        self.modify(id, |note| {
+            if note.title_override == title {
+                return false;
+            }
+            note.title_override = title;
+            note.touch();
+            true
+        })
+    }
+
+    pub fn set_color(&mut self, id: NoteId, color: NoteColor) -> Result<bool> {
+        self.modify(id, |note| replace(&mut note.color, color))
+    }
+
+    /// Files the note under `category` (`""` for uncategorized). Filing is
+    /// not an edit, so `updated_at` is kept.
+    pub fn set_category(&mut self, id: NoteId, category: &str) -> Result<bool> {
+        let category = normalized_category(category)?;
+        let changed = self.modify(id, |note| replace(&mut note.category, category))?;
+        if changed {
+            self.refresh_categories()?;
+        }
+        Ok(changed)
+    }
+
+    pub fn set_pinned(&mut self, id: NoteId, pinned: bool) -> Result<bool> {
+        self.modify(id, |note| replace(&mut note.pinned, pinned))
+    }
+
+    pub fn toggle_pinned(&mut self, id: NoteId) -> Result<bool> {
+        let pinned = self.require(id)?.pinned;
+        self.set_pinned(id, !pinned)
+    }
+
+    pub fn set_tile_open(&mut self, id: NoteId, open: bool) -> Result<bool> {
+        self.modify(id, |note| replace(&mut note.tile_open, open))
+    }
+
+    pub fn set_always_on_top(&mut self, id: NoteId, on_top: bool) -> Result<bool> {
+        self.modify(id, |note| replace(&mut note.always_on_top, on_top))
+    }
+
+    /// Stores window geometry (sanitized, so it always round-trips as JSON).
+    pub fn update_geometry(&mut self, id: NoteId, geometry: NoteGeometry) -> Result<bool> {
+        let geometry = geometry.sanitized();
+        self.modify(id, |note| replace(&mut note.geometry, geometry))
+    }
+
+    /// Toggles the `task_index`-th task checkbox; see
+    /// [`floret_core::markdown::toggle_task_checkbox`]. `Ok(false)` if the
+    /// note has no such task.
+    pub fn toggle_task(&mut self, id: NoteId, task_index: usize) -> Result<bool> {
+        self.modify(
+            id,
+            |note| match floret_core::markdown::toggle_task_checkbox(&note.body, task_index) {
+                Some(body) => {
+                    note.set_body(body);
+                    true
+                }
+                None => false,
+            },
+        )
+    }
+
+    pub fn delete_note(&mut self, id: NoteId, mode: DeleteMode) -> Result<()> {
+        self.store.delete(id, mode)?;
+        self.notes.retain(|note| note.id != id);
+        Ok(())
+    }
+
+    // ----- Categories ----------------------------------------------------
+
+    pub fn create_category(&mut self, name: &str) -> Result<CategoryName> {
+        let name = self.store.create_category(name)?;
+        self.refresh_categories()?;
+        Ok(name)
+    }
+
+    /// Renames a category and moves its notes along; returns how many moved.
+    pub fn rename_category(&mut self, old: &str, new: &str) -> Result<usize> {
+        let new_name = CategoryName::new(new)?;
+        let old = old.trim();
+        let moved = self.store.rename_category(old, new_name.as_str())?;
+        self.recategorize_cached(old, new_name.as_str());
+        self.refresh_categories()?;
+        Ok(moved)
+    }
+
+    /// Deletes a category; its notes become uncategorized.
+    pub fn delete_category(&mut self, name: &str) -> Result<usize> {
+        let name = name.trim();
+        let moved = self.store.delete_category(name)?;
+        self.recategorize_cached(name, "");
+        self.refresh_categories()?;
+        Ok(moved)
+    }
+
+    // ----- Files ---------------------------------------------------------
+
+    pub fn import_markdown_file(&mut self, path: &Path, category: &str) -> Result<Note> {
+        let note = self.store.import_markdown_file(path, category)?;
+        if !note.category.is_empty() {
+            self.refresh_categories()?;
+        }
+        self.insert_sorted(note.clone());
+        Ok(note)
+    }
+
+    pub fn export_markdown_file(&self, id: NoteId, dest: &Path) -> Result<()> {
+        self.store.export_markdown_file(id, dest)
+    }
+
+    /// Stores image bytes; returns the Markdown-ready `images/<file>` path.
+    pub fn save_image_bytes(&self, bytes: &[u8], ext: &str) -> Result<String> {
+        self.store.save_image_bytes(bytes, ext)
+    }
+
+    // ----- Internals -----------------------------------------------------
+
+    fn require(&self, id: NoteId) -> Result<&Note> {
+        self.note(id).ok_or(CoreError::NoteNotFound(id))
+    }
+
+    /// Applies `change` to a copy of the note; if it reports a change, the
+    /// copy is persisted and only then replaces the cached note.
+    fn modify(&mut self, id: NoteId, change: impl FnOnce(&mut Note) -> bool) -> Result<bool> {
+        let index = self
+            .notes
+            .iter()
+            .position(|note| note.id == id)
+            .ok_or(CoreError::NoteNotFound(id))?;
+        let mut note = self.notes[index].clone();
+        if !change(&mut note) {
+            return Ok(false);
+        }
+        self.store.save(&note)?;
+        self.notes.remove(index);
+        self.insert_sorted(note);
+        Ok(true)
+    }
+
+    fn insert_sorted(&mut self, note: Note) {
+        let index = self
+            .notes
+            .partition_point(|existing| display_order(existing, &note).is_lt());
+        self.notes.insert(index, note);
+    }
+
+    fn recategorize_cached(&mut self, from: &str, to: &str) {
+        for note in &mut self.notes {
+            if note.category == from {
+                to.clone_into(&mut note.category);
+            }
+        }
+    }
+
+    fn refresh_categories(&mut self) -> Result<()> {
+        self.categories = self.store.list_categories()?;
+        Ok(())
+    }
+}
+
+/// `""` for blank input, else the validated, trimmed name.
+fn normalized_category(raw: &str) -> Result<String> {
+    if raw.trim().is_empty() {
+        Ok(String::new())
+    } else {
+        CategoryName::new(raw).map(CategoryName::into_string)
+    }
+}
+
+/// Assigns `value` and reports whether that changed anything.
+fn replace<T: PartialEq>(slot: &mut T, value: T) -> bool {
+    if *slot == value {
+        false
+    } else {
+        *slot = value;
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn library() -> (tempfile::TempDir, NoteLibrary) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = FsNoteStore::open(dir.path().join("data")).expect("open store");
+        (dir, NoteLibrary::load(store).expect("load"))
+    }
+
+    fn reloaded(library: &NoteLibrary) -> NoteLibrary {
+        let store = FsNoteStore::open(library.store().data_dir()).expect("reopen");
+        NoteLibrary::load(store).expect("reload")
+    }
+
+    #[test]
+    fn created_notes_persist_and_sort_newest_first() {
+        let (_dir, mut library) = library();
+        let first = library
+            .create_note("# First", "", NoteColor::Blue)
+            .expect("create");
+        let second = library
+            .create_note("# Second", "Work", NoteColor::Pink)
+            .expect("create");
+
+        let ids: Vec<_> = library.notes().iter().map(|n| n.id).collect();
+        assert_eq!(ids, vec![second.id, first.id]);
+        assert_eq!(library.categories()[0].as_str(), "Work");
+
+        let disk = reloaded(&library);
+        assert_eq!(disk.notes(), library.notes());
+        assert_eq!(
+            disk.note(second.id).expect("on disk").color,
+            NoteColor::Pink
+        );
+    }
+
+    #[test]
+    fn body_edits_are_written_through_and_resort() {
+        let (_dir, mut library) = library();
+        let older = library
+            .create_note("old", "", NoteColor::Yellow)
+            .expect("create");
+        let newer = library
+            .create_note("new", "", NoteColor::Yellow)
+            .expect("create");
+        assert_eq!(library.notes()[0].id, newer.id);
+
+        assert!(
+            library
+                .update_body(older.id, "old, edited")
+                .expect("update")
+        );
+        assert_eq!(library.notes()[0].id, older.id, "edited note moves to top");
+        assert!(
+            !library.update_body(older.id, "old, edited").expect("noop"),
+            "unchanged bodies are not rewritten"
+        );
+        assert_eq!(
+            reloaded(&library).note(older.id).expect("on disk").body,
+            "old, edited"
+        );
+    }
+
+    #[test]
+    fn pinning_and_metadata_do_not_touch_updated_at() {
+        let (_dir, mut library) = library();
+        let a = library
+            .create_note("a", "", NoteColor::Yellow)
+            .expect("create");
+        let b = library
+            .create_note("b", "", NoteColor::Yellow)
+            .expect("create");
+        let stamp = library.note(a.id).expect("a").updated_at;
+
+        assert!(library.toggle_pinned(a.id).expect("pin"));
+        assert_eq!(library.notes()[0].id, a.id, "pinned notes come first");
+        assert!(library.set_color(a.id, NoteColor::Green).expect("color"));
+        assert!(library.set_tile_open(a.id, true).expect("tile"));
+        assert_eq!(library.note(a.id).expect("a").updated_at, stamp);
+        assert!(library.toggle_pinned(a.id).expect("unpin"));
+        assert_eq!(library.notes()[0].id, b.id);
+    }
+
+    #[test]
+    fn title_override_is_trimmed_and_blank_clears_it() {
+        let (_dir, mut library) = library();
+        let note = library
+            .create_note("# Derived", "", NoteColor::Yellow)
+            .expect("create");
+        assert!(
+            library
+                .update_title(note.id, Some("  Custom "))
+                .expect("set")
+        );
+        assert_eq!(
+            library
+                .note(note.id)
+                .expect("note")
+                .title_override
+                .as_deref(),
+            Some("Custom")
+        );
+        assert!(library.update_title(note.id, Some("   ")).expect("clear"));
+        assert_eq!(library.note(note.id).expect("note").title_override, None);
+        assert!(!library.update_title(note.id, None).expect("noop"));
+    }
+
+    #[test]
+    fn toggling_tasks_flips_the_checkbox() {
+        let (_dir, mut library) = library();
+        let note = library
+            .create_note("- [ ] one\n- [x] two\n", "", NoteColor::Yellow)
+            .expect("create");
+        assert!(library.toggle_task(note.id, 0).expect("toggle"));
+        assert!(library.toggle_task(note.id, 1).expect("toggle"));
+        assert_eq!(
+            library.note(note.id).expect("note").body,
+            "- [x] one\n- [ ] two\n"
+        );
+        assert!(!library.toggle_task(note.id, 7).expect("no such task"));
+    }
+
+    #[test]
+    fn invalid_category_is_rejected_without_touching_the_cache() {
+        let (_dir, mut library) = library();
+        let note = library
+            .create_note("x", "", NoteColor::Yellow)
+            .expect("create");
+        assert!(matches!(
+            library.set_category(note.id, "a/b"),
+            Err(CoreError::InvalidCategory(_))
+        ));
+        assert!(library.note(note.id).expect("note").is_uncategorized());
+        assert!(library.create_note("y", "../x", NoteColor::Yellow).is_err());
+    }
+
+    #[test]
+    fn category_lifecycle_moves_notes() {
+        let (_dir, mut library) = library();
+        library.create_category("Ideas").expect("create");
+        let note = library
+            .create_note("x", "Ideas", NoteColor::Yellow)
+            .expect("create");
+        assert_eq!(library.count(&CategoryFilter::Named("Ideas".into())), 1);
+
+        assert_eq!(
+            library.rename_category("Ideas", "Plans").expect("rename"),
+            1
+        );
+        assert_eq!(library.note(note.id).expect("note").category, "Plans");
+        assert_eq!(
+            library
+                .categories()
+                .iter()
+                .map(CategoryName::as_str)
+                .collect::<Vec<_>>(),
+            vec!["Plans"]
+        );
+
+        assert_eq!(library.delete_category("Plans").expect("delete"), 1);
+        assert!(library.note(note.id).expect("note").is_uncategorized());
+        assert!(library.categories().is_empty());
+        assert_eq!(reloaded(&library).notes(), library.notes());
+    }
+
+    #[test]
+    fn search_respects_filters_and_order() {
+        let (_dir, mut library) = library();
+        let work = library
+            .create_note("quarterly report", "Work", NoteColor::Yellow)
+            .expect("create");
+        let home = library
+            .create_note("quarterly taxes", "", NoteColor::Yellow)
+            .expect("create");
+
+        assert_eq!(
+            library.search_ids("quarterly", &CategoryFilter::All),
+            vec![home.id, work.id]
+        );
+        assert_eq!(
+            library.search_ids("", &CategoryFilter::Uncategorized),
+            vec![home.id]
+        );
+        assert_eq!(
+            library.search_ids("REPORT", &CategoryFilter::Named("Work".into())),
+            vec![work.id]
+        );
+        assert_eq!(
+            CategoryFilter::Named("Work".into()).category_for_new_note(),
+            "Work"
+        );
+        assert_eq!(CategoryFilter::Uncategorized.category_for_new_note(), "");
+    }
+
+    #[test]
+    fn import_export_and_delete() {
+        let (dir, mut library) = library();
+        let source = dir.path().join("Groceries.md");
+        std::fs::write(&source, "- milk\n").expect("write");
+
+        let note = library.import_markdown_file(&source, "").expect("import");
+        assert_eq!(library.notes()[0].id, note.id);
+
+        let dest = dir.path().join("out").join("export.md");
+        library
+            .export_markdown_file(note.id, &dest)
+            .expect("export");
+        assert_eq!(std::fs::read_to_string(&dest).expect("read"), "- milk\n");
+
+        library
+            .delete_note(note.id, DeleteMode::Permanent)
+            .expect("delete");
+        assert!(library.note(note.id).is_none());
+        assert!(matches!(
+            library.update_body(note.id, "x"),
+            Err(CoreError::NoteNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn geometry_is_sanitized_before_saving() {
+        let (_dir, mut library) = library();
+        let note = library
+            .create_note("x", "", NoteColor::Yellow)
+            .expect("create");
+        let broken = NoteGeometry {
+            x: f32::NAN,
+            y: 10.0,
+            width: -1.0,
+            height: 200.0,
+        };
+        assert!(library.update_geometry(note.id, broken).expect("save"));
+        let stored = reloaded(&library).note(note.id).expect("note").geometry;
+        assert_eq!(stored, broken.sanitized());
+    }
+}

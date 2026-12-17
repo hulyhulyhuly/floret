@@ -1,0 +1,1110 @@
+//! The main window: note list sidebar, editor/preview workspace and status
+//! bar under a custom title bar.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use floret_core::i18n::TextKey;
+use floret_core::model::{Note, NoteColor, NoteId, ViewMode};
+use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+    StyledExt as _, TitleBar, h_flex, h_resizable, resizable_panel, v_flex,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, px, size,
+};
+
+use crate::actions::{
+    DeleteActiveNote, ExportMarkdown, FocusSearch, ImportMarkdown, MAIN_CONTEXT, NewNote,
+    OpenAsTile, SaveNote, SetEditMode, SetPreviewMode, SetSplitMode, TogglePinNote,
+};
+use crate::assets::Lucide;
+use crate::library::CategoryFilter;
+use crate::state::{AppEvent, AppState, FloretAppGlobal, WindowSlot};
+use crate::text::{AppText, tr, tr_app, tr_fmt};
+use crate::theme::note_palette_for;
+use crate::views::editor::{NoteEditorEvent, NoteEditorPane, SaveStatus};
+use crate::views::note_actions;
+use crate::views::preview::{MarkdownPreviewPane, PreviewEvent};
+use crate::views::widgets::{blossom_badge, color_dot, empty_state, relative_time};
+use crate::views::{centered_window_options, open_in_slot};
+
+/// How long a toast stays in the status bar.
+const TOAST_DURATION: Duration = Duration::from_millis(3500);
+const EXCERPT_CHARS: usize = 90;
+
+/// Opens the main window, or focuses it if it is already open.
+pub fn open_or_focus_main_window(cx: &mut App) {
+    let options = centered_window_options(1080., 720., size(640., 420.), cx);
+    open_in_slot(WindowSlot::Main, options, cx, |window, cx| {
+        cx.new(|cx| MainWindow::new(window, cx))
+    });
+}
+
+/// The sidebar excerpt without the leading text the row already shows as its
+/// title (a derived title is the note's first line, so the excerpt would
+/// otherwise repeat it). Only strips at a word boundary.
+fn row_excerpt(excerpt: &str, title: &str) -> String {
+    match excerpt.strip_prefix(title) {
+        Some(rest) if !title.is_empty() && (rest.is_empty() || rest.starts_with(' ')) => {
+            rest.trim_start().to_owned()
+        }
+        _ => excerpt.to_owned(),
+    }
+}
+
+/// Title and excerpt of a sidebar row, recomputed only when the note changes
+/// (both parse Markdown).
+struct RowText {
+    updated_at: DateTime<Utc>,
+    title: SharedString,
+    excerpt: SharedString,
+}
+
+struct Toast {
+    message: SharedString,
+    is_error: bool,
+}
+
+pub struct MainWindow {
+    app: Entity<AppState>,
+    editor: Entity<NoteEditorPane>,
+    preview: Entity<MarkdownPreviewPane>,
+    search: Entity<InputState>,
+    title_input: Entity<InputState>,
+    /// The note whose title override `title_input` shows.
+    title_note: Option<NoteId>,
+    word_count: usize,
+    row_text: HashMap<NoteId, RowText>,
+    toast: Option<Toast>,
+    toast_task: Option<Task<()>>,
+    focus_handle: FocusHandle,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Focusable for MainWindow {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl MainWindow {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        window.set_window_title(floret_core::APP_NAME);
+        let app = FloretAppGlobal::state(cx);
+        let active = app.read(cx).active_note_id();
+        let editor = cx.new(|cx| NoteEditorPane::new(active, window, cx));
+        let preview = cx.new(MarkdownPreviewPane::new);
+        let search_placeholder = tr(cx, TextKey::SearchPlaceholder);
+        let search = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(search_placeholder)
+                .clean_on_escape()
+        });
+        let title_placeholder = tr_app(cx, AppText::TitlePlaceholderHint);
+        let title_input = cx.new(|cx| InputState::new(window, cx).placeholder(title_placeholder));
+
+        let subscriptions = vec![
+            cx.observe(&app, |_, _, cx| cx.notify()),
+            // "System" theme follows the OS while the main window is open.
+            cx.observe_window_appearance(window, |this, window, cx| {
+                let preference = this.app.read(cx).config().theme;
+                crate::theme::sync_theme(preference, Some(window.appearance()), cx);
+            }),
+            cx.subscribe_in(&app, window, Self::on_app_event),
+            cx.subscribe_in(&search, window, |this, input, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let query = input.read(cx).value();
+                    this.app
+                        .update(cx, |state, cx| state.set_search_query(&query, cx));
+                }
+            }),
+            cx.subscribe_in(&title_input, window, |this, _, event, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    this.commit_title(cx);
+                }
+            }),
+            cx.subscribe(&editor, |this, _, event, cx| {
+                if *event == NoteEditorEvent::TextChanged {
+                    this.sync_text(cx);
+                }
+                cx.notify();
+            }),
+            cx.subscribe(&preview, |this, _, event, cx| match *event {
+                PreviewEvent::ToggleTask {
+                    note_id,
+                    task_index,
+                } => {
+                    // Save typed text first so the toggle applies to it.
+                    this.editor.update(cx, |editor, cx| editor.flush(cx));
+                    this.app.update(cx, |state, cx| {
+                        state.toggle_task_checkbox(note_id, task_index, cx);
+                    });
+                }
+            }),
+        ];
+
+        // Unsaved text is also flushed when the pane is released; doing it
+        // here keeps the save inside the window's lifetime.
+        let editor_for_close = editor.downgrade();
+        window.on_window_should_close(cx, move |_, cx| {
+            editor_for_close
+                .update(cx, |editor, cx| editor.flush(cx))
+                .ok();
+            true
+        });
+
+        let mut this = Self {
+            app,
+            editor,
+            preview,
+            search,
+            title_input,
+            title_note: None,
+            word_count: 0,
+            row_text: HashMap::new(),
+            toast: None,
+            toast_task: None,
+            focus_handle: cx.focus_handle(),
+            _subscriptions: subscriptions,
+        };
+        this.sync_title_input(window, cx);
+        this.sync_text(cx);
+        this
+    }
+
+    fn on_app_event(
+        &mut self,
+        _: &Entity<AppState>,
+        event: &AppEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            AppEvent::ActiveNoteChanged(id) => {
+                let id = *id;
+                self.editor
+                    .update(cx, |editor, cx| editor.set_note(id, window, cx));
+                self.sync_title_input(window, cx);
+                self.sync_text(cx);
+            }
+            AppEvent::NotesChanged => {
+                if !self
+                    .title_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+                {
+                    self.title_note = None; // Force a reload of the override.
+                    self.sync_title_input(window, cx);
+                }
+                self.sync_text(cx);
+            }
+            AppEvent::ConfigChanged => {
+                // Strings and the "Untitled" fallback follow the locale.
+                self.row_text.clear();
+                let search = tr(cx, TextKey::SearchPlaceholder);
+                let title = tr_app(cx, AppText::TitlePlaceholderHint);
+                self.search
+                    .update(cx, |input, cx| input.set_placeholder(search, window, cx));
+                self.title_input
+                    .update(cx, |input, cx| input.set_placeholder(title, window, cx));
+            }
+            AppEvent::Toast { message, is_error } => {
+                self.show_toast(message.clone(), *is_error, cx);
+            }
+            AppEvent::RequestOpenTile(_)
+            | AppEvent::RequestOpenQuickNote
+            | AppEvent::RequestOpenSettings
+            | AppEvent::RequestOpenAbout
+            | AppEvent::RequestOpenMain => {}
+        }
+        cx.notify();
+    }
+
+    /// Pushes the editor text to the preview and refreshes the word count.
+    fn sync_text(&mut self, cx: &mut Context<Self>) {
+        let editor = self.editor.read(cx);
+        let note_id = editor.note_id();
+        let text = editor.text(cx);
+        self.word_count = floret_core::markdown::word_count(&text);
+        self.preview
+            .update(cx, |preview, cx| preview.set_source(note_id, &text, cx));
+    }
+
+    fn sync_title_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let state = self.app.read(cx);
+        let active = state.active_note_id();
+        if active == self.title_note {
+            return;
+        }
+        let title = active
+            .and_then(|id| state.note(id))
+            .and_then(|note| note.title_override.clone())
+            .unwrap_or_default();
+        self.title_note = active;
+        self.title_input
+            .update(cx, |input, cx| input.set_value(title, window, cx));
+    }
+
+    fn commit_title(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.title_note else {
+            return;
+        };
+        let value = self.title_input.read(cx).value();
+        let current = self
+            .app
+            .read(cx)
+            .note(id)
+            .and_then(|note| note.title_override.clone())
+            .unwrap_or_default();
+        if value.trim() != current {
+            self.app.update(cx, |state, cx| {
+                state.update_note_title(id, Some(&value), cx);
+            });
+        }
+    }
+
+    fn show_toast(&mut self, message: SharedString, is_error: bool, cx: &mut Context<Self>) {
+        self.toast = Some(Toast { message, is_error });
+        self.toast_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(TOAST_DURATION).await;
+            this.update(cx, |this, cx| {
+                this.toast = None;
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    fn active_id(&self, cx: &App) -> Option<NoteId> {
+        self.app.read(cx).active_note_id()
+    }
+
+    // ----- Actions -------------------------------------------------------
+
+    fn set_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+        self.app
+            .update(cx, |state, cx| state.set_view_mode(mode, cx));
+    }
+
+    fn on_save(&mut self, _: &SaveNote, _: &mut Window, cx: &mut Context<Self>) {
+        self.editor.update(cx, |editor, cx| editor.flush(cx));
+    }
+
+    fn on_toggle_pin(&mut self, _: &TogglePinNote, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.active_id(cx) {
+            self.app
+                .update(cx, |state, cx| state.toggle_note_pinned(id, cx));
+        }
+    }
+
+    fn on_open_as_tile(&mut self, _: &OpenAsTile, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.active_id(cx) {
+            self.editor.update(cx, |editor, cx| editor.flush(cx));
+            note_actions::toggle_tile(id, cx);
+        }
+    }
+
+    fn on_delete(&mut self, _: &DeleteActiveNote, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.active_id(cx) {
+            note_actions::confirm_delete_note(id, window, cx);
+        }
+    }
+
+    fn on_import(&mut self, _: &ImportMarkdown, window: &mut Window, cx: &mut Context<Self>) {
+        note_actions::import_markdown(window, cx);
+    }
+
+    fn on_export(&mut self, _: &ExportMarkdown, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.active_id(cx) {
+            self.editor.update(cx, |editor, cx| editor.flush(cx));
+            note_actions::export_note(id, window, cx);
+        }
+    }
+
+    fn on_focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    /// Asks for another window; [`crate::commands`] opens it.
+    fn request(&self, event: AppEvent, cx: &mut Context<Self>) {
+        self.app.update(cx, |state, cx| state.request(event, cx));
+    }
+
+    fn copy_active_markdown(&mut self, cx: &mut Context<Self>) {
+        let text = self.editor.read(cx).text(cx);
+        note_actions::copy_markdown(&text, cx);
+    }
+
+    // ----- Rendering -----------------------------------------------------
+
+    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let state = self.app.read(cx);
+        let untitled = tr(cx, TextKey::Untitled);
+        let active_title = state.active_note().map(|note| note.display_title(untitled));
+        let has_note = active_title.is_some();
+        let mode = state.view_mode();
+        let tile_open = state
+            .active_note_id()
+            .is_some_and(|id| state.windows.tile_windows.contains_key(&id));
+
+        let mode_group = ButtonGroup::new("view-mode")
+            .small()
+            .compact()
+            .child(
+                Button::new("mode-edit")
+                    .icon(Lucide::PencilLine)
+                    .tooltip(tr(cx, TextKey::ModeEdit))
+                    .selected(mode == ViewMode::Edit),
+            )
+            .child(
+                Button::new("mode-split")
+                    .icon(Lucide::Columns2)
+                    .tooltip(tr(cx, TextKey::ModeSplit))
+                    .selected(mode == ViewMode::Split),
+            )
+            .child(
+                Button::new("mode-preview")
+                    .icon(Lucide::BookOpenText)
+                    .tooltip(tr(cx, TextKey::ModePreview))
+                    .selected(mode == ViewMode::Preview),
+            )
+            .on_click(cx.listener(|this, clicked: &Vec<usize>, _, cx| {
+                if let Some(mode) = clicked.first().and_then(|ix| ViewMode::ALL.get(*ix)) {
+                    this.set_mode(*mode, cx);
+                }
+            }));
+
+        let tool = |id: &'static str, icon: Lucide, tooltip: &str| {
+            Button::new(id)
+                .icon(icon)
+                .ghost()
+                .small()
+                .tooltip(tooltip.to_owned())
+        };
+
+        TitleBar::new().child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .pr_2()
+                .gap_3()
+                .justify_between()
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .gap_2()
+                        .items_center()
+                        .child(blossom_badge())
+                        .child(div().font_semibold().child(floret_core::APP_NAME))
+                        .when_some(active_title, |this, title| {
+                            this.child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(SharedString::from(format!("· {title}"))),
+                            )
+                        }),
+                )
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .gap_1()
+                        .items_center()
+                        .child(mode_group)
+                        .child(div().w(px(6.)))
+                        .child(
+                            tool("tb-new", Lucide::SquarePen, tr(cx, TextKey::NewNote)).on_click(
+                                |_, window, cx| window.dispatch_action(Box::new(NewNote), cx),
+                            ),
+                        )
+                        .child(
+                            tool("tb-quick", Lucide::NotebookPen, tr(cx, TextKey::QuickNote))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.request(AppEvent::RequestOpenQuickNote, cx);
+                                })),
+                        )
+                        .child(
+                            tool(
+                                "tb-tile",
+                                Lucide::StickyNote,
+                                tr(
+                                    cx,
+                                    if tile_open {
+                                        TextKey::CloseTile
+                                    } else {
+                                        TextKey::PinAsTile
+                                    },
+                                ),
+                            )
+                            .selected(tile_open)
+                            .disabled(!has_note)
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.on_open_as_tile(&OpenAsTile, window, cx);
+                                },
+                            )),
+                        )
+                        .child(
+                            tool(
+                                "tb-import",
+                                Lucide::Download,
+                                tr(cx, TextKey::ImportMarkdown),
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.on_import(&ImportMarkdown, window, cx);
+                                },
+                            )),
+                        )
+                        .child(
+                            tool("tb-export", Lucide::Upload, tr(cx, TextKey::ExportMarkdown))
+                                .disabled(!has_note)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.on_export(&ExportMarkdown, window, cx);
+                                })),
+                        )
+                        .child(
+                            tool("tb-settings", Lucide::Settings, tr(cx, TextKey::Settings))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.request(AppEvent::RequestOpenSettings, cx);
+                                })),
+                        )
+                        .child(
+                            tool("tb-about", Lucide::Info, tr(cx, TextKey::SettingsAbout))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.request(AppEvent::RequestOpenAbout, cx);
+                                })),
+                        ),
+                ),
+        )
+    }
+
+    fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme().clone();
+        v_flex()
+            .size_full()
+            .min_h_0()
+            .bg(theme.sidebar)
+            .text_color(theme.sidebar_foreground)
+            .child(
+                div().flex_none().p_2().child(
+                    Input::new(&self.search).small().cleanable(true).prefix(
+                        Icon::new(IconName::Search)
+                            .small()
+                            .text_color(theme.muted_foreground),
+                    ),
+                ),
+            )
+            .child(self.render_categories(cx))
+            .child(div().flex_none().h(px(1.)).mx_2().bg(theme.sidebar_border))
+            .child(self.render_note_list(cx))
+    }
+
+    fn render_categories(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let state = self.app.read(cx);
+        let selected = state.category_filter().clone();
+        let mut rows: Vec<(CategoryFilter, SharedString, Lucide)> = vec![
+            (
+                CategoryFilter::All,
+                tr(cx, TextKey::AllNotes).into(),
+                Lucide::StickyNote,
+            ),
+            (
+                CategoryFilter::Uncategorized,
+                tr(cx, TextKey::Uncategorized).into(),
+                Lucide::Clipboard,
+            ),
+        ];
+        rows.extend(state.categories().iter().map(|name| {
+            (
+                CategoryFilter::Named(name.as_str().to_owned()),
+                SharedString::from(name.as_str().to_owned()),
+                Lucide::Tag,
+            )
+        }));
+        let counts: Vec<usize> = rows
+            .iter()
+            .map(|(filter, ..)| state.count_in(filter))
+            .collect();
+        let theme = cx.theme().clone();
+
+        let header = h_flex()
+            .px_3()
+            .pt_2()
+            .pb_1()
+            .justify_between()
+            .items_center()
+            .child(
+                div()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(theme.muted_foreground)
+                    .child(tr(cx, TextKey::Categories)),
+            )
+            .child(
+                Button::new("category-add")
+                    .icon(Lucide::FolderPlus)
+                    .ghost()
+                    .xsmall()
+                    .tooltip(tr(cx, TextKey::NewCategory))
+                    .on_click(|_, window, cx| note_actions::prompt_new_category(window, cx)),
+            );
+
+        let list =
+            rows.into_iter()
+                .zip(counts)
+                .enumerate()
+                .map(|(ix, ((filter, label, icon), count))| {
+                    let is_selected = filter == selected;
+                    let named = match &filter {
+                        CategoryFilter::Named(name) => Some(name.clone()),
+                        _ => None,
+                    };
+                    let row = h_flex()
+                        .id(("category", ix))
+                        .mx_1()
+                        .px_2()
+                        .py_1()
+                        .gap_2()
+                        .items_center()
+                        .rounded(theme.radius)
+                        .cursor_pointer()
+                        .text_sm()
+                        .when(is_selected, |this| {
+                            this.bg(theme.sidebar_accent)
+                                .text_color(theme.sidebar_accent_foreground)
+                        })
+                        .hover(|this| this.bg(theme.list_hover))
+                        .child(Icon::new(icon).small().text_color(theme.muted_foreground))
+                        .child(div().flex_1().min_w_0().truncate().child(label))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(count.to_string()),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let filter = filter.clone();
+                            this.app
+                                .update(cx, |state, cx| state.set_category_filter(filter, cx));
+                        }));
+                    match named {
+                        Some(name) => row
+                            .context_menu(move |menu, _, cx| {
+                                let rename = name.clone();
+                                let delete = name.clone();
+                                menu.item(
+                                    PopupMenuItem::new(tr(cx, TextKey::RenameCategory))
+                                        .icon(Icon::new(Lucide::Pencil))
+                                        .on_click(move |_, window, cx| {
+                                            note_actions::prompt_rename_category(
+                                                rename.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                )
+                                .item(
+                                    PopupMenuItem::new(tr(cx, TextKey::DeleteCategory))
+                                        .icon(Icon::new(Lucide::Trash))
+                                        .danger()
+                                        .on_click(move |_, window, cx| {
+                                            note_actions::confirm_delete_category(
+                                                delete.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                )
+                            })
+                            .into_any_element(),
+                        None => row.into_any_element(),
+                    }
+                });
+
+        v_flex().flex_none().max_h(px(220.)).child(header).child(
+            v_flex()
+                .id("category-list")
+                .pb_2()
+                .gap_0p5()
+                .overflow_y_scrollbar()
+                .children(list),
+        )
+    }
+
+    fn render_note_list(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let untitled = tr(cx, TextKey::Untitled);
+        let state = self.app.read(cx);
+        let active = state.active_note_id();
+        let notes: Vec<Note> = state.visible_notes().cloned().collect();
+        let searching = !state.search_query().trim().is_empty();
+        let tiles: Vec<NoteId> = state.windows.tile_windows.keys().copied().collect();
+        let theme = cx.theme().clone();
+
+        if notes.is_empty() {
+            let message = if searching {
+                tr(cx, TextKey::NoSearchResults)
+            } else {
+                tr(cx, TextKey::NoNotes)
+            };
+            return div()
+                .flex_1()
+                .min_h_0()
+                .child(empty_state(message, cx))
+                .into_any_element();
+        }
+
+        // Keep the cache to notes that still exist.
+        self.row_text
+            .retain(|id, _| notes.iter().any(|note| note.id == *id));
+        let rows: Vec<AnyElement> = notes
+            .iter()
+            .enumerate()
+            .map(|(ix, note)| {
+                let text = self.row_text.entry(note.id).or_insert_with(|| RowText {
+                    updated_at: DateTime::<Utc>::MIN_UTC,
+                    title: SharedString::default(),
+                    excerpt: SharedString::default(),
+                });
+                if text.updated_at != note.updated_at || text.title.is_empty() {
+                    text.updated_at = note.updated_at;
+                    let title = note.display_title(untitled);
+                    // Ask for enough text that stripping the title still
+                    // leaves a full excerpt; the row ellipsizes the rest.
+                    let excerpt = note.excerpt(EXCERPT_CHARS + title.chars().count());
+                    text.excerpt = row_excerpt(&excerpt, &title).into();
+                    text.title = title.into();
+                }
+                let id = note.id;
+                let is_active = active == Some(id);
+                let palette = note_palette_for(note.color, cx);
+                h_flex()
+                    .id(("note", ix))
+                    .mx_1()
+                    .px_2()
+                    .py_2()
+                    .gap_2()
+                    .items_start()
+                    .rounded(theme.radius)
+                    .cursor_pointer()
+                    .border_l_2()
+                    .border_color(if is_active {
+                        palette.dot
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
+                    .when(is_active, |this| this.bg(theme.list_active))
+                    .hover(|this| this.bg(theme.list_hover))
+                    .child(div().pt(px(5.)).child(color_dot(note.color, px(9.), cx)))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_sm()
+                                            .font_medium()
+                                            .child(text.title.clone()),
+                                    )
+                                    .when(note.pinned, |this| {
+                                        this.child(
+                                            Icon::new(Lucide::Pin)
+                                                .xsmall()
+                                                .text_color(theme.muted_foreground),
+                                        )
+                                    })
+                                    .when(tiles.contains(&id) || note.tile_open, |this| {
+                                        this.child(
+                                            div()
+                                                .px_1()
+                                                .rounded(px(4.))
+                                                .text_xs()
+                                                .bg(palette.header_bg)
+                                                .text_color(palette.accent)
+                                                .child(tr_app(cx, AppText::TileBadge)),
+                                        )
+                                    }),
+                            )
+                            .when(!text.excerpt.is_empty(), |this| {
+                                this.child(
+                                    div()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(text.excerpt.clone()),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(relative_time(note.updated_at, cx)),
+                            ),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.app
+                            .update(cx, |state, cx| state.set_active_note(Some(id), cx));
+                    }))
+                    .context_menu(move |menu, window, cx| {
+                        note_actions::note_menu(menu, id, window, cx)
+                    })
+                    .into_any_element()
+            })
+            .collect();
+
+        v_flex()
+            .id("note-list")
+            .flex_1()
+            .min_h_0()
+            .py_1()
+            .gap_0p5()
+            .overflow_y_scrollbar()
+            .children(rows)
+            .into_any_element()
+    }
+
+    fn render_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let state = self.app.read(cx);
+        let Some(note) = state.active_note().cloned() else {
+            return v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .child(
+                    div()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(tr_app(cx, AppText::SelectOrCreateNote)),
+                )
+                .child(
+                    Button::new("empty-new")
+                        .icon(Lucide::SquarePen)
+                        .label(tr(cx, TextKey::NewNote))
+                        .primary()
+                        .on_click(|_, window, cx| window.dispatch_action(Box::new(NewNote), cx)),
+                )
+                .into_any_element();
+        };
+        let mode = state.view_mode();
+        let content = match mode {
+            ViewMode::Edit => div()
+                .size_full()
+                .child(self.editor.clone())
+                .into_any_element(),
+            ViewMode::Preview => div()
+                .size_full()
+                .child(self.preview.clone())
+                .into_any_element(),
+            ViewMode::Split => h_resizable("editor-split")
+                .child(resizable_panel().child(self.editor.clone()))
+                .child(
+                    resizable_panel().child(
+                        div()
+                            .size_full()
+                            .border_l_1()
+                            .border_color(cx.theme().border)
+                            .child(self.preview.clone()),
+                    ),
+                )
+                .into_any_element(),
+        };
+        v_flex()
+            .size_full()
+            .min_w_0()
+            .child(self.render_note_header(&note, window, cx))
+            .child(div().flex_1().min_h_0().child(content))
+            .into_any_element()
+    }
+
+    fn render_note_header(
+        &self,
+        note: &Note,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let id = note.id;
+        let theme = cx.theme().clone();
+        let tile_open = self.app.read(cx).windows.tile_windows.contains_key(&id);
+        let category_label: SharedString = if note.category.is_empty() {
+            tr(cx, TextKey::Uncategorized).into()
+        } else {
+            note.category.clone().into()
+        };
+        let current_category = note.category.clone();
+        let colors = NoteColor::ALL.into_iter().map(|color| {
+            let selected = color == note.color;
+            let palette = note_palette_for(color, cx);
+            div()
+                .id(("note-color", color as usize))
+                .p(px(2.))
+                .rounded_full()
+                .border_1()
+                .border_color(if selected {
+                    palette.accent
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .cursor_pointer()
+                .child(color_dot(color, px(12.), cx))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.app
+                        .update(cx, |state, cx| state.set_note_color(id, color, cx));
+                }))
+        });
+
+        h_flex()
+            .flex_none()
+            .px_3()
+            .py_1p5()
+            .gap_2()
+            .items_center()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                div().flex_1().min_w_0().child(
+                    Input::new(&self.title_input)
+                        .appearance(false)
+                        .bordered(false),
+                ),
+            )
+            .child(h_flex().gap_0p5().items_center().children(colors))
+            .child(
+                Button::new("note-category")
+                    .icon(Lucide::Tag)
+                    .label(category_label)
+                    .ghost()
+                    .small()
+                    .tooltip(tr(cx, TextKey::MoveToCategory))
+                    .dropdown_menu(move |menu, _, cx| {
+                        note_actions::category_items(menu, id, &current_category, cx)
+                    }),
+            )
+            .child(
+                Button::new("note-pin")
+                    .icon(if note.pinned {
+                        Lucide::PinOff
+                    } else {
+                        Lucide::Pin
+                    })
+                    .ghost()
+                    .small()
+                    .selected(note.pinned)
+                    .tooltip(tr(
+                        cx,
+                        if note.pinned {
+                            TextKey::Unpin
+                        } else {
+                            TextKey::Pin
+                        },
+                    ))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.on_toggle_pin(&TogglePinNote, window, cx);
+                    })),
+            )
+            .child(
+                Button::new("note-tile")
+                    .icon(Lucide::StickyNote)
+                    .ghost()
+                    .small()
+                    .selected(tile_open)
+                    .tooltip(tr(
+                        cx,
+                        if tile_open {
+                            TextKey::CloseTile
+                        } else {
+                            TextKey::PinAsTile
+                        },
+                    ))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.on_open_as_tile(&OpenAsTile, window, cx);
+                    })),
+            )
+            .child(
+                Button::new("note-copy")
+                    .icon(Lucide::Clipboard)
+                    .ghost()
+                    .small()
+                    .tooltip(tr(cx, TextKey::CopyMarkdown))
+                    .on_click(cx.listener(|this, _, _, cx| this.copy_active_markdown(cx))),
+            )
+            .child(
+                Button::new("note-delete")
+                    .icon(Lucide::Trash)
+                    .ghost()
+                    .small()
+                    .tooltip(tr(cx, TextKey::DeleteNote))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.on_delete(&DeleteActiveNote, window, cx);
+                    })),
+            )
+    }
+
+    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme().clone();
+        let state = self.app.read(cx);
+        let has_note = state.active_note_id().is_some();
+        let mode = state.view_mode();
+        let status = self.editor.read(cx).status().clone();
+        let (status_text, status_color): (SharedString, _) = match &status {
+            SaveStatus::Saved => (tr(cx, TextKey::Saved).into(), theme.muted_foreground),
+            SaveStatus::Unsaved => (tr(cx, TextKey::Unsaved).into(), theme.warning),
+            SaveStatus::Failed(message) => (message.clone(), theme.danger),
+        };
+
+        h_flex()
+            .flex_none()
+            .h(px(28.))
+            .px_3()
+            .gap_3()
+            .items_center()
+            .border_t_1()
+            .border_color(theme.border)
+            .bg(theme.secondary)
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .when(has_note, |this| {
+                this.child(tr_fmt(
+                    cx,
+                    TextKey::WordCountValue,
+                    &[("count", &self.word_count)],
+                ))
+                .child(div().text_color(status_color).child(status_text))
+                .when(status != SaveStatus::Saved, |this| {
+                    this.child(
+                        Button::new("status-save")
+                            .icon(Lucide::Save)
+                            .label(tr_app(cx, AppText::Save))
+                            .ghost()
+                            .xsmall()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.on_save(&SaveNote, window, cx);
+                            })),
+                    )
+                })
+            })
+            .child(div().flex_1())
+            .when_some(self.toast.as_ref(), |this, toast| {
+                let color = if toast.is_error {
+                    theme.danger
+                } else {
+                    theme.success
+                };
+                this.child(
+                    h_flex()
+                        .id("toast")
+                        .min_w_0()
+                        .gap_1()
+                        .items_center()
+                        .px_2()
+                        .rounded(theme.radius)
+                        .bg(color.opacity(0.12))
+                        .text_color(color)
+                        .child(
+                            Icon::new(if toast.is_error {
+                                IconName::TriangleAlert
+                            } else {
+                                IconName::CircleCheck
+                            })
+                            .xsmall(),
+                        )
+                        .child(div().truncate().child(toast.message.clone()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toast = None;
+                            cx.notify();
+                        })),
+                )
+            })
+            .child(tr(cx, TextKey::from(mode)))
+    }
+}
+
+impl Render for MainWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let title_bar = self.render_title_bar(cx);
+        let sidebar = self.render_sidebar(cx);
+        let workspace = self.render_workspace(window, cx);
+        let status_bar = self.render_status_bar(cx);
+        v_flex()
+            .key_context(MAIN_CONTEXT)
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .on_action(
+                cx.listener(|this, _: &SetEditMode, _, cx| this.set_mode(ViewMode::Edit, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &SetSplitMode, _, cx| this.set_mode(ViewMode::Split, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &SetPreviewMode, _, cx| this.set_mode(ViewMode::Preview, cx)),
+            )
+            .on_action(cx.listener(Self::on_save))
+            .on_action(cx.listener(Self::on_toggle_pin))
+            .on_action(cx.listener(Self::on_open_as_tile))
+            .on_action(cx.listener(Self::on_delete))
+            .on_action(cx.listener(Self::on_import))
+            .on_action(cx.listener(Self::on_export))
+            .on_action(cx.listener(Self::on_focus_search))
+            .child(title_bar)
+            .child(
+                div().flex_1().min_h_0().child(
+                    h_resizable("main-layout")
+                        .child(
+                            resizable_panel()
+                                .size(px(280.))
+                                .size_range(px(200.)..px(440.))
+                                .child(
+                                    div()
+                                        .size_full()
+                                        .border_r_1()
+                                        .border_color(theme.sidebar_border)
+                                        .child(sidebar),
+                                ),
+                        )
+                        .child(resizable_panel().child(workspace)),
+                ),
+            )
+            .child(status_bar)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::row_excerpt;
+
+    #[test]
+    fn row_excerpt_drops_a_repeated_title_at_a_word_boundary() {
+        assert_eq!(
+            row_excerpt("Welcome to Floret Floret keeps notes", "Welcome to Floret"),
+            "Floret keeps notes"
+        );
+        assert_eq!(row_excerpt("Groceries", "Groceries"), "");
+        // Not a word boundary: "Plan" must not eat the start of "Planning".
+        assert_eq!(row_excerpt("Planning ahead", "Plan"), "Planning ahead");
+        assert_eq!(row_excerpt("Body text", "Other title"), "Body text");
+        assert_eq!(row_excerpt("Body text", ""), "Body text");
+    }
+}

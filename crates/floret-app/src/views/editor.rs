@@ -1,0 +1,742 @@
+//! The Markdown note editor pane, shared by the main window and quick notes.
+//!
+//! The pane owns the text while the user types and writes it back to
+//! [`AppState`] after the configured auto-save delay, on blur, on
+//! `Ctrl/Cmd+S`, before switching notes, when its window closes and when the
+//! app quits. Edits made elsewhere (a task ticked in a preview, another
+//! window) are loaded when the pane has no unsaved text of its own.
+
+use std::io::Cursor;
+use std::ops::Range;
+use std::path::Path;
+use std::time::Duration;
+
+use floret_core::i18n::{Locale, TextKey};
+use floret_core::markdown::FormatAction;
+use floret_core::model::NoteId;
+use floret_core::storage::IMAGE_EXTENSIONS;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Editor, EditorState, InputEvent, TabSize};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    App, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, EventEmitter,
+    FocusHandle, Focusable, ImageFormat, InteractiveElement as _, IntoElement, ParentElement as _,
+    Render, SharedString, Styled as _, Subscription, Task, Window, div, px,
+};
+
+use crate::actions::{EDITOR_CONTEXT, PasteImage, SaveNote};
+use crate::assets::Lucide;
+use crate::state::{AppState, FloretAppGlobal};
+use crate::text::{AppText, tr, tr_app, tr_app_fmt};
+use crate::views::widgets::image_open_dialog;
+
+/// Whether the pane's text is on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveStatus {
+    Saved,
+    Unsaved,
+    Failed(SharedString),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoteEditorEvent {
+    /// The user changed the text (word counts may be stale).
+    TextChanged,
+    SaveStatusChanged,
+}
+
+pub struct NoteEditorPane {
+    app: Entity<AppState>,
+    editor: Entity<EditorState>,
+    note_id: Option<NoteId>,
+    /// The body as last loaded from or written to the store.
+    synced_body: String,
+    dirty: bool,
+    status: SaveStatus,
+    /// The pending debounced save; replacing it cancels the previous one.
+    pending_save: Option<Task<()>>,
+    show_toolbar: bool,
+    tab_size: u8,
+    /// The locale the placeholder was written in.
+    locale: Locale,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<NoteEditorEvent> for NoteEditorPane {}
+
+impl Focusable for NoteEditorPane {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.editor.read(cx).focus_handle(cx)
+    }
+}
+
+impl NoteEditorPane {
+    pub fn new(note_id: Option<NoteId>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let app = FloretAppGlobal::state(cx);
+        let (tab_size, locale) = {
+            let state = app.read(cx);
+            (state.config().tab_indent_size, state.locale())
+        };
+        let placeholder = tr_app(cx, AppText::EditorPlaceholder);
+        let editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("markdown")
+                .line_number(false)
+                .folding(false)
+                .indent_guides(false)
+                .soft_wrap(true)
+                .tab_size(tab_size_of(tab_size))
+                .placeholder(placeholder)
+        });
+        let subscriptions = vec![
+            cx.subscribe_in(&editor, window, Self::on_editor_event),
+            cx.observe_in(&app, window, |this, app, window, cx| {
+                this.on_app_changed(&app, window, cx);
+            }),
+            // Unsaved text must survive quitting from the tray or a shortcut.
+            cx.on_app_quit(|this, cx| {
+                this.flush(cx);
+                async {}
+            }),
+            // ...and closing the hosting window.
+            cx.on_release(|this, cx| {
+                if let Err(error) = this.write_back(cx) {
+                    tracing::error!(%error, "failed to save a note while closing its editor");
+                }
+            }),
+        ];
+        let mut pane = Self {
+            app,
+            editor,
+            note_id: None,
+            synced_body: String::new(),
+            dirty: false,
+            status: SaveStatus::Saved,
+            pending_save: None,
+            show_toolbar: true,
+            tab_size,
+            locale,
+            _subscriptions: subscriptions,
+        };
+        pane.set_note(note_id, window, cx);
+        pane
+    }
+
+    pub fn note_id(&self) -> Option<NoteId> {
+        self.note_id
+    }
+
+    pub fn status(&self) -> &SaveStatus {
+        &self.status
+    }
+
+    /// The text currently in the editor (may be ahead of the store).
+    pub fn text(&self, cx: &App) -> SharedString {
+        self.editor.read(cx).value()
+    }
+
+    pub fn set_show_toolbar(&mut self, show: bool, cx: &mut Context<Self>) {
+        self.show_toolbar = show;
+        cx.notify();
+    }
+
+    pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor
+            .update(cx, |editor, cx| editor.focus(window, cx));
+    }
+
+    /// Shows another note, saving this one first.
+    pub fn set_note(&mut self, id: Option<NoteId>, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush(cx);
+        let body = id
+            .and_then(|id| self.app.read(cx).note(id))
+            .map(|note| note.body.clone());
+        self.note_id = id.filter(|_| body.is_some());
+        let body = body.unwrap_or_default();
+        self.synced_body.clone_from(&body);
+        self.dirty = false;
+        self.pending_save = None;
+        self.set_status(SaveStatus::Saved, cx);
+        self.editor
+            .update(cx, |editor, cx| editor.set_value(body, window, cx));
+        cx.notify();
+    }
+
+    /// Writes unsaved text now. Failures show in [`Self::status`].
+    pub fn flush(&mut self, cx: &mut Context<Self>) {
+        self.pending_save = None;
+        match self.write_back(cx) {
+            Ok(()) if !self.dirty => self.set_status(SaveStatus::Saved, cx),
+            Ok(()) => {}
+            Err(error) => {
+                let message = tr_app_fmt(cx, AppText::ActionFailed, &[("error", &error)]);
+                self.set_status(SaveStatus::Failed(message.into()), cx);
+            }
+        }
+    }
+
+    /// Persists the editor text if it differs from the store.
+    fn write_back(&mut self, cx: &mut App) -> floret_core::Result<()> {
+        let Some(id) = self.note_id.filter(|_| self.dirty) else {
+            return Ok(());
+        };
+        let body = self.editor.read(cx).value().to_string();
+        self.app
+            .update(cx, |state, cx| state.update_note_body(id, &body, cx))?;
+        self.synced_body = body;
+        self.dirty = false;
+        Ok(())
+    }
+
+    fn set_status(&mut self, status: SaveStatus, cx: &mut Context<Self>) {
+        if self.status != status {
+            self.status = status;
+            cx.emit(NoteEditorEvent::SaveStatusChanged);
+            cx.notify();
+        }
+    }
+
+    fn on_editor_event(
+        &mut self,
+        editor: &Entity<EditorState>,
+        event: &InputEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InputEvent::Change => {
+                if self.note_id.is_none() {
+                    return;
+                }
+                self.dirty = *editor.read(cx).value() != *self.synced_body;
+                let status = if self.dirty {
+                    SaveStatus::Unsaved
+                } else {
+                    SaveStatus::Saved
+                };
+                self.set_status(status, cx);
+                cx.emit(NoteEditorEvent::TextChanged);
+                self.schedule_save(cx);
+            }
+            InputEvent::Blur => self.flush(cx),
+            _ => {}
+        }
+    }
+
+    fn schedule_save(&mut self, cx: &mut Context<Self>) {
+        let config = self.app.read(cx).config();
+        if !self.dirty || !config.auto_save {
+            self.pending_save = None;
+            return;
+        }
+        let delay = Duration::from_millis(config.auto_save_delay_ms);
+        self.pending_save = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            this.update(cx, |this, cx| this.flush(cx)).ok();
+        }));
+    }
+
+    /// Follows the store: deleted notes, edits made elsewhere and editor
+    /// settings.
+    fn on_app_changed(
+        &mut self,
+        app: &Entity<AppState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (body, tab_size, locale) = {
+            let state = app.read(cx);
+            let body = self
+                .note_id
+                .map(|id| state.note(id).map(|note| note.body.clone()));
+            (body, state.config().tab_indent_size, state.locale())
+        };
+        if locale != self.locale {
+            self.locale = locale;
+            let placeholder = tr_app(cx, AppText::EditorPlaceholder);
+            self.editor.update(cx, |editor, cx| {
+                editor.set_placeholder(placeholder, window, cx);
+            });
+        }
+        if tab_size != self.tab_size {
+            self.tab_size = tab_size;
+            self.editor.update(cx, |editor, cx| {
+                editor.set_tab_size(tab_size_of(tab_size), cx);
+            });
+        }
+        match body {
+            // The note was deleted.
+            Some(None) => {
+                self.dirty = false;
+                self.set_note(None, window, cx);
+            }
+            Some(Some(body)) if body != self.synced_body => {
+                if self.dirty {
+                    // Last writer wins: this pane's next save replaces the
+                    // other edit, which the user can see on screen here.
+                    tracing::warn!("note changed elsewhere while it has unsaved edits here");
+                    self.synced_body = body;
+                } else {
+                    let cursor = self.editor.read(cx).cursor();
+                    let cursor = body.floor_char_boundary(cursor.min(body.len()));
+                    self.synced_body.clone_from(&body);
+                    self.editor.update(cx, |editor, cx| {
+                        editor.set_value(body, window, cx);
+                        editor.set_selected_range(cursor..cursor, cx);
+                    });
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn on_save(&mut self, _: &SaveNote, _: &mut Window, cx: &mut Context<Self>) {
+        self.flush(cx);
+    }
+
+    // ----- Formatting --------------------------------------------------
+
+    fn apply_format(&mut self, action: FormatAction, window: &mut Window, cx: &mut Context<Self>) {
+        if self.note_id.is_none() {
+            return;
+        }
+        let (text, selection) = {
+            let editor = self.editor.read(cx);
+            (editor.value().to_string(), editor.selected_range())
+        };
+        let (formatted, selection) = floret_core::markdown::apply_format(&text, selection, action);
+        self.replace_text(&text, &formatted, selection, window, cx);
+    }
+
+    /// Turns `old` into `new` with one minimal edit, so undo and the scroll
+    /// position behave as if the user typed it, then selects `selection`.
+    fn replace_text(
+        &self,
+        old: &str,
+        new: &str,
+        selection: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (range, replacement) = minimal_edit(old, new);
+        self.editor.update(cx, |editor, cx| {
+            editor.set_selected_range(range, cx);
+            editor.replace(replacement, window, cx);
+            editor.set_selected_range(selection, cx);
+            editor.focus(window, cx);
+        });
+    }
+
+    /// Replaces the selection with `text`.
+    fn insert_text(&self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let text = text.to_owned();
+        self.editor.update(cx, |editor, cx| {
+            editor.replace(text, window, cx);
+            editor.focus(window, cx);
+        });
+    }
+
+    // ----- Images ------------------------------------------------------
+
+    /// Stores image bytes and inserts a Markdown reference to them.
+    fn insert_image(
+        &mut self,
+        bytes: &[u8],
+        ext: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.note_id.is_none() {
+            return;
+        }
+        let saved = self
+            .app
+            .update(cx, |state, cx| state.save_pasted_image(bytes, ext, cx));
+        if let Some(path) = saved {
+            self.insert_text(&format!("![]({path})"), window, cx);
+        }
+    }
+
+    /// The editor's paste hook: images (or copied image files) become note
+    /// images; anything else pastes as text.
+    fn handle_paste(
+        &mut self,
+        item: &ClipboardItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.note_id.is_none() {
+            return false;
+        }
+        for entry in item.entries() {
+            match entry {
+                ClipboardEntry::Image(image) => {
+                    match storable_image(&image.bytes, image.format) {
+                        Some((bytes, ext)) => self.insert_image(&bytes, ext, window, cx),
+                        None => self.toast_image_error(&"unsupported image format", cx),
+                    }
+                    return true;
+                }
+                ClipboardEntry::ExternalPaths(paths) => {
+                    let images: Vec<_> = paths
+                        .paths()
+                        .iter()
+                        .filter(|path| image_extension(path).is_some())
+                        .cloned()
+                        .collect();
+                    if images.is_empty() {
+                        continue;
+                    }
+                    for path in images {
+                        self.insert_image_file(&path, window, cx);
+                    }
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// `Ctrl/Cmd+Shift+V`: like pasting, but only images, and with a direct
+    /// OS clipboard read for formats GPUI's clipboard does not surface.
+    fn on_paste_image(&mut self, _: &PasteImage, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(item) = cx.read_from_clipboard()
+            && self.handle_paste(&item, window, cx)
+        {
+            return;
+        }
+        match os_clipboard_png() {
+            Some(png) => self.insert_image(&png, "png", window, cx),
+            None => {
+                let message = tr_app(cx, AppText::NoImageOnClipboard);
+                self.app
+                    .update(cx, |state, cx| state.toast(message, false, cx));
+            }
+        }
+    }
+
+    fn insert_image_file(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ext) = image_extension(path) else {
+            return;
+        };
+        match std::fs::read(path) {
+            Ok(bytes) => self.insert_image(&bytes, &ext, window, cx),
+            Err(error) => self.toast_image_error(&error, cx),
+        }
+    }
+
+    fn pick_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dialog = image_open_dialog(window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let Some(file) = dialog.pick_file().await else {
+                return;
+            };
+            let path = file.path().to_path_buf();
+            this.update_in(cx, |this, window, cx| {
+                this.insert_image_file(&path, window, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn toast_image_error(&self, error: &dyn std::fmt::Display, cx: &mut Context<Self>) {
+        let message = tr_app_fmt(cx, AppText::ImageSaveFailed, &[("error", error)]);
+        self.app
+            .update(cx, |state, cx| state.toast(message, true, cx));
+    }
+
+    // ----- Rendering ---------------------------------------------------
+
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let format_button = |id: &'static str,
+                             icon: Lucide,
+                             key: TextKey,
+                             action: FormatAction,
+                             cx: &mut Context<Self>| {
+            Button::new(id)
+                .icon(icon)
+                .ghost()
+                .xsmall()
+                .tooltip(tr(cx, key))
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.apply_format(action, window, cx)),
+                )
+        };
+        let separator = |cx: &Context<Self>| {
+            div()
+                .flex_none()
+                .w(px(1.))
+                .h(px(16.))
+                .mx_1()
+                .bg(cx.theme().border)
+        };
+        h_flex()
+            .id("format-toolbar")
+            .flex_none()
+            .gap_0p5()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .overflow_x_hidden()
+            .child(format_button(
+                "fmt-bold",
+                Lucide::Bold,
+                TextKey::FormatBold,
+                FormatAction::Bold,
+                cx,
+            ))
+            .child(format_button(
+                "fmt-italic",
+                Lucide::Italic,
+                TextKey::FormatItalic,
+                FormatAction::Italic,
+                cx,
+            ))
+            .child(format_button(
+                "fmt-strike",
+                Lucide::Strikethrough,
+                TextKey::FormatStrikethrough,
+                FormatAction::Strikethrough,
+                cx,
+            ))
+            .child(format_button(
+                "fmt-code",
+                Lucide::Code,
+                TextKey::FormatInlineCode,
+                FormatAction::InlineCode,
+                cx,
+            ))
+            .child(separator(cx))
+            .child(format_button(
+                "fmt-heading",
+                Lucide::Heading,
+                TextKey::FormatHeading,
+                FormatAction::Heading(2),
+                cx,
+            ))
+            .child(format_button(
+                "fmt-bullet",
+                Lucide::List,
+                TextKey::FormatBulletList,
+                FormatAction::BulletList,
+                cx,
+            ))
+            .child(format_button(
+                "fmt-ordered",
+                Lucide::ListOrdered,
+                TextKey::FormatOrderedList,
+                FormatAction::OrderedList,
+                cx,
+            ))
+            .child(format_button(
+                "fmt-task",
+                Lucide::ListTodo,
+                TextKey::FormatTaskList,
+                FormatAction::TaskList,
+                cx,
+            ))
+            .child(format_button(
+                "fmt-quote",
+                Lucide::Quote,
+                TextKey::FormatBlockquote,
+                FormatAction::Blockquote,
+                cx,
+            ))
+            .child(format_button(
+                "fmt-code-block",
+                Lucide::SquareCode,
+                TextKey::FormatCodeBlock,
+                FormatAction::CodeBlock,
+                cx,
+            ))
+            .child(separator(cx))
+            .child(format_button(
+                "fmt-link",
+                Lucide::Link,
+                TextKey::FormatLink,
+                FormatAction::Link,
+                cx,
+            ))
+            .child(format_button(
+                "fmt-table",
+                Lucide::Table,
+                TextKey::FormatTable,
+                FormatAction::Table,
+                cx,
+            ))
+            .child(
+                Button::new("fmt-image")
+                    .icon(Lucide::ImagePlus)
+                    .ghost()
+                    .xsmall()
+                    .tooltip(tr_app(cx, AppText::InsertImage))
+                    .on_click(cx.listener(|this, _, window, cx| this.pick_image(window, cx))),
+            )
+            .child(
+                Button::new("fmt-paste-image")
+                    .icon(Lucide::ClipboardPaste)
+                    .ghost()
+                    .xsmall()
+                    .tooltip(tr_app(cx, AppText::PasteImage))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.on_paste_image(&PasteImage, window, cx);
+                    })),
+            )
+    }
+}
+
+impl Render for NoteEditorPane {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let font_size = f32::from(self.app.read(cx).config().font_size);
+        let has_note = self.note_id.is_some();
+        let pane = cx.entity().downgrade();
+        v_flex()
+            .key_context(EDITOR_CONTEXT)
+            .size_full()
+            .min_h_0()
+            .on_action(cx.listener(Self::on_save))
+            .on_action(cx.listener(Self::on_paste_image))
+            .when(self.show_toolbar && has_note, |this| {
+                this.child(self.render_toolbar(cx))
+            })
+            .child(
+                div().flex_1().min_h_0().child(
+                    Editor::new(&self.editor)
+                        .appearance(false)
+                        .bordered(false)
+                        .h_full()
+                        .text_size(px(font_size))
+                        .disabled(!has_note)
+                        .on_paste(move |item, window, cx| {
+                            pane.update(cx, |pane, cx| pane.handle_paste(item, window, cx))
+                                .unwrap_or(false)
+                        }),
+                ),
+            )
+    }
+}
+
+fn tab_size_of(size: u8) -> TabSize {
+    TabSize {
+        tab_size: usize::from(size),
+        hard_tabs: false,
+    }
+}
+
+/// The smallest single edit turning `old` into `new`: the byte range of
+/// `old` to replace and its replacement. Both ends stay on char boundaries.
+fn minimal_edit(old: &str, new: &str) -> (Range<usize>, String) {
+    let mut prefix = old
+        .bytes()
+        .zip(new.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    while !old.is_char_boundary(prefix) || !new.is_char_boundary(prefix) {
+        prefix -= 1;
+    }
+    let max_suffix = old.len().min(new.len()) - prefix;
+    let mut suffix = old
+        .bytes()
+        .rev()
+        .zip(new.bytes().rev())
+        .take(max_suffix)
+        .take_while(|(a, b)| a == b)
+        .count();
+    while !old.is_char_boundary(old.len() - suffix) || !new.is_char_boundary(new.len() - suffix) {
+        suffix -= 1;
+    }
+    (
+        prefix..old.len() - suffix,
+        new[prefix..new.len() - suffix].to_owned(),
+    )
+}
+
+/// Bytes and extension the store accepts for a clipboard image; formats it
+/// does not take (BMP, TIFF…) are converted to PNG.
+fn storable_image(bytes: &[u8], format: ImageFormat) -> Option<(Vec<u8>, &'static str)> {
+    let ext = format.extension();
+    if IMAGE_EXTENSIONS.contains(&ext) {
+        return Some((bytes.to_vec(), ext));
+    }
+    let decoded = image::load_from_memory(bytes).ok()?;
+    encode_png(&decoded).map(|png| (png, "png"))
+}
+
+/// The OS clipboard's bitmap as PNG, read directly (GPUI's clipboard only
+/// surfaces some image formats on some platforms).
+fn os_clipboard_png() -> Option<Vec<u8>> {
+    let mut clipboard = arboard::Clipboard::new().ok()?;
+    let bitmap = clipboard.get_image().ok()?;
+    let rgba = image::RgbaImage::from_raw(
+        u32::try_from(bitmap.width).ok()?,
+        u32::try_from(bitmap.height).ok()?,
+        bitmap.bytes.into_owned(),
+    )?;
+    encode_png(&image::DynamicImage::ImageRgba8(rgba))
+}
+
+fn encode_png(image: &image::DynamicImage) -> Option<Vec<u8>> {
+    let mut out = Cursor::new(Vec::new());
+    image.write_to(&mut out, image::ImageFormat::Png).ok()?;
+    Some(out.into_inner())
+}
+
+/// The lowercase extension of an image file the store accepts.
+fn image_extension(path: &Path) -> Option<String> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    IMAGE_EXTENSIONS.contains(&ext.as_str()).then_some(ext)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn apply(old: &str, new: &str) -> String {
+        let (range, replacement) = minimal_edit(old, new);
+        let mut out = old.to_owned();
+        out.replace_range(range, &replacement);
+        out
+    }
+
+    #[test]
+    fn minimal_edit_reproduces_the_new_text() {
+        for (old, new) in [
+            ("hello world", "hello **world**"),
+            ("abc", "abc"),
+            ("", "# Title"),
+            ("- [ ] a", ""),
+            ("aaaa", "aaaaaa"),
+            ("日本語", "日本の語"),
+            ("é", "è"),
+        ] {
+            assert_eq!(apply(old, new), new, "{old:?} -> {new:?}");
+        }
+        assert_eq!(
+            minimal_edit("hello world", "hello **world**"),
+            (6..11, "**world**".to_owned())
+        );
+        assert_eq!(minimal_edit("abc", "abc"), (3..3, String::new()));
+    }
+
+    #[test]
+    fn image_extensions_are_filtered() {
+        assert_eq!(
+            image_extension(Path::new("a/B.PNG")).as_deref(),
+            Some("png")
+        );
+        assert_eq!(image_extension(Path::new("a/b.txt")), None);
+        assert_eq!(image_extension(Path::new("noext")), None);
+    }
+
+    #[test]
+    fn storable_formats_pass_through() {
+        let (bytes, ext) = storable_image(b"\x89PNG", ImageFormat::Png).expect("png");
+        assert_eq!((bytes.as_slice(), ext), (&b"\x89PNG"[..], "png"));
+        assert_eq!(storable_image(b"not a bmp", ImageFormat::Bmp), None);
+    }
+}

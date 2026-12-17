@@ -5,40 +5,49 @@
 // backend gpui-kit is built on, so the app never depends on GPUI directly.
 extern crate gpui_kit as gpui;
 
+mod actions;
+mod assets;
 mod cli;
+mod commands;
+mod library;
+mod markdown_plugins;
+mod platform_runtime;
+mod state;
+mod text;
+mod theme;
+mod views;
 
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::mpsc::Receiver;
 
-use gpui_kit::component::text::TextView;
-use gpui_kit::component::{ActiveTheme as _, TitleBar, v_flex};
-use gpui_kit::{
-    App, AppContext as _, Bounds, Context, IntoElement, ParentElement as _, Render, Styled as _,
-    TaskExt as _, Window, WindowBounds, WindowOptions, div, px, size,
+use anyhow::Context as _;
+use floret_core::config::AppConfig;
+use floret_core::storage::AppDirs;
+use floret_platform::single_instance::{
+    InstanceGuard as _, InstanceMessage, InstanceRole, NativeInstanceGuard,
 };
+use gpui_kit::{App, AppContext as _};
 
-const WELCOME_MARKDOWN: &str = "\
-# Welcome to Floret
+use crate::state::{AppState, FloretAppGlobal};
 
-Markdown sticky notes and desktop tiles.
-
-- [x] Workspace scaffold
-- [ ] Notes, tiles, tray and hotkeys
-";
+/// Overrides the platform data folders; see [`app_dirs`].
+const HOME_ENV: &str = "FLORET_HOME";
 
 fn main() -> ExitCode {
-    let command = match cli::parse(std::env::args_os().skip(1)) {
-        Ok(command) => command,
+    let action = match cli::parse(std::env::args_os().skip(1)) {
+        Ok(action) => action,
         Err(err) => {
             cli::print_stderr(&format!("floret: {err}\n\n{}", cli::help_text()));
             return ExitCode::from(2);
         }
     };
 
-    match command {
-        cli::Command::PrintVersion => cli::print_stdout(&cli::version_text()),
-        cli::Command::PrintHelp => cli::print_stdout(&cli::help_text()),
-        cli::Command::Run => {
-            if let Err(err) = run() {
+    match action {
+        cli::CliAction::PrintVersion => cli::print_stdout(&cli::version_text()),
+        cli::CliAction::PrintHelp => cli::print_stdout(&cli::help_text()),
+        cli::CliAction::Run { open_file } => {
+            if let Err(err) = run(open_file) {
                 cli::print_stderr(&format!("floret: {err:#}"));
                 return ExitCode::FAILURE;
             }
@@ -47,7 +56,7 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn run() -> anyhow::Result<()> {
+fn run(open_file: Option<PathBuf>) -> anyhow::Result<()> {
     init_tracing()?;
     tracing::info!(
         version = floret_core::VERSION,
@@ -55,34 +64,108 @@ fn run() -> anyhow::Result<()> {
         "starting {}",
         floret_core::APP_NAME,
     );
+    // Resolve against our working directory: the primary has its own.
+    let open_file = open_file.map(|path| std::path::absolute(&path).unwrap_or(path));
+
+    let (guard, instance_messages) = match NativeInstanceGuard::acquire(floret_core::APP_ID) {
+        Ok((guard, receiver)) => (Some(guard), receiver),
+        Err(error) => {
+            // Better two windows than none.
+            tracing::warn!(%error, "single-instance check unavailable; starting anyway");
+            (None, None)
+        }
+    };
+    if let Some(guard) = guard
+        .as_ref()
+        .filter(|guard| guard.role() == InstanceRole::Secondary)
+    {
+        let message = match open_file {
+            Some(path) => InstanceMessage::OpenFile(path),
+            None => InstanceMessage::Activate,
+        };
+        guard
+            .notify_primary(&message)
+            .context("Floret is already running but did not respond")?;
+        tracing::info!(?message, "handed off to the running instance");
+        return Ok(());
+    }
 
     gpui_kit::application()
-        // Bundled icons; without them gpui-component icons render blank.
-        .with_assets(gpui_kit::assets::Assets)
-        .run(|cx: &mut App| {
-            gpui_kit::init(cx);
-
-            // Until the tray owns the app lifecycle, closing the last window quits.
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
-                    cx.quit();
-                }
-            })
-            .detach();
-
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    size(px(480.), px(400.)),
-                    cx,
-                ))),
-                ..TitleBar::window_options()
-            };
-            gpui_kit::open_window(options, cx, |_, cx| cx.new(|_| FloretShell))
-                .detach_and_log_err(cx);
-            cx.activate(true);
+        .with_assets(assets::FloretAssets)
+        .run(move |cx: &mut App| {
+            if let Err(error) = start(guard, instance_messages, open_file.as_deref(), cx) {
+                tracing::error!("failed to start: {error:#}");
+                cli::print_stderr(&format!("floret: {error:#}"));
+                cx.quit();
+            }
         });
     Ok(())
+}
+
+/// Everything after the event loop is up, in dependency order.
+fn start(
+    guard: Option<NativeInstanceGuard>,
+    instance_messages: Option<Receiver<InstanceMessage>>,
+    open_file: Option<&Path>,
+    cx: &mut App,
+) -> anyhow::Result<()> {
+    gpui_kit::init(cx);
+    actions::register_keybindings(cx);
+
+    let dirs = app_dirs()?;
+    let config = load_config(&dirs);
+    let locale = state::resolve_locale(&config);
+    let mut library = state::open_library(&config, &dirs).context("opening the notes folder")?;
+    match library.store().seed_welcome_note_if_empty(locale) {
+        Ok(Some(_)) => library.reload().context("loading the welcome note")?,
+        Ok(None) => {}
+        Err(error) => tracing::warn!(%error, "could not create the welcome note"),
+    }
+
+    gpui_kit::component::set_locale(locale.tag());
+    theme::sync_theme(config.theme, Some(cx.window_appearance()), cx);
+    if config.launch_at_login
+        && let Err(error) = platform_runtime::sync_autostart(true)
+    {
+        // Re-registering repairs an entry that points at a moved binary.
+        tracing::warn!(%error, "could not refresh the launch-at-login entry");
+    }
+
+    let hotkeys = config.hotkeys.clone();
+    let state = cx.new(|_| AppState::new(dirs, config, locale, library));
+    cx.set_global(FloretAppGlobal {
+        state: state.clone(),
+    });
+    commands::install(&state, cx);
+    platform_runtime::install(guard, instance_messages, locale, &hotkeys, cx);
+    platform_runtime::start_platform_event_pump(cx);
+
+    commands::restore_tiles(cx);
+    match open_file {
+        Some(path) => commands::open_file(path, cx),
+        None => views::main_window::open_or_focus_main_window(cx),
+    }
+    cx.activate(true);
+    Ok(())
+}
+
+/// The saved settings; a damaged file falls back to defaults without being
+/// overwritten, so the user can still repair it.
+/// `FLORET_HOME` relocates every app folder (config, notes, images) under one
+/// root. It exists for portable installs and for smoke tests that must not
+/// touch the user's real library.
+fn app_dirs() -> anyhow::Result<AppDirs> {
+    match std::env::var_os(HOME_ENV) {
+        Some(root) if !root.is_empty() => Ok(AppDirs::rooted_at(PathBuf::from(root))),
+        _ => AppDirs::from_platform().context("locating the app folders"),
+    }
+}
+
+fn load_config(dirs: &AppDirs) -> AppConfig {
+    AppConfig::load(&dirs.config_file()).unwrap_or_else(|error| {
+        tracing::warn!(%error, "settings file unreadable; using defaults");
+        AppConfig::default()
+    })
 }
 
 fn init_tracing() -> anyhow::Result<()> {
@@ -97,24 +180,4 @@ fn init_tracing() -> anyhow::Result<()> {
         .with_ansi(std::io::stderr().is_terminal())
         .try_init()
         .map_err(|err| anyhow::anyhow!(err))
-}
-
-/// Placeholder shell window proving the GPUI + gpui-kit stack renders.
-struct FloretShell;
-
-impl Render for FloretShell {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        v_flex()
-            .size_full()
-            .bg(theme.background)
-            .text_color(theme.foreground)
-            .child(TitleBar::new().child(floret_core::APP_NAME))
-            .child(
-                div()
-                    .flex_1()
-                    .p_4()
-                    .child(TextView::markdown("welcome", WELCOME_MARKDOWN)),
-            )
-    }
 }

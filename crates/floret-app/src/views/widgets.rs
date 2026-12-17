@@ -1,0 +1,131 @@
+//! Small building blocks shared by several windows.
+
+use chrono::{DateTime, Local, Utc};
+use floret_core::model::NoteColor;
+use floret_core::storage::IMAGE_EXTENSIONS;
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _};
+use gpui_kit::{App, Div, IntoElement, ParentElement as _, Pixels, Styled as _, Window, div, px};
+
+use crate::assets::Lucide;
+use crate::text::{AppText, tr_app, tr_app_fmt};
+use crate::theme::{blossom_heart, blossom_petal, note_palette_for};
+
+/// A round swatch of a note color.
+pub(crate) fn color_dot(color: NoteColor, diameter: Pixels, cx: &App) -> Div {
+    let palette = note_palette_for(color, cx);
+    div()
+        .flex_none()
+        .size(diameter)
+        .rounded_full()
+        .bg(palette.dot)
+        .border_1()
+        .border_color(palette.border)
+}
+
+/// Floret's blossom mark, used in title bars.
+pub(crate) fn blossom_badge() -> impl IntoElement {
+    div()
+        .flex_none()
+        .size(px(22.))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(blossom_heart())
+        .text_color(blossom_petal())
+        .child(Icon::new(Lucide::Flower2).small())
+}
+
+/// "Just now", "5 min ago", "Yesterday" or a local date.
+pub(crate) fn relative_time(timestamp: DateTime<Utc>, cx: &App) -> String {
+    let elapsed = Utc::now().signed_duration_since(timestamp);
+    let minutes = elapsed.num_minutes();
+    if minutes < 1 {
+        tr_app(cx, AppText::JustNow).to_owned()
+    } else if minutes < 60 {
+        tr_app_fmt(cx, AppText::MinutesAgo, &[("count", &minutes)])
+    } else if elapsed.num_hours() < 24 {
+        tr_app_fmt(cx, AppText::HoursAgo, &[("count", &elapsed.num_hours())])
+    } else if elapsed.num_hours() < 48 {
+        tr_app(cx, AppText::Yesterday).to_owned()
+    } else {
+        timestamp
+            .with_timezone(&Local)
+            .format("%Y-%m-%d")
+            .to_string()
+    }
+}
+
+/// A muted, centered message for empty states.
+pub(crate) fn empty_state(message: impl Into<gpui_kit::SharedString>, cx: &App) -> Div {
+    div()
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .p_6()
+        .text_sm()
+        .text_color(cx.theme().muted_foreground)
+        .child(message.into())
+}
+
+/// Markdown/text file filters for import dialogs.
+const MARKDOWN_EXTENSIONS: [&str; 2] = ["md", "markdown"];
+const TEXT_EXTENSIONS: [&str; 1] = ["txt"];
+
+/// An "open Markdown file" dialog, modal to `window`.
+pub(crate) fn markdown_open_dialog(window: &Window, cx: &App) -> rfd::AsyncFileDialog {
+    rfd::AsyncFileDialog::new()
+        .set_parent(window)
+        .add_filter(tr_app(cx, AppText::MarkdownFiles), &MARKDOWN_EXTENSIONS)
+        .add_filter(tr_app(cx, AppText::TextFiles), &TEXT_EXTENSIONS)
+}
+
+/// A "save as Markdown" dialog suggesting `file_name`.
+pub(crate) fn markdown_save_dialog(
+    file_name: &str,
+    window: &Window,
+    cx: &App,
+) -> rfd::AsyncFileDialog {
+    rfd::AsyncFileDialog::new()
+        .set_parent(window)
+        .set_file_name(file_name)
+        .add_filter(tr_app(cx, AppText::MarkdownFiles), &MARKDOWN_EXTENSIONS)
+        .add_filter(tr_app(cx, AppText::TextFiles), &TEXT_EXTENSIONS)
+}
+
+/// An "open image" dialog limited to the formats the store accepts.
+pub(crate) fn image_open_dialog(window: &Window, cx: &App) -> rfd::AsyncFileDialog {
+    rfd::AsyncFileDialog::new()
+        .set_parent(window)
+        .add_filter(tr_app(cx, AppText::ImageFiles), &IMAGE_EXTENSIONS)
+}
+
+/// A file name for exporting a note titled `title`: path separators and
+/// characters Windows forbids are replaced, and `.md` is appended.
+pub(crate) fn export_file_name(title: &str) -> String {
+    let cleaned: String = title
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '-',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    let stem = if trimmed.is_empty() { "note" } else { trimmed };
+    format!("{stem}.md")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_file_names_are_safe() {
+        assert_eq!(export_file_name("Groceries"), "Groceries.md");
+        assert_eq!(export_file_name("a/b: c?"), "a-b- c-.md");
+        assert_eq!(export_file_name("  ..  "), "note.md");
+        assert_eq!(export_file_name("日記"), "日記.md");
+    }
+}

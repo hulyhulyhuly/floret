@@ -20,6 +20,16 @@ anyhow.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+chrono.workspace = true
+# Same mdast parser floret-core and gpui-base use; needed to walk the trees
+# `floret_core::markdown::parse` returns (task indices, preview rewriting).
+markdown.workspace = true
+rfd.workspace = true
+arboard.workspace = true
+image.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true
