@@ -616,8 +616,16 @@ mod sys {
         let mut chunk = [0u8; 4096];
         while bytes.len() < MAX_CONNECTION_BYTES {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() || stream.set_read_timeout(Some(remaining)).is_err() {
+            if remaining.is_zero() {
                 break;
+            }
+            // On macOS (XNU), `setsockopt(SO_RCVTIMEO)` returns `EINVAL` on a
+            // Unix domain socket once the peer has already closed its side,
+            // even while queued bytes are still waiting to be read. Ignore
+            // errors here so `read()` still drains the receive buffer to EOF;
+            // live silent peers remain connected, so their timeout still applies.
+            if let Err(err) = stream.set_read_timeout(Some(remaining)) {
+                tracing::trace!(%err, "set_read_timeout skipped on instance stream");
             }
             match stream.read(&mut chunk) {
                 Ok(0) => break,
