@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # Superseded pull request runs are cancelled; every push to main is checked.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # Incremental artifacts are never reused between CI runs; skipping them
+  # shrinks the cache and speeds up cold builds.
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  RUST_BACKTRACE: short
+
+jobs:
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+  check-and-test:
+    name: check & test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      # Report every platform's result instead of stopping at the first failure.
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      # Exactly the native libraries the Linux dependency graph links at build
+      # time; see "Linux build dependencies" in docs/ARCHITECTURE.md. Wayland,
+      # Vulkan and EGL are dlopen()ed at runtime, D-Bus is spoken by pure-Rust
+      # zbus, and no crate links GTK, so none of those need -dev packages.
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libfontconfig-dev \
+            libfreetype-dev \
+            libxcb1-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # Pull requests restore main's cache but do not save their own,
+          # keeping three platforms of GPUI artifacts within the cache quota.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # No test opens a window, tray icon or D-Bus connection, so the Linux
+      # job runs headless without xvfb.
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Free debug artifacts before release build (Linux)
+        if: runner.os == 'Linux'
+        run: rm -rf target/debug
+
+      - name: Build release binary
+        run: cargo build --release --locked -p floret-app --bin floret

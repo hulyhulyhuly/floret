@@ -1,0 +1,416 @@
+# Floret architecture
+
+This document describes how Floret is put together: the crate boundaries,
+the on-disk format and its write protocol, how OS integration reaches the
+GPUI event loop, and where the system is designed to grow. It is written for
+contributors. For using Floret, see the [README](../README.md).
+
+## Goals that shape the design
+
+1. **Native, no WebView.** All UI is GPUI through `gpui-kit` 1.0.0. Markdown
+   is parsed by markdown-rs and rendered by `gpui-component`'s `TextView`,
+   not by an HTML engine.
+2. **Local-first, plain files.** The note library is a folder of Markdown
+   files and JSON sidecars. You can inspect and back it up with ordinary
+   tools, and the app needs no server or database.
+3. **Headless testability.** Every rule that does not need a window lives in
+   GPUI-free code, so `cargo test --workspace` runs on a headless CI runner
+   with no display server.
+4. **No `#[cfg(target_os)]` in the app.** Per-OS behavior sits behind small,
+   identical-everywhere contracts in `floret-platform`.
+
+## Workspace layout
+
+```text
+floret/
+├── Cargo.toml              workspace, shared dependency versions, lints, profiles
+├── rust-toolchain.toml     stable + rustfmt + clippy
+├── crates/
+│   ├── floret-core/        lib: domain model, storage, config, i18n, Markdown helpers
+│   ├── floret-platform/    lib: tray, hotkeys, autostart, single instance, locale, window hints
+│   │   └── tests/          end-to-end single-instance tests over the real OS transport
+│   └── floret-app/         bin `floret`: GPUI application
+└── docs/
+    └── ARCHITECTURE.md     this file
+```
+
+## Dependency graph
+
+```mermaid
+flowchart TD
+    app["floret-app<br/>bin: floret"]
+    core["floret-core<br/>GUI-free domain, storage, i18n"]
+    platform["floret-platform<br/>OS integration boundary"]
+
+    kit["gpui-kit 1.0.0<br/>GPUI + gpui-component + Lucide assets"]
+    md["markdown<br/>markdown-rs mdast parser"]
+    appio["rfd · arboard · image"]
+    persist["serde · serde_json · uuid · chrono<br/>tempfile · trash · dirs"]
+    osapi["tray-icon (ksni on Linux) · global-hotkey<br/>raw-window-handle · windows-sys · objc2"]
+
+    app --> core
+    app --> platform
+    app --> kit
+    app --> md
+    app --> appio
+    core --> md
+    core --> persist
+    platform --> osapi
+```
+
+The same `markdown` crate appears under both `floret-core` and `gpui-kit`
+(through `gpui-component`). This is deliberate: Floret derives titles,
+excerpts, word counts and task indices with the parser the renderer uses, so
+the two can never disagree about what a note contains, and the crate is
+compiled only once.
+
+### Boundary rules
+
+| Rule | Why | Enforced by |
+| --- | --- | --- |
+| `floret-core` depends on neither GPUI nor any OS-integration crate. | Keeps the domain logic unit-testable without a window system. | `crates/floret-core/Cargo.toml` |
+| `floret-platform` does not depend on `floret-core`, and `floret-core` does not depend on `floret-platform`. | Either can change without touching the other. Shared concepts cross the boundary as plain data: hotkeys are accelerator strings such as `CmdOrCtrl+Alt+N`, and locales are raw BCP-47 tags. | Both `Cargo.toml` files |
+| Only `floret-app` depends on GPUI. | Rendering and windowing concerns stay out of the libraries. | `crates/floret-app/Cargo.toml` |
+| `floret-app` has no OS-specific `#[cfg]` code paths. | Platform differences surface as capability values, never as forks in UI code. | `floret_platform::window_ext::WindowCapabilities` and friends |
+| `floret-platform` refuses to compile for unsupported targets. | Anything other than Windows, macOS or Linux fails at compile time. | `compile_error!` in `floret-platform/src/lib.rs` |
+| The app reaches GPUI only through `gpui-kit`. | One facade over GPUI, `gpui-component` and assets. | `extern crate gpui_kit as gpui;` in `main.rs` |
+
+## `floret-core`: the GUI-free domain
+
+| Module | Responsibility |
+| --- | --- |
+| `model` | `NoteId` (UUIDv7, so ids sort by creation time), `Note`, `NoteColor` (six paper colors), `NoteKind` (`Sticky` / `Tile`), `ViewMode` (`Edit` / `Split` / `Preview`), `NoteGeometry` (sanitized so NaN or negative sizes never reach disk), `CategoryName`, `search_notes` and `display_order`. |
+| `storage` | `AppDirs` (platform folders, or everything under one root), the `NoteStore` trait, `InMemoryNoteStore` for tests, `FsNoteStore` (production), `write_atomic`, `remove_file` with `DeleteMode::{Trash, Permanent}`, and `migrate_data_dir`. |
+| `config` | `AppConfig` persisted as JSON. Every field is `#[serde(default)]`, so older files keep loading. `schema_version` tracks the format. Values are clamped (`sanitized`) on load. A malformed file is an error, never a silent reset. |
+| `markdown` | `parse_options()` (GFM plus front matter), `derive_title`, `excerpt`, `word_count` (CJK-aware), `toggle_task_checkbox` (a byte-exact edit), `extract_local_images`, and the `format` submodule behind the editor toolbar (`apply_format`, `FormatAction`). |
+| `i18n` | `Locale` (`en`, `zh-TW`, `zh-CN`) and `TextKey`, a compile-time translation table in which every key must name all three translations or the crate does not build. Tags match `gpui-component`'s own locale keys. |
+| `error` | `CoreError`, which carries the offending path for every I/O and JSON failure. |
+
+### On-disk layout
+
+`FsNoteStore` owns one data directory:
+
+```text
+<data dir>/
+├── notes/<uuid>.md       Markdown body only, readable by any editor
+├── meta/<uuid>.json      sidecar: kind, color, geometry, always_on_top, category,
+│                         pinned, tile_open, title_override, created_at, updated_at,
+│                         schema_version
+├── images/<uuid>.<ext>   pasted or imported images (png, jpg, jpeg, webp, gif, svg)
+├── categories.json       category names, so empty categories persist
+└── .seeded               first-run marker: the welcome note was handled
+```
+
+Notes reference images as `images/<file>`, relative to the data directory,
+so a library can be moved or migrated without rewriting any note.
+
+### Atomic write protocol
+
+Every file write goes through `storage::write_atomic`:
+
+1. Create a temp file named `.floret-*.tmp` **in the destination directory**,
+   so the final rename never crosses a filesystem boundary.
+2. Write all bytes, then `fsync` the file (`File::sync_all`).
+3. Atomically rename it over the destination (`tempfile`'s `persist`).
+   Readers see the old content or the new content, never a torn file.
+4. On Unix, also sync the directory so that the new directory entry survives
+   a power loss. This is best effort: some network and FUSE filesystems refuse
+   it, and Windows has no portable equivalent.
+
+Around that primitive, `FsNoteStore` adds:
+
+- **Body before sidecar.** A crash between the two writes leaves a note with
+  stale or missing metadata, never an orphaned sidecar without its body.
+- **Skip unchanged writes.** Identical content is not rewritten, which keeps
+  file timestamps and sync tools quiet.
+- **Self-healing reads.** A missing sidecar is synthesized from file times, and
+  an unparsable one falls back to defaults with a warning. Other I/O errors
+  propagate, so a transient failure never causes the next save to overwrite
+  real metadata with defaults.
+- **Crash leftovers are swept.** Temp files older than one hour are removed
+  when the store opens. Younger ones may belong to an in-flight write and are
+  left alone.
+- **Bounded reads.** Imported text files and stored or previewed images have
+  hard size caps, enforced on the bytes actually read. A stray multi-gigabyte
+  file or an endless device file fails with `CoreError::TooLarge` instead of
+  exhausting memory.
+- **In-process serialization.** An `RwLock` serializes mutations, so
+  read-modify-write cycles (categories, image clean-up) cannot interleave. One
+  process owns a data directory at a time, which single-instance election
+  guarantees.
+- **Conservative image clean-up.** `clean_unused_images` moves images that no
+  note references to the OS trash, and never touches images written during the
+  current session, because the note that references a just-pasted image may
+  not be saved yet.
+- **Safe migration.** `migrate_data_dir` copies `notes/`, `meta/`, `images/`,
+  `categories.json` and `.seeded`, and verifies every file byte for byte. It
+  refuses to copy into the source or one of its subdirectories, or into a
+  folder that already holds Floret data. It rolls back on failure and never
+  modifies the source.
+
+## `floret-platform`: the OS integration boundary
+
+Each module exposes the same public types on every OS and gates only its
+implementation.
+
+| Module | Windows | macOS | Linux |
+| --- | --- | --- | --- |
+| `autostart` | Value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` | `~/Library/LaunchAgents/<label>.plist` launchd job | `$XDG_CONFIG_HOME/autostart/<app_id>.desktop` |
+| `console` | `AttachConsole(ATTACH_PARENT_PROCESS)` right before CLI output, when the process has no usable stdout or stderr. A GUI-subsystem release build can then still print `--help` and `--version` to the terminal that launched it. | No-op: the process inherits its terminal | No-op |
+| `hotkey` | `global-hotkey` (`RegisterHotKey`) | `global-hotkey` (Carbon hotkeys) | `global-hotkey` with X11 key grabs. Under Wayland it works only for XWayland-focused windows. |
+| `locale` | `GetUserPreferredUILanguages`, then `GetUserDefaultLocaleName`, then POSIX variables | POSIX variables if a terminal set them, else `NSLocale.preferredLanguages` | `LC_ALL` → `LC_MESSAGES` → `LANG`, then the `LANGUAGE` list |
+| `single_instance` | Session-local named mutex (`Local\<key>`) elects the primary; messages travel over a named pipe whose name carries the session id | `flock` on `<dir>/<key>.lock` elects the primary; messages travel over a Unix socket `<dir>/<key>.sock` | Same as macOS, with `<dir>` = `$XDG_RUNTIME_DIR` or the temp dir |
+| `tray` | Notification-area icon | Menu-bar status item | StatusNotifierItem over D-Bus through tray-icon's `ksni` backend (pure Rust, no GTK main loop needed) |
+| `window_ext` | `SetWindowPos` with `HWND_TOPMOST` / `HWND_NOTOPMOST` / `HWND_BOTTOM`, `WS_EX_TOOLWINDOW` to skip the taskbar, `WS_EX_TRANSPARENT \| WS_EX_LAYERED` for click-through | Window level (normal, floating, or just above Finder's desktop icons so tiles stay clickable), `ignoresMouseEvents`, and collection behavior (desktop tiles join all Spaces and stay put in Mission Control) | Only the default hints are accepted. Every other hint returns `PlatformError::Unsupported`. |
+
+Notes on the less obvious parts:
+
+- **Threading.** Tray and hotkey handles must be created on the main thread
+  *after* the GPUI event loop is running. macOS enforces this, and Windows
+  requires the creating thread to pump messages, which GPUI's main thread does.
+- **Events flow through channels, not callbacks.** `tray-icon` and
+  `global-hotkey` deliver events on process-global channels, and the
+  single-instance listener uses an `mpsc` channel. `floret-platform` exposes
+  non-blocking drains (`poll_menu_commands`, `poll_tray_clicks`,
+  `poll_hotkey_events`), so nothing ever calls into GPUI from a foreign thread.
+- **Single-instance wire format.** Each message is one compact JSON
+  `InstanceMessage` per line: `activate`, `new_note` or `open_file`. The
+  serialized names are pinned by a test and may only be extended, because an
+  updated binary may talk to an older primary. The primary bounds every
+  connection in size and time, and both election primitives are released by
+  the kernel when a process dies, so a crash never leaves a stale "already
+  running" state behind.
+- **Window hints and GPUI re-entrancy.** On Windows, changing window styles
+  makes the system send synchronous messages that GPUI handles by borrowing
+  its app state, which fails during an update. The app therefore takes the
+  handle with `raw_handle` inside an update and calls
+  `apply_hints_to_raw_handle` after the update returns. `HWND_BOTTOM` is a
+  one-shot placement, so desktop tiles re-apply their hints when they lose
+  focus.
+- **Capabilities are explicit.** `WindowCapabilities::current()` is a
+  conservative static view. Linux reports no layer, taskbar or click-through
+  support, because Wayland without layer-shell is the worst case. The app
+  degrades unsupported layers to a normal window (`TileLayer::window_layer`)
+  and hides the toggles.
+- **Pure renderers, tested everywhere.** The autostart file formats (the
+  launchd plist and the XDG desktop entry) are produced by pure functions that
+  compile on every OS, so Windows CI tests the macOS and Linux formats too.
+  Tests that do touch the OS stay isolated: a scratch `HKCU` key that is
+  deleted on drop, temp directories, and a fake hotkey backend.
+
+## `floret-app`: the GPUI application
+
+### Module map
+
+| Module | Responsibility |
+| --- | --- |
+| `main` | Parse the CLI → elect the single instance (a secondary forwards its intent and exits) → start GPUI → `start()` wires everything in dependency order. |
+| `cli` | Argument parsing that finishes before any GUI exists: `[FILE]`, `--hidden`, `-h`/`--help`, `-V`/`--version`, `--`. |
+| `state` | `AppState` (an `Entity`: dirs, config, locale, library, selection, view mode, search, category filter and `WindowRegistry`), the `FloretAppGlobal` global that holds it, `AppEvent`, `WindowSlot` and `TileLayer`. |
+| `library` | `NoteLibrary`, a write-through cache over `FsNoteStore`: disk first, then cache, so the UI never shows a state that failed to persist. It is GPUI-free and unit-tested. |
+| `commands` | Global action fallbacks, routing of `AppEvent::RequestOpen*` to window openers, the window lifecycle (close to tray or quit) and dispatch of OS events. |
+| `platform_runtime` | Owns the `TrayHandle`, `HotkeyRegistry` and instance receiver as a GPUI global. A main-thread loop drains the OS channels every 50 ms and hands each `PlatformEvent` to `commands`. It also keeps autostart in sync. |
+| `markdown_plugins` | `floret_markdown_extensions` (front matter, optional raw HTML and a GitHub Alerts `block_surface` for each of the five kinds), `PreparedMarkdown` (maps preview checkbox clicks back to task indices), and the local image resolver. |
+| `actions` | GPUI actions and default key bindings written with the `secondary-` modifier (⌘ on macOS, Ctrl elsewhere), scoped by key context (`FloretMain`, `FloretEditor`). |
+| `theme` | `NotePalette` per `NoteColor` × light/dark (the "floral stationery" palette) and theme-mode sync with the OS appearance. |
+| `text` | App-only UI strings (`AppText`), with the same compile-time completeness rule as `floret_core::i18n`. |
+| `assets` | `FloretAssets`: `gpui-kit`'s component icons plus an explicit list of extra Lucide icons embedded via `icon_assets!`. |
+| `views` | One `open_*` function per window kind. Each is idempotent: a window that is already open is focused, not duplicated. |
+
+### Windows
+
+| View | File | Slot | Notes |
+| --- | --- | --- | --- |
+| `MainWindow` | `views/main_window.rs` | `Main` | Sidebar (search, categories, pinned-first list), editor and preview workspace, status bar with word count and save state. |
+| `NoteEditorPane` | `views/editor.rs` | — | Shared by the main window and quick notes: debounced auto-save, formatting toolbar, image paste. |
+| `MarkdownPreviewPane` | `views/preview.rs` | — | Renders whatever source its host pushes, so Split mode updates while you type. |
+| `TileView` | `views/tile.rs` | `Tile(NoteId)` | Desktop tile: layer toggles, opacity, inline editing on double-click, and geometry saved shortly after each move or resize. |
+| `QuickNoteView` | `views/notepad.rs` | `QuickNote` (several allowed) | Capture window. It drops its note on close if nothing was written. |
+| `SettingsView` | `views/settings.rs` | `Settings` | Pages: General, Appearance, Editor, Desktop Tiles, Shortcuts, Storage. |
+| `AboutView` | `views/about.rs` | `About` | Version, license, source link and the Floral Notepaper credit. |
+
+`WindowRegistry` reserves a slot (`begin_open`) before asking GPUI for a
+window, because GPUI opens windows asynchronously. It fills the slot
+(`finish_open`) once the window exists, so a double-click on a tray item cannot
+open two Settings windows.
+
+### State and event flow
+
+```mermaid
+flowchart LR
+    subgraph os["OS threads"]
+        tray["tray-icon channels"]
+        hk["global-hotkey channel"]
+        ipc["single-instance listener"]
+    end
+    pump["platform_runtime<br/>50 ms main-thread pump"]
+    cmds["commands"]
+    views["views<br/>MainWindow · TileView · QuickNoteView · SettingsView · AboutView"]
+    state["AppState entity<br/>FloretAppGlobal"]
+    lib["NoteLibrary<br/>write-through cache"]
+    store["FsNoteStore<br/>files on disk"]
+
+    tray --> pump
+    hk --> pump
+    ipc --> pump
+    pump -- "PlatformEvent" --> cmds
+    views -- "method calls" --> state
+    state --> lib --> store
+    state -- "AppEvent" --> cmds
+    state -- "cx.observe / subscribe" --> views
+    cmds -- "open_* / focus" --> views
+```
+
+- Views read `AppState` in `render`, mutate it through its methods, and
+  observe or subscribe to it for re-rendering and one-off reactions such as
+  toasts.
+- A view that wants another window emits `AppEvent::RequestOpen*` and does
+  not call the other view directly, so views never depend on each other.
+  `commands` routes those requests.
+- Floret starts GPUI with `QuitMode::Explicit` so it stays alive with no
+  windows open. `commands` decides what happens: closing the main window hides
+  to the tray when the user enabled it and a tray exists, and losing the last
+  window without a tray quits.
+
+### Startup sequence
+
+1. `cli::parse`. `--help` and `--version` print and exit before any GUI or
+   logging starts.
+2. Initialize `tracing` (stderr, `RUST_LOG`, default `info`).
+3. `NativeInstanceGuard::acquire`. A secondary instance forwards `OpenFile`
+   or `Activate` and exits (a `--hidden` secondary just exits). If election
+   fails, Floret logs a warning and starts anyway: two windows are better than
+   none.
+4. Start GPUI with `FloretAssets` and run `start()`:
+   `gpui_kit::init` → key bindings → `AppDirs` (or `FLORET_HOME`) → config →
+   locale → `FsNoteStore` and `NoteLibrary` → the welcome note on first run →
+   component locale and theme → repair the autostart entry if enabled →
+   `AppState` global → `commands::install` → `platform_runtime::install` and
+   the event pump → restore open tiles → open the main window unless the start
+   is hidden and a tray or tile keeps Floret reachable.
+
+### Markdown rendering pipeline
+
+1. The note source goes into `PreparedMarkdown::new`.
+2. `prepare_markdown_for_preview` rewrites `images/<file>` references
+   (Markdown images, reference definitions and HTML `<img src>`) to absolute
+   `file:` URLs under the data folder. Code spans and blocks are never
+   rewritten, and the stored note is never modified.
+3. Task item offsets are recorded, so a `TaskToggleEvent` from `TextView` maps
+   back to the index that `floret_core::markdown::toggle_task_checkbox`
+   expects.
+4. `TextView::markdown(...)` renders with `floret_markdown_extensions(raw_html)`
+   and `.selectable(true)`, so text can be copied across blocks. Code blocks
+   are highlighted by syntect (the `syntect` feature of `gpui-kit`).
+5. The image resolver is strictly sandboxed to the data folder's `images/`
+   directory: it accepts only `file:` URLs under `images/` (or relative
+   `images/<name>` references) whose filename passes safe-name and image
+   extension validation, and checks `symlink_metadata` to confirm a regular
+   non-symlink file within the 50 MiB cap. Arbitrary `file:` URLs (including
+   Windows UNC paths) and traversal attempts are rejected. `data:` URLs are
+   decoded inline; everything else falls through to GPUI's default loader.
+
+## Design decisions
+
+| Decision | Rationale |
+| --- | --- |
+| GPUI through `gpui-kit` instead of a WebView shell | Native text rendering, low memory, and no browser engine to ship or patch. The facade pins one coherent GPUI and `gpui-component` pair. |
+| Plain Markdown files and JSON sidecars instead of SQLite | Notes stay useful without Floret, diff cleanly and survive partial corruption one file at a time. |
+| UUIDv7 note ids | File listings sort by creation time with no index file. |
+| Compile-time translation tables | A missing translation is a build error, never a raw key in the UI. |
+| Polling OS channels from a GPUI timer | One threading model: everything that touches app state runs on the main thread. |
+| Tile layer persisted through existing fields | `NoteKind::Tile` means pinned to the desktop, and `always_on_top` means floating. The two are mutually exclusive by construction (`TileLayer`), so no new schema was needed. |
+| `ksni` tray backend on Linux | The default libappindicator backend needs a GTK main loop, which GPUI does not run, and `ksni` needs no GTK system packages. |
+| Conservative Linux window capabilities | It is better to hide a toggle than to offer one that silently does nothing on Wayland. |
+
+## Extension points
+
+### TeX math as an optional `MarkdownPlugin`
+
+Math is out of scope for v0.1, but the renderer is ready for it, and adding it
+does not touch the core rendering path:
+
+- `gpui-base` (under `gpui-component`) already parses `$…$` and `$$…$$` into
+  mdast `InlineMath` and `Math` nodes. When no plugin claims those nodes, it
+  flattens them back to their literal source, which is today's behavior.
+- `gpui_kit::component::text::MarkdownPlugin` is the hook. A plugin implements
+  `name()`, `is_block()`, `parse()` (claim the `Node::Math` or
+  `Node::InlineMath` it can render), and `render()` for blocks or
+  `render_inline()` for inline math. The output could be, for example, an SVG
+  produced by a pure-Rust TeX layout crate and shown as an `ImageSource`.
+
+A sketch of the change:
+
+1. Add an opt-in `math` Cargo feature to `floret-app` that pulls in the
+   rendering crate.
+2. In `markdown_plugins::floret_markdown_extensions`, register the plugin with
+   `MarkdownExtensions::plugin(...)` behind `#[cfg(feature = "math")]`, and
+   bump `parser_revision` so cached parses are invalidated.
+3. Turn on `constructs.math_text` and `constructs.math_flow` in
+   `floret_core::markdown::parse_options()` under the same feature. Once math
+   nodes are claimed, the renderer no longer sees, for example, a task list
+   inside a `$$` block. Core has to parse the same way so that titles,
+   excerpts, word counts and task indices keep matching what the preview
+   shows.
+4. Add a GPUI-free test in `floret-core` for task indices and titles around
+   math blocks.
+
+### Other planned or natural extensions
+
+- **Wayland global shortcuts** through the XDG `GlobalShortcuts` portal
+  (`ashpd` is already in the Linux dependency graph via `rfd` and GPUI), behind
+  the existing `HotkeyRegistry` backend trait.
+- **Runtime capability probing on Linux**: for example, honoring
+  `_NET_WM_STATE_ABOVE` on X11 or layer-shell on Wayland, reported through
+  `WindowCapabilities` so the UI picks it up with no further changes.
+- **Alternative storage backends** implementing `NoteStore`. The UI talks to
+  `NoteLibrary`, which needs only the trait plus the `FsNoteStore` extras
+  (categories, images and import/export).
+- **More languages**: add a `Locale` variant, and the compiler then lists every
+  `TextKey` and `AppText` entry that needs a translation.
+
+## Testing and CI
+
+- `floret-core`: storage round-trips, crash and leftover handling, migration,
+  config sanitizing, Markdown helpers and formatting actions, and i18n
+  completeness, all on temp directories.
+- `floret-platform`: pure format renderers, accelerator parsing, hotkey
+  rebinding against a fake backend, tray menu ids and icon decoding, locale
+  tag selection and window-hint styles (real `HWND`s on Windows). The
+  integration tests in `tests/single_instance.rs` run election and messaging
+  end to end over the real OS transport (named mutex and pipe, or `flock` and
+  Unix socket), each with its own random key.
+- `floret-app`: CLI parsing, `NoteLibrary`, `WindowRegistry`, `TileLayer`,
+  Markdown preview preparation and task mapping, key-binding tables, and the
+  shortcut recorder.
+
+No test opens a window, a tray icon or a D-Bus connection, so the suite runs
+headless. [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) runs
+`cargo fmt --check` once, then on Windows, macOS and Linux it runs
+`cargo clippy --workspace --all-targets -- -D warnings`,
+`cargo test --workspace` and `cargo build --release --bin floret`, all with
+`--locked`.
+
+### Linux build dependencies
+
+The apt packages in CI are derived from the Linux dependency graph
+(`cargo tree --target x86_64-unknown-linux-gnu` against `Cargo.lock`) by
+checking every `build.rs` and `#[link]` attribute that applies to the enabled
+features:
+
+| Package | Needed by | Reason |
+| --- | --- | --- |
+| `pkg-config` | `yeslogic-fontconfig-sys`, `freetype-sys` | Locates `fontconfig` (a hard requirement) and `freetype2`. |
+| `libfontconfig-dev` | `yeslogic-fontconfig-sys` 6 ← `zed-font-kit` ← `gpui_renderer_wgpu` | Linked at build time, because the `dlopen` feature is not enabled. |
+| `libfreetype-dev` | `freetype-sys` 0.20 ← `zed-font-kit` | Links the system FreeType. Without it, the crate compiles a bundled copy with the C++ compiler. |
+| `libxcb1-dev` | `x11rb` 0.13 (`allow-unsafe-code`, without `dl-libxcb`) | `-lxcb` for the XCB FFI connection used by GPUI, `arboard` and `global-hotkey`. |
+| `libxkbcommon-dev` | `xkbcommon` 0.8 ← `gpui_platform_linux` | `-lxkbcommon` |
+| `libxkbcommon-x11-dev` | `xkbcommon` 0.8 `x11` feature | `-lxkbcommon-x11` |
+
+These are deliberately **not** needed to build: Wayland (`wayland-sys` with
+`dlopen`), Vulkan (`ash` with `loaded`), EGL and GLES (`khronos-egl` with
+`dynamic`), D-Bus (`zbus` is pure Rust, used by `ksni` and `ashpd`), GTK
+(`rfd` uses `xdg-portal`, and the tray uses `ksni`), and the libX11 and
+`libxcb-*` extension libraries (`x11rb` implements extensions in Rust). If a
+dependency update changes any of these features, re-run the audit and update
+both the workflow and the README.

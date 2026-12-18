@@ -1,0 +1,362 @@
+<div align="center">
+
+# Floret
+
+**A lightweight, local-first native Markdown sticky-note and desktop tile application,
+built with pure Rust and [GPUI](https://www.gpui.rs/).**
+
+No WebView. No Electron. No Tauri.
+
+[![CI](https://github.com/hulyhulyhuly/floret/actions/workflows/ci.yml/badge.svg)](https://github.com/hulyhulyhuly/floret/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-informational)
+
+</div>
+
+Floret keeps your notes as plain Markdown files on your own disk and puts them
+where you need them: in a three-pane workspace, in quick-capture windows, or
+as floral paper tiles on your desktop. The whole UI is rendered natively by
+GPUI (Direct3D 11 on Windows, Metal on macOS, wgpu on Linux) through
+[`gpui-kit`](https://crates.io/crates/gpui-kit) 1.0.0. There is no embedded
+browser engine anywhere in the stack.
+
+> [!NOTE]
+> Floret is at **v0.1.0**. The on-disk format is versioned and designed to be
+> stable, but expect rough edges.
+
+## Contents
+
+- [Features](#features)
+- [Scope and non-goals](#scope-and-non-goals)
+- [Platform support](#platform-support)
+- [Building from source](#building-from-source)
+- [Usage](#usage)
+- [Where your data lives](#where-your-data-lives)
+- [Architecture](#architecture)
+- [Development](#development)
+- [Acknowledgements](#acknowledgements)
+- [License](#license)
+
+## Features
+
+### Markdown workspace
+
+- **Three view modes**: *Edit*, *Split* (the preview follows your typing) and
+  *Preview*, switchable with `Ctrl/Cmd+1`, `+2` and `+3`.
+- **GitHub-Flavored Markdown** parsed by [markdown-rs](https://crates.io/crates/markdown):
+  tables, task lists, strikethrough and autolinks. YAML/TOML front matter is
+  hidden from the preview and from derived note titles.
+- **Interactive task checkboxes**: clicking a checkbox in the preview flips
+  `[ ]` ⇄ `[x]` in the source. Only that single byte changes, so your
+  indentation, list markers and `\r\n` line endings survive untouched.
+- **GitHub Alerts**: `> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`,
+  `> [!WARNING]` and `> [!CAUTION]` render as tinted callouts with an icon and
+  a localized title.
+- **Syntax-highlighted code blocks** powered by [syntect](https://crates.io/crates/syntect).
+- **Optional raw HTML rendering** (on by default, toggle in *Settings →
+  Editor*).
+- **Copyable rendered text**: preview text is selectable across blocks, not
+  just inside one paragraph.
+- **Formatting toolbar**: bold, italic, strikethrough, inline code, headings,
+  bullet/ordered/task lists, blockquotes, code blocks, links and tables.
+  Inline and line formats toggle, so applying one again removes it.
+- **Auto-save** after a configurable idle delay (150–5000 ms), plus on blur,
+  on `Ctrl/Cmd+S`, when switching notes, when a window closes and on quit.
+- A CJK-aware live **word count** in the status bar.
+
+### Desktop tiles and quick notes
+
+- **Desktop tiles**: any note can open in its own small window with a compact
+  drag header. It shows the live title, color dots, layer toggles, *open in
+  main window* and *close*.
+- **Floral stationery palette**: six paper colors (Buttercup, Sage leaf,
+  Forget-me-not, Cherry blossom, Lavender and Pebble linen), each with light
+  and dark variants.
+- **Translucency**: tile opacity is adjustable from 40 % to 100 %.
+- **Window layers**: keep a tile *always on top*, or *pin it to the desktop*
+  beneath your other windows (Windows and macOS, see [Platform support](#platform-support)).
+- **Geometry persistence**: tiles remember their position and size, and the
+  tiles that were open when you quit reopen at the next launch.
+- **Inline editing**: double-click a tile to edit it in place (configurable).
+  Tiles show rendered Markdown with clickable tasks, or plain text if you
+  prefer.
+- **Quick notes**: a small capture window, opened from the tray, a global
+  shortcut or `Ctrl/Cmd+Shift+N`. A quick note you leave empty is discarded
+  when its window closes.
+
+### Local-first, plain-file storage
+
+- **One Markdown file per note** (`notes/<uuid>.md`, body only, readable by
+  any editor) plus a **JSON metadata sidecar** (`meta/<uuid>.json`: color,
+  geometry, category, pin state and so on).
+- **Crash-safe writes**: every file is written to a temp file in the same
+  directory, `fsync`ed, then atomically renamed over the original. Reads are
+  self-healing: a note whose sidecar is missing or damaged still loads.
+- **Categories, pinning and search**: the sidebar filters by category and has
+  a case-insensitive search. Every search term must appear in a note's title,
+  body or category, in any order. Pinned notes sort first.
+- **Import and export**: import `.md`, `.markdown` or `.txt` files (or pass
+  one on the command line) and export any note as pure Markdown.
+- **Images**: paste an image from the clipboard (`Ctrl/Cmd+Shift+V`) and it is
+  stored as `images/<uuid>.<ext>` and linked with a relative path. *Settings →
+  Storage* can move images that no note references any more to the OS trash.
+- **Deleting is recoverable**: deleted notes go to the OS trash or Recycle
+  Bin.
+- **Data folder migration**: move the whole library to another folder from
+  *Settings → Storage*. Every file is copied and verified byte for byte, and
+  the original is left untouched.
+- **Portable mode**: set `FLORET_HOME` to keep config, notes and images under
+  one folder (see [Usage](#usage)).
+
+### Native OS integration
+
+- **System tray** menu: *Open main window*, *New note*, *Show notes*,
+  *Hide notes*, *Settings* and *Quit*. Closing the main window can hide Floret
+  to the tray (on by default).
+- **Global shortcuts**, rebindable in *Settings → Shortcuts*. A new shortcut is
+  checked for conflicts and registered with the OS before it is saved.
+- **Launch at login**: the login entry starts Floret with `--hidden`.
+- **Single instance**: launching Floret again activates the running instance
+  and forwards the file to open, if any.
+- **Trilingual UI**: English (`en`), 繁體中文 (`zh-TW`) and 简体中文
+  (`zh-CN`). The language follows the OS by default and can be overridden in
+  Settings. Every UI string is checked at compile time to exist in all three
+  languages.
+- **Light, dark or follow-the-system** theme.
+
+## Scope and non-goals
+
+These are deliberate choices for v0.1, not oversights:
+
+- **No TeX math rendering yet.** `$…$` and `$$…$$` show as literal text. The
+  renderer has a plugin interface (`MarkdownPlugin` in `gpui-component`), so
+  math can be added later as an optional feature without touching the core
+  rendering path. See [Extension points](docs/ARCHITECTURE.md#extension-points).
+- **No auto-updater, accounts, sync service or telemetry.** Floret is offline
+  and local-first. The only network traffic it ever causes is loading a remote
+  image that a note's own Markdown links to.
+- **No built-in sync.** Notes are plain files. Back them up or version them
+  with the tools you already trust.
+
+## Platform support
+
+| Capability | Windows | macOS | Linux (X11) | Linux (Wayland) |
+| --- | :---: | :---: | :---: | :---: |
+| Rendering backend | Direct3D 11 | Metal | wgpu (Vulkan / GLES) | wgpu (Vulkan / GLES) |
+| Main window, editor, preview | ✅ | ✅ | ✅ | ✅ |
+| Desktop tiles and quick notes | ✅ | ✅ | ✅ | ✅ |
+| Translucent tiles | ✅ | ✅ | ⚠️ needs a compositor | ✅ |
+| Tile *always on top* | ✅ | ✅ | ❌ | ❌ |
+| Tile *pinned to desktop* | ✅ | ✅ | ❌ | ❌ |
+| Tiles hidden from taskbar | ✅ | ✅ ¹ | ❌ | ❌ |
+| System tray | ✅ | ✅ menu bar | ✅ SNI ² | ✅ SNI ² |
+| Global shortcuts | ✅ | ✅ | ✅ | ⚠️ XWayland focus only ³ |
+| Launch at login | ✅ `HKCU\…\Run` | ✅ LaunchAgent | ✅ XDG autostart | ✅ XDG autostart |
+| Single instance + file forwarding | ✅ | ✅ | ✅ | ✅ |
+| OS language detection | ✅ | ✅ | ✅ `LC_*` / `LANG` | ✅ `LC_*` / `LANG` |
+| Native file dialogs | ✅ | ✅ | ✅ XDG portal ⁴ | ✅ XDG portal ⁴ |
+
+1. macOS has no per-window Dock entry. Tiles leave the `` Cmd+` `` window cycle
+   and the *Window* menu instead.
+2. StatusNotifierItem over D-Bus (the pure-Rust `ksni` backend, no GTK). This
+   needs an SNI host: KDE Plasma and most wlroots panels have one built in,
+   and GNOME needs the AppIndicator extension. Without a tray, Floret keeps the
+   main window reachable: a hidden start opens it, and closing it quits.
+3. Shortcuts use X11 key grabs. Under Wayland they only fire while an XWayland
+   window has focus. A `GlobalShortcuts` portal backend is planned.
+4. File dialogs go through the XDG Desktop Portal, so `xdg-desktop-portal` and
+   a backend (GTK, KDE or GNOME) must be running.
+
+On Linux, the window-layer and taskbar hints are reported as unsupported, and
+the UI hides those toggles rather than offering controls that do nothing.
+
+## Building from source
+
+### Prerequisites
+
+- **Rust 1.92 or newer.** `rust-toolchain.toml` tracks the `stable` channel,
+  with `rustfmt` and `clippy`, and `rustup` picks it up automatically.
+  Floret uses the 2024 edition.
+- **Windows**: the MSVC toolchain (Visual Studio 2022 or its Build Tools, with
+  the *Desktop development with C++* workload) and a Windows SDK. GPUI compiles
+  its HLSL shaders with the SDK's `fxc.exe`. If the build cannot find it, set
+  `GPUI_FXC_PATH` to its full path.
+- **macOS**: the Xcode Command Line Tools (`xcode-select --install`).
+- **Linux**: a C toolchain, `pkg-config` and the development headers of the
+  libraries the dependency graph links. Wayland, Vulkan and EGL are loaded at
+  runtime, so they need no `-dev` packages to build.
+
+  ```sh
+  # Debian / Ubuntu
+  sudo apt-get install -y build-essential pkg-config \
+    libfontconfig-dev libfreetype-dev \
+    libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
+
+  # Fedora
+  sudo dnf install -y gcc gcc-c++ pkgconf-pkg-config \
+    fontconfig-devel freetype-devel \
+    libxcb-devel libxkbcommon-devel libxkbcommon-x11-devel
+
+  # Arch Linux
+  sudo pacman -S --needed base-devel pkgconf \
+    fontconfig freetype2 libxcb libxkbcommon libxkbcommon-x11
+  ```
+
+  To *run* Floret you also need a working Vulkan driver (for example
+  `mesa-vulkan-drivers`) or OpenGL ES through EGL. Desktop distributions
+  usually ship these already.
+
+### Build and run
+
+```sh
+git clone https://github.com/hulyhulyhuly/floret.git
+cd floret
+
+cargo run                        # debug build of the `floret` binary
+cargo run -- --help              # pass arguments after `--`
+cargo build --release            # optimized binary: target/release/floret(.exe)
+cargo test --workspace           # all unit and integration tests
+```
+
+`floret-app` is the workspace's default member, so `cargo run` and
+`cargo build` from the repository root build the `floret` binary. Even debug
+builds compile GPUI's rendering and layout crates at `opt-level = 3`, so the
+app stays responsive while your own crates still rebuild incrementally.
+
+## Usage
+
+```text
+floret [OPTIONS] [FILE]
+```
+
+| Argument / option | Description |
+| --- | --- |
+| `[FILE]` | A Markdown (`.md`, `.markdown`) or text (`.txt`) file to import and open. If Floret is already running, the file is forwarded to the running instance. |
+| `--hidden` | Start in the tray without opening the main window. Used by *Launch at login*, and ignored when `FILE` is given. If neither a tray nor a restored tile would keep Floret reachable, the main window opens anyway. |
+| `-h`, `--help` | Print help and exit. |
+| `-V`, `--version` | Print the version and exit. |
+| `--` | End option parsing, for example `floret -- --odd-name.md`. |
+
+Unknown options and extra positional arguments are rejected with exit
+status `2`.
+
+| Environment variable | Description |
+| --- | --- |
+| `FLORET_HOME` | Keep everything under one folder: config at `$FLORET_HOME/config/config.json`, notes, metadata and images under `$FLORET_HOME/data/`. Useful for portable installs and for trying Floret without touching your real library. Use an absolute path. |
+| `RUST_LOG` | Log filter for the diagnostics written to stderr (default `info`), for example `RUST_LOG=floret=debug`. |
+
+```sh
+# A throwaway library inside the repository (ignored by .gitignore)
+FLORET_HOME="$PWD/.floret" cargo run
+```
+
+```powershell
+# PowerShell
+$env:FLORET_HOME = "$PWD\.floret"; cargo run
+```
+
+### Keyboard shortcuts
+
+`Ctrl` on Windows and Linux, `Cmd` on macOS.
+
+| Shortcut | Action | Where |
+| --- | --- | --- |
+| `Ctrl/Cmd+N` | New note in the main window | Anywhere |
+| `Ctrl/Cmd+Shift+N` | New quick note | Anywhere |
+| `Ctrl/Cmd+,` | Settings | Anywhere |
+| `F1` | About | Anywhere |
+| `Ctrl/Cmd+Q` | Quit | Anywhere |
+| `Ctrl/Cmd+S` | Save now | Editor, main window |
+| `Ctrl/Cmd+Shift+V` | Paste image from clipboard | Editor |
+| `Ctrl/Cmd+1` / `2` / `3` | Edit / Split / Preview | Main window |
+| `Ctrl/Cmd+P` | Pin or unpin note | Main window |
+| `Ctrl/Cmd+Shift+T` | Open or close note as a desktop tile | Main window |
+| `Ctrl/Cmd+Shift+Backspace` | Move note to the trash | Main window |
+| `Ctrl/Cmd+O` / `Ctrl/Cmd+E` | Import / export Markdown | Main window |
+| `Ctrl/Cmd+F` | Search notes (find in note while the editor has focus) | Main window |
+
+Global shortcuts work even when Floret is in the background. You can rebind
+or disable them in *Settings → Shortcuts*:
+
+| Default | Action |
+| --- | --- |
+| `Ctrl/Cmd+Alt+N` | New quick note |
+| `Ctrl/Cmd+Alt+H` | Show or hide all note windows |
+| *(unbound)* | Show or hide the main window |
+
+## Where your data lives
+
+| | Windows | macOS | Linux |
+| --- | --- | --- | --- |
+| Settings | `%APPDATA%\floret\config.json` | `~/Library/Application Support/floret/config.json` | `$XDG_CONFIG_HOME/floret/config.json` (`~/.config/floret`) |
+| Notes and images | `%APPDATA%\floret\` | `~/Library/Application Support/floret/` | `$XDG_DATA_HOME/floret/` (`~/.local/share/floret`) |
+
+`FLORET_HOME` overrides both rows. You can also move the notes folder from
+*Settings → Storage*. Inside the data folder:
+
+```text
+notes/<uuid>.md       note body (plain Markdown)
+meta/<uuid>.json      metadata sidecar (color, geometry, category, pin, ...)
+images/<uuid>.<ext>   pasted or imported images, referenced as images/<file>
+categories.json       category list (so empty categories persist)
+.seeded               first-run marker for the welcome note
+```
+
+Note ids are UUIDv7, so files sort by creation time. Both the settings file and
+the sidecars carry a `schema_version` for future migrations.
+
+## Architecture
+
+Floret is a three-crate Cargo workspace with strictly one-directional
+dependencies:
+
+```text
+floret-app  (bin: floret)   GPUI + gpui-kit UI, app state, windows, commands
+├── floret-core             GUI-free domain model, storage, config, i18n, Markdown helpers
+└── floret-platform         OS integration: tray, hotkeys, autostart, single instance, locale, window hints
+```
+
+`floret-core` and `floret-platform` do not depend on each other, and neither
+depends on GPUI. All of their logic is unit-tested on a headless CI runner.
+See **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** for the dependency
+diagram, crate boundaries, the on-disk write protocol, per-OS integration
+mechanisms and extension points.
+
+## Development
+
+```sh
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+[GitHub Actions](.github/workflows/ci.yml) runs `rustfmt`, then Clippy (with
+warnings denied), the full test suite and a release build of `floret` on
+Windows, macOS and Linux for every push and pull request to `main`. No test
+needs a display, so Linux CI runs headless without `xvfb`.
+
+## Acknowledgements
+
+Floret's floral sticky-note and desktop-tile experience is inspired by
+**[Floral Notepaper](https://github.com/Achilng/floral-notepaper)** (花笺) by
+[@Achilng](https://github.com/Achilng), released under the MIT License. Thank
+you for the lovely design and workflow that sparked this project.
+
+Floret is an independent, ground-up rewrite in pure Rust on GPUI, with no
+WebView. It contains no source code, stylesheets, artwork or translations from
+Floral Notepaper. See [NOTICE](NOTICE) for details and for third-party
+attributions, such as the bundled [Lucide](https://lucide.dev) icons.
+
+Floret also stands on the shoulders of [GPUI](https://www.gpui.rs/) and
+[gpui-component](https://github.com/longbridge/gpui-component) (through
+[`gpui-kit`](https://crates.io/crates/gpui-kit)), and of
+[markdown-rs](https://github.com/wooorm/markdown-rs),
+[tray-icon](https://github.com/tauri-apps/tray-icon),
+[global-hotkey](https://github.com/tauri-apps/global-hotkey),
+[rfd](https://github.com/PolyMeilex/rfd) and
+[arboard](https://github.com/1Password/arboard).
+
+## License
+
+Floret is released under the [MIT License](LICENSE).
+Copyright © 2026 Huly.
