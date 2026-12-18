@@ -28,6 +28,9 @@ windows-sys = { version = "0.59", features = [
     # Gates the `SECURITY_ATTRIBUTES` parameter of the Create* functions below.
     "Win32_Security",
     "Win32_Storage_FileSystem",
+    # `AttachConsole` / `GetStdHandle` (console.rs): CLI output from the
+    # GUI-subsystem release build.
+    "Win32_System_Console",
     "Win32_System_IO",
     "Win32_System_Pipes",
     "Win32_System_Registry",

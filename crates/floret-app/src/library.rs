@@ -53,6 +53,11 @@ pub struct NoteLibrary {
     /// Always sorted by [`display_order`].
     notes: Vec<Note>,
     categories: Vec<CategoryName>,
+    /// Set while the data folder is copied elsewhere: a write now would land
+    /// in the folder being left behind, so every mutation fails with
+    /// [`CoreError::DataDirBusy`] instead (editors keep such text unsaved and
+    /// retry later).
+    read_only: bool,
 }
 
 impl NoteLibrary {
@@ -62,9 +67,15 @@ impl NoteLibrary {
             store: Arc::new(store),
             notes: Vec::new(),
             categories: Vec::new(),
+            read_only: false,
         };
         library.reload()?;
         Ok(library)
+    }
+
+    /// Refuses (or allows again) every mutation; see `read_only`.
+    pub fn set_read_only(&mut self, read_only: bool) {
+        self.read_only = read_only;
     }
 
     /// Re-reads everything from disk, e.g. after an external change.
@@ -115,6 +126,7 @@ impl NoteLibrary {
 
     /// Creates and persists a note.
     pub fn create_note(&mut self, body: &str, category: &str, color: NoteColor) -> Result<Note> {
+        self.ensure_writable()?;
         let mut note = Note::new(body);
         note.category = normalized_category(category)?;
         note.color = color;
@@ -213,6 +225,7 @@ impl NoteLibrary {
     }
 
     pub fn delete_note(&mut self, id: NoteId, mode: DeleteMode) -> Result<()> {
+        self.ensure_writable()?;
         self.store.delete(id, mode)?;
         self.notes.retain(|note| note.id != id);
         Ok(())
@@ -221,6 +234,7 @@ impl NoteLibrary {
     // ----- Categories ----------------------------------------------------
 
     pub fn create_category(&mut self, name: &str) -> Result<CategoryName> {
+        self.ensure_writable()?;
         let name = self.store.create_category(name)?;
         self.refresh_categories()?;
         Ok(name)
@@ -228,6 +242,7 @@ impl NoteLibrary {
 
     /// Renames a category and moves its notes along; returns how many moved.
     pub fn rename_category(&mut self, old: &str, new: &str) -> Result<usize> {
+        self.ensure_writable()?;
         let new_name = CategoryName::new(new)?;
         let old = old.trim();
         let moved = self.store.rename_category(old, new_name.as_str())?;
@@ -238,6 +253,7 @@ impl NoteLibrary {
 
     /// Deletes a category; its notes become uncategorized.
     pub fn delete_category(&mut self, name: &str) -> Result<usize> {
+        self.ensure_writable()?;
         let name = name.trim();
         let moved = self.store.delete_category(name)?;
         self.recategorize_cached(name, "");
@@ -248,6 +264,7 @@ impl NoteLibrary {
     // ----- Files ---------------------------------------------------------
 
     pub fn import_markdown_file(&mut self, path: &Path, category: &str) -> Result<Note> {
+        self.ensure_writable()?;
         let note = self.store.import_markdown_file(path, category)?;
         if !note.category.is_empty() {
             self.refresh_categories()?;
@@ -262,17 +279,27 @@ impl NoteLibrary {
 
     /// Stores image bytes; returns the Markdown-ready `images/<file>` path.
     pub fn save_image_bytes(&self, bytes: &[u8], ext: &str) -> Result<String> {
+        self.ensure_writable()?;
         self.store.save_image_bytes(bytes, ext)
     }
 
     // ----- Internals -----------------------------------------------------
+
+    fn ensure_writable(&self) -> Result<()> {
+        if self.read_only {
+            Err(CoreError::DataDirBusy)
+        } else {
+            Ok(())
+        }
+    }
 
     fn require(&self, id: NoteId) -> Result<&Note> {
         self.note(id).ok_or(CoreError::NoteNotFound(id))
     }
 
     /// Applies `change` to a copy of the note; if it reports a change, the
-    /// copy is persisted and only then replaces the cached note.
+    /// copy is persisted and only then replaces the cached note. A change
+    /// that changes nothing succeeds even while read-only.
     fn modify(&mut self, id: NoteId, change: impl FnOnce(&mut Note) -> bool) -> Result<bool> {
         let index = self
             .notes
@@ -283,6 +310,7 @@ impl NoteLibrary {
         if !change(&mut note) {
             return Ok(false);
         }
+        self.ensure_writable()?;
         self.store.save(&note)?;
         self.notes.remove(index);
         self.insert_sorted(note);
@@ -363,6 +391,59 @@ mod tests {
         assert_eq!(
             disk.note(second.id).expect("on disk").color,
             NoteColor::Pink
+        );
+    }
+
+    #[test]
+    fn read_only_library_refuses_every_write_and_leaves_disk_alone() {
+        let (dir, mut library) = library();
+        let note = library
+            .create_note("- [ ] task", "Work", NoteColor::Yellow)
+            .expect("create");
+        let src = dir.path().join("import.md");
+        std::fs::write(&src, "imported").expect("write");
+
+        library.set_read_only(true);
+        let busy = |result: Result<()>| matches!(result, Err(CoreError::DataDirBusy));
+        assert!(busy(
+            library.create_note("x", "", NoteColor::Blue).map(drop)
+        ));
+        assert!(busy(library.update_body(note.id, "changed").map(drop)));
+        assert!(busy(library.update_title(note.id, Some("T")).map(drop)));
+        assert!(busy(library.set_color(note.id, NoteColor::Pink).map(drop)));
+        assert!(busy(library.set_category(note.id, "Home").map(drop)));
+        assert!(busy(library.toggle_pinned(note.id).map(drop)));
+        assert!(busy(library.set_tile_open(note.id, true).map(drop)));
+        assert!(busy(
+            library.set_layer(note.id, NoteKind::Tile, false).map(drop)
+        ));
+        assert!(busy(library.toggle_task(note.id, 0).map(drop)));
+        assert!(busy(library.delete_note(note.id, DeleteMode::Permanent)));
+        assert!(busy(library.create_category("New").map(drop)));
+        assert!(busy(library.rename_category("Work", "Job").map(drop)));
+        assert!(busy(library.delete_category("Work").map(drop)));
+        assert!(busy(library.import_markdown_file(&src, "").map(drop)));
+        assert!(busy(library.save_image_bytes(b"png", "png").map(drop)));
+        // No-op changes and reads keep working.
+        assert!(!library.update_body(note.id, "- [ ] task").expect("no-op"));
+        let dest = dir.path().join("export.md");
+        library
+            .export_markdown_file(note.id, &dest)
+            .expect("export");
+
+        let disk = reloaded(&library);
+        assert_eq!(
+            disk.notes(),
+            std::slice::from_ref(&note),
+            "nothing changed on disk"
+        );
+        assert_eq!(disk.categories().len(), 1);
+
+        library.set_read_only(false);
+        assert!(
+            library
+                .update_body(note.id, "changed")
+                .expect("writable again")
         );
     }
 

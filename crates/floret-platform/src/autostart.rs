@@ -24,7 +24,8 @@ pub struct AutostartEntry {
 pub enum AutostartMechanism {
     /// `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value.
     WindowsRunKey,
-    /// `~/Library/LaunchAgents/<label>.plist` (or `SMAppService` when bundled).
+    /// A per-user launchd job, `~/Library/LaunchAgents/<label>.plist`, for
+    /// bundled and unbundled builds alike (`SMAppService` is not used).
     MacLaunchAgent,
     /// `$XDG_CONFIG_HOME/autostart/<app_id>.desktop`.
     XdgAutostart,
@@ -83,6 +84,35 @@ impl Default for NativeAutostart {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// The executable a login entry should start: normally the running binary,
+/// but on Linux inside an AppImage the `$APPIMAGE` file instead.
+///
+/// An AppImage runs from a temporary FUSE mount (`/tmp/.mount_XXXX/...`)
+/// that is different on every launch and gone after it, so `current_exe()`
+/// would register a path that never exists at the next login. The AppImage
+/// runtime exports the image's own stable path as `$APPIMAGE`.
+pub fn launch_executable() -> std::io::Result<PathBuf> {
+    Ok(select_launch_executable(
+        std::env::var_os("APPIMAGE").as_deref(),
+        std::env::current_exe()?,
+        cfg!(target_os = "linux"),
+    ))
+}
+
+/// [`launch_executable`] without the environment: `$APPIMAGE` wins only
+/// where AppImages exist and only when it is an absolute path.
+fn select_launch_executable(
+    appimage: Option<&std::ffi::OsStr>,
+    current_exe: PathBuf,
+    honor_appimage: bool,
+) -> PathBuf {
+    appimage
+        .filter(|_| honor_appimage)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or(current_exe)
 }
 
 /// Upper bound for app ids; well within registry value name, plist label and
@@ -750,6 +780,30 @@ mod tests {
     /// An absolute path on the current platform.
     fn absolute_exe() -> PathBuf {
         std::env::temp_dir().join("Floret App").join("floret")
+    }
+
+    #[test]
+    fn launch_executable_prefers_a_valid_appimage_path() {
+        let exe = absolute_exe();
+        let image = std::env::temp_dir().join("Floret-x86_64.AppImage");
+        assert_eq!(
+            select_launch_executable(Some(image.as_os_str()), exe.clone(), true),
+            image
+        );
+        // Ignored where AppImages do not exist, when unset, empty or relative.
+        assert_eq!(
+            select_launch_executable(Some(image.as_os_str()), exe.clone(), false),
+            exe
+        );
+        assert_eq!(select_launch_executable(None, exe.clone(), true), exe);
+        for bad in ["", "Floret.AppImage", "./Floret.AppImage"] {
+            assert_eq!(
+                select_launch_executable(Some(std::ffi::OsStr::new(bad)), exe.clone(), true),
+                exe,
+                "{bad:?}"
+            );
+        }
+        assert!(launch_executable().expect("current exe").is_absolute());
     }
 
     #[test]

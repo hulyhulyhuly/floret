@@ -4,7 +4,7 @@
 use floret_platform::hotkey::HotkeyAction;
 use floret_platform::single_instance::InstanceMessage;
 use floret_platform::tray::TrayCommand;
-use gpui_kit::{App, Entity};
+use gpui_kit::{AnyWindowHandle, App, Entity, WindowId};
 
 use crate::actions::{NewNote, OpenAbout, OpenSettings, QuickNote, Quit};
 use crate::platform_runtime::{self, PlatformEvent};
@@ -12,8 +12,19 @@ use crate::state::{AppEvent, AppState, FloretAppGlobal, WindowSlot};
 use crate::views;
 
 /// Wires everything that is not owned by a single window. Call once, after
-/// the [`FloretAppGlobal`] is installed.
+/// the [`FloretAppGlobal`] is installed and before any window opens.
 pub fn install(state: &Entity<AppState>, cx: &mut App) {
+    // Registered before any editor exists, so it runs before their final
+    // saves: a data folder copy cut short by quitting must not leave the
+    // library read-only for them.
+    let quitting_state = state.downgrade();
+    cx.on_app_quit(move |cx| {
+        quitting_state
+            .update(cx, |state, _| state.abandon_migration())
+            .ok();
+        async {}
+    })
+    .detach();
     register_global_actions(cx);
     route_window_requests(state, cx);
     install_window_lifecycle(cx);
@@ -38,6 +49,10 @@ fn route_window_requests(state: &Entity<AppState>, cx: &mut App) {
         AppEvent::RequestOpenSettings => views::settings::open_settings_window(cx),
         AppEvent::RequestOpenAbout => views::about::open_about_window(cx),
         AppEvent::RequestOpenMain => views::main_window::open_or_focus_main_window(cx),
+        // The old folder's tiles are closing; open the new folder's.
+        AppEvent::LibraryReplaced => {
+            restore_tiles(cx);
+        }
         AppEvent::NotesChanged
         | AppEvent::ActiveNoteChanged(_)
         | AppEvent::ConfigChanged
@@ -47,26 +62,52 @@ fn route_window_requests(state: &Entity<AppState>, cx: &mut App) {
     .detach();
 }
 
-/// GPUI keeps running with no windows (on Windows and Linux too), so the app
-/// decides: closing the main window hides to the tray when configured and
-/// possible, otherwise it quits; losing the last window without a tray quits.
+/// The app runs with `QuitMode::Explicit` (see `main`): GPUI never quits on
+/// its own when the last window closes, on any platform, so this decides.
+/// Closing the main window hides to the tray when configured and possible,
+/// otherwise it quits; losing the last window without a tray quits.
 fn install_window_lifecycle(cx: &mut App) {
     cx.on_window_closed(|cx, window_id| {
-        let Some(state) = FloretAppGlobal::try_state(cx) else {
-            return;
-        };
-        let slot = state.update(cx, |state, _| state.windows.forget(window_id));
-        let tray = platform_runtime::tray_active(cx);
-        let close_to_tray = state.read(cx).config().close_to_tray;
-        let quit_now = match slot {
-            Some(WindowSlot::Main) => !(close_to_tray && tray),
-            _ => !tray && state.read(cx).windows.is_empty(),
-        };
-        if quit_now {
-            quit(cx);
-        }
+        // GPUI calls this synchronously from whatever removed the window,
+        // which may be an update of `AppState` (or of a view holding it);
+        // updating the state here would then lease it twice and panic.
+        cx.defer(move |cx| handle_window_closed(window_id, cx));
     })
     .detach();
+}
+
+fn handle_window_closed(window_id: WindowId, cx: &mut App) {
+    let Some(state) = FloretAppGlobal::try_state(cx) else {
+        return;
+    };
+    let slot = state.update(cx, |state, _| state.windows.forget(window_id));
+    let tray = platform_runtime::tray_active(cx);
+    let quit_now = {
+        let state = state.read(cx);
+        should_quit_after_close(
+            slot,
+            tray,
+            state.config().close_to_tray,
+            state.windows.is_empty(),
+        )
+    };
+    if quit_now {
+        quit(cx);
+    }
+}
+
+/// Whether closing a window (that occupied `slot`, if still tracked) ends
+/// the app. `no_windows_left` is whether the registry is now empty.
+fn should_quit_after_close(
+    slot: Option<WindowSlot>,
+    tray_active: bool,
+    close_to_tray: bool,
+    no_windows_left: bool,
+) -> bool {
+    match slot {
+        Some(WindowSlot::Main) => !(close_to_tray && tray_active),
+        _ => !tray_active && no_windows_left,
+    }
 }
 
 /// Quits the app. Editors flush unsaved text in their `on_app_quit` hooks.
@@ -155,7 +196,15 @@ pub fn should_open_main_window(hidden: bool, tray_active: bool, restored_tiles: 
 pub fn show_note_windows(cx: &mut App) {
     restore_tiles(cx);
     let state = FloretAppGlobal::state(cx);
-    let windows: Vec<_> = state.read(cx).windows.note_windows().collect();
+    let windows: Vec<AnyWindowHandle> = {
+        let windows = &state.read(cx).windows;
+        windows
+            .tile_windows
+            .values()
+            .chain(&windows.quick_note_windows)
+            .copied()
+            .collect()
+    };
     for handle in windows {
         handle
             .update(cx, |_, window, _| window.activate_window())
@@ -164,16 +213,34 @@ pub fn show_note_windows(cx: &mut App) {
     set_notes_hidden(false, cx);
 }
 
-/// Minimizes every tile and quick-note window (tiles stay marked open).
+/// Hides the notes. Tiles close but stay marked open (their position and
+/// inline edits saved first), so showing the notes or the next launch
+/// reopens them; tiles skip the taskbar, so minimizing would strand them.
+/// Quick notes are ordinary taskbar windows and are minimized instead:
+/// closing one ends it.
+///
+/// Does nothing when no tray icon or main window could show them again:
+/// with only tiles open, the app would be left without any window.
 pub fn hide_note_windows(cx: &mut App) {
     let state = FloretAppGlobal::state(cx);
-    let windows: Vec<_> = state.read(cx).windows.note_windows().collect();
-    for handle in windows {
+    let main_open = state.read(cx).windows.main_window.is_some();
+    if !can_hide_notes(platform_runtime::tray_active(cx), main_open) {
+        tracing::info!("notes not hidden: no tray icon or main window to bring them back");
+        return;
+    }
+    views::tile::hide_tile_windows(cx);
+    let quick_notes = state.read(cx).windows.quick_note_windows.clone();
+    for handle in quick_notes {
         handle
             .update(cx, |_, window, _| window.minimize_window())
             .ok();
     }
     set_notes_hidden(true, cx);
+}
+
+/// Whether hiding the notes leaves a way to show them again.
+fn can_hide_notes(tray_active: bool, main_window_open: bool) -> bool {
+    tray_active || main_window_open
 }
 
 fn toggle_note_windows(cx: &mut App) {
@@ -184,27 +251,62 @@ fn toggle_note_windows(cx: &mut App) {
     }
 }
 
-/// Focuses the main window, or closes it when it already has focus.
+/// What the "toggle main window" shortcut does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MainWindowToggle {
+    /// Open the main window or bring it to the front.
+    Show,
+    /// Close it to the tray, as its close button would.
+    Close,
+    /// Minimize it: closing would quit the app.
+    Minimize,
+}
+
+/// The shortcut shows the main window unless it already has focus. Then it
+/// hides it the way the close button would without quitting: closing to the
+/// tray only when the tray is there and the user chose that behavior (see
+/// [`should_quit_after_close`]); minimizing otherwise.
+fn main_window_toggle(
+    main_focused: bool,
+    tray_active: bool,
+    close_to_tray: bool,
+) -> MainWindowToggle {
+    if !main_focused {
+        MainWindowToggle::Show
+    } else if tray_active && close_to_tray {
+        MainWindowToggle::Close
+    } else {
+        MainWindowToggle::Minimize
+    }
+}
+
+/// Focuses the main window, or hides it when it already has focus.
 fn toggle_main_window(cx: &mut App) {
     let state = FloretAppGlobal::state(cx);
     let main_window = state.read(cx).windows.main_window;
-    let active_main = main_window.filter(|handle| {
+    let close_to_tray = state.read(cx).config().close_to_tray;
+    let focused_main = main_window.filter(|handle| {
         handle
             .update(cx, |_, window, _| window.is_window_active())
             .unwrap_or(false)
     });
-    match active_main {
-        Some(handle) if platform_runtime::tray_active(cx) => {
+    let toggle = main_window_toggle(
+        focused_main.is_some(),
+        platform_runtime::tray_active(cx),
+        close_to_tray,
+    );
+    match (toggle, focused_main) {
+        (MainWindowToggle::Close, Some(handle)) => {
             handle
                 .update(cx, |_, window, _| window.remove_window())
                 .ok();
         }
-        Some(handle) => {
+        (MainWindowToggle::Minimize, Some(handle)) => {
             handle
                 .update(cx, |_, window, _| window.minimize_window())
                 .ok();
         }
-        None => views::main_window::open_or_focus_main_window(cx),
+        _ => views::main_window::open_or_focus_main_window(cx),
     }
 }
 
@@ -225,7 +327,73 @@ fn set_notes_hidden(hidden: bool, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::should_open_main_window;
+    use floret_core::model::NoteId;
+
+    use super::*;
+
+    #[test]
+    fn closing_the_main_window_quits_unless_it_goes_to_the_tray() {
+        let main = Some(WindowSlot::Main);
+        assert!(!should_quit_after_close(main, true, true, true));
+        // Without the tray, or without close-to-tray, closing it quits even
+        // with tiles still open.
+        assert!(should_quit_after_close(main, false, true, false));
+        assert!(should_quit_after_close(main, true, false, false));
+    }
+
+    #[test]
+    fn closing_another_window_quits_only_when_nothing_is_left() {
+        for slot in [
+            Some(WindowSlot::Settings),
+            Some(WindowSlot::About),
+            Some(WindowSlot::QuickNote),
+            Some(WindowSlot::Tile(NoteId::new())),
+            // A window already handed off for closing (hidden tile, old
+            // data folder's tile).
+            None,
+        ] {
+            assert!(
+                should_quit_after_close(slot, false, false, true),
+                "{slot:?}"
+            );
+            assert!(
+                !should_quit_after_close(slot, false, false, false),
+                "{slot:?}"
+            );
+            assert!(
+                !should_quit_after_close(slot, true, false, true),
+                "{slot:?}"
+            );
+            assert!(!should_quit_after_close(slot, true, true, true), "{slot:?}");
+        }
+    }
+
+    #[test]
+    fn toggling_a_focused_main_window_never_quits() {
+        use MainWindowToggle::*;
+        for (tray, close_to_tray) in [(false, false), (false, true), (true, false), (true, true)] {
+            assert_eq!(main_window_toggle(false, tray, close_to_tray), Show);
+            let hide = main_window_toggle(true, tray, close_to_tray);
+            // Closing is only safe where closing it by hand would not quit.
+            assert_eq!(
+                hide == Close,
+                !should_quit_after_close(Some(WindowSlot::Main), tray, close_to_tray, false),
+                "tray {tray}, close to tray {close_to_tray}"
+            );
+        }
+        assert_eq!(main_window_toggle(true, true, true), Close);
+        assert_eq!(main_window_toggle(true, true, false), Minimize);
+        assert_eq!(main_window_toggle(true, false, true), Minimize);
+        assert_eq!(main_window_toggle(true, false, false), Minimize);
+    }
+
+    #[test]
+    fn notes_hide_only_when_something_can_show_them_again() {
+        assert!(can_hide_notes(true, false));
+        assert!(can_hide_notes(false, true));
+        assert!(can_hide_notes(true, true));
+        assert!(!can_hide_notes(false, false));
+    }
 
     #[test]
     fn hidden_start_needs_a_way_back() {

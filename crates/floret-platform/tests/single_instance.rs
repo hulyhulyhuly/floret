@@ -189,8 +189,8 @@ fn a_silent_client_cannot_block_the_primary_forever() {
 
 #[cfg(unix)]
 fn open_silent_connection(key: &str) -> std::os::unix::net::UnixStream {
-    let dir = dirs::runtime_dir().unwrap_or_else(std::env::temp_dir);
-    std::os::unix::net::UnixStream::connect(dir.join(format!("{key}.sock"))).expect("connect")
+    let socket = floret_platform::single_instance::unix_socket_path(key).expect("socket path");
+    std::os::unix::net::UnixStream::connect(socket).expect("connect")
 }
 
 #[cfg(target_os = "windows")]

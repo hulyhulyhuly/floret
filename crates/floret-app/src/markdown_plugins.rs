@@ -7,8 +7,12 @@
 //! - **Local images.** Notes reference pasted images as `images/<file>`,
 //!   relative to the data folder. The preview rewrites those references to
 //!   absolute `file:` URLs ([`prepare_markdown_for_preview`]) and installs an
-//!   image resolver that loads `file:` URLs from disk, because `TextView`
-//!   otherwise treats every image URL as a web address.
+//!   image resolver that loads them from disk, because `TextView` otherwise
+//!   treats every image URL as a web address. Only image files directly in
+//!   the note's images folder load; every other `file:` URL a note may
+//!   contain (`file:///etc/passwd`, `file://host/share/x.png`, which would
+//!   make Windows authenticate to that host) is refused without touching
+//!   the file system.
 //! - **Task checkboxes.** `TextView` reports clicks with byte ranges in the
 //!   text it shows; [`PreparedMarkdown`] maps them back to the task index
 //!   that `floret_core::markdown::toggle_task_checkbox` expects.
@@ -19,12 +23,12 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use floret_core::storage::IMAGES_DIR_NAME;
+use floret_core::storage::{IMAGES_DIR_NAME, MAX_IMAGE_BYTES, is_safe_image_file_name};
 use gpui_kit::component::text::{MarkdownExtensions, TaskToggleEvent, TextView};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
-    App, Div, ElementId, Hsla, Image, ImageFormat, ImageSource, ParentElement as _, SharedString,
-    SharedUri, Styled as _, Window,
+    App, Div, ElementId, Hsla, Image, ImageCacheError, ImageFormat, ImageSource,
+    ParentElement as _, SharedString, SharedUri, Styled as _, Window,
 };
 use markdown::mdast::Node;
 
@@ -33,6 +37,10 @@ use crate::text::{AppText, tr_app};
 
 /// Called with the index of the clicked task checkbox, in document order.
 pub type TaskToggleHandler = Arc<dyn Fn(usize, &mut Window, &mut App) + Send + Sync>;
+
+/// Larger files in the images folder are not shown: the store never writes
+/// them, so one is not a pasted image.
+const MAX_PREVIEW_IMAGE_BYTES: u64 = MAX_IMAGE_BYTES;
 
 /// GitHub alert kinds, rendered as block surfaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,27 +152,23 @@ fn alert_container(kind: AlertKind, cx: &App) -> Div {
 #[derive(Clone)]
 pub struct PreparedMarkdown {
     text: SharedString,
-    images_dir: PathBuf,
-    has_local_images: bool,
     /// Byte offsets of each task item's `[` in `text`, in document order.
     task_markers: Arc<[usize]>,
     /// Byte offsets where each task item starts in `text`.
     task_items: Arc<[usize]>,
+    local_images: LocalImages,
     decoded_images: DecodedImages,
 }
 
 impl PreparedMarkdown {
     pub fn new(markdown: &str, data_dir: &Path) -> Self {
         let text = prepare_markdown_for_preview(markdown, data_dir);
-        // Only local image references are rewritten.
-        let has_local_images = text != markdown;
         let (task_items, task_markers) = task_offsets(&text);
         Self {
             text: text.into(),
-            images_dir: data_dir.join(IMAGES_DIR_NAME),
-            has_local_images,
             task_markers: task_markers.into(),
             task_items: task_items.into(),
+            local_images: LocalImages::new(data_dir.join(IMAGES_DIR_NAME)),
             decoded_images: DecodedImages::default(),
         }
     }
@@ -193,15 +197,15 @@ impl PreparedMarkdown {
         raw_html: bool,
         on_toggle_task: Option<TaskToggleHandler>,
     ) -> TextView {
+        // Installed for every note, not only ones with local images: the
+        // resolver is what keeps any other `file:` URL from being loaded.
         let mut view = TextView::markdown(id, self.text.clone())
             .markdown_extensions(floret_markdown_extensions(raw_html))
-            .selectable(true);
-        if self.has_local_images {
-            view = view.image_source(image_resolver(
-                self.images_dir.clone(),
+            .selectable(true)
+            .image_source(image_resolver(
+                self.local_images.clone(),
                 self.decoded_images.clone(),
             ));
-        }
         if let Some(handler) = on_toggle_task {
             let prepared = self.clone();
             view = view.on_task_toggle(move |event, window, cx| {
@@ -382,7 +386,7 @@ fn find_attribute(tag: &str, name: &str) -> Option<Range<usize>> {
 
 /// The file name of an `images/<file>` destination (optionally `./`-prefixed
 /// or `<…>`-wrapped, percent-encoded, with a query or fragment), if it is a
-/// plain file directly inside the images folder.
+/// plain image file name directly inside the images folder.
 fn local_image_name(raw: &str) -> Option<String> {
     let raw = raw
         .strip_prefix('<')
@@ -390,14 +394,17 @@ fn local_image_name(raw: &str) -> Option<String> {
         .unwrap_or(raw);
     let raw = raw.strip_prefix("./").unwrap_or(raw);
     let rest = raw.strip_prefix(IMAGES_DIR_NAME)?.strip_prefix('/')?;
+    image_name_in_url_path(rest)
+}
+
+/// The image file name a URL path segment encodes (percent-encoded, maybe
+/// followed by a query or fragment), if it is safe to join onto the images
+/// folder: one component, no traversal, an image extension, no device name
+/// (see [`is_safe_image_file_name`]).
+fn image_name_in_url_path(rest: &str) -> Option<String> {
     let rest = rest.split(['?', '#']).next().unwrap_or_default();
     let name = percent_decode(rest)?;
-    let valid = !name.is_empty()
-        && name != "."
-        && name != ".."
-        && !name.contains(['/', '\\', ':'])
-        && !name.chars().any(char::is_control);
-    valid.then_some(name)
+    is_safe_image_file_name(&name).then_some(name)
 }
 
 /// Item and `[` marker offsets of every task list item, in document order —
@@ -453,23 +460,10 @@ pub fn path_to_file_url(path: &str) -> String {
     url
 }
 
-/// The path a `file:` URL names, as written by [`path_to_file_url`].
-pub fn file_url_to_path(url: &str) -> Option<String> {
-    let rest = url
-        .get(..7)
-        .filter(|scheme| scheme.eq_ignore_ascii_case("file://"))
-        .map(|_| &url[7..])?;
-    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
-    let decoded = percent_decode(rest)?;
-    let bytes = decoded.as_bytes();
-    let path = if !decoded.starts_with('/') {
-        format!("//{decoded}") // file://server/share → //server/share
-    } else if bytes.len() >= 3 && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
-        decoded[1..].to_owned() // /C:/… → C:/…
-    } else {
-        decoded
-    };
-    Some(path)
+/// Whether `url` uses the `file:` scheme (in any letter case).
+fn is_file_url(url: &str) -> bool {
+    url.get(..5)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"))
 }
 
 fn percent_decode(text: &str) -> Option<String> {
@@ -511,28 +505,104 @@ impl DecodedImages {
     }
 }
 
-/// Resolves the URLs of a prepared note: `file:` URLs and leftover
-/// `images/…` paths load from disk, `data:` URLs decode inline, anything
-/// else goes to GPUI's default loader.
-fn image_resolver(
+/// The images of one prepared note that may load from disk, looked up once
+/// per file name (the resolver runs on every frame).
+#[derive(Clone)]
+struct LocalImages {
     images_dir: PathBuf,
+    /// `file:` URL of `images_dir` with a trailing `/`, exactly as
+    /// [`prepare_markdown_for_preview`] writes it.
+    url_prefix: Arc<str>,
+    found: Arc<Mutex<HashMap<String, Option<PathBuf>>>>,
+}
+
+impl LocalImages {
+    fn new(images_dir: PathBuf) -> Self {
+        let url_prefix = images_url_prefix(&images_dir);
+        Self {
+            images_dir,
+            url_prefix: url_prefix.into(),
+            found: Arc::default(),
+        }
+    }
+
+    fn resolve(&self, url: &str) -> Option<PathBuf> {
+        let name = local_image_name_in(&self.url_prefix, url)?;
+        let mut found = self
+            .found
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        found
+            .entry(name)
+            .or_insert_with_key(|name| {
+                existing_image_file(self.images_dir.join(name), MAX_PREVIEW_IMAGE_BYTES)
+            })
+            .clone()
+    }
+}
+
+/// The `file:` URL prefix of every image in `images_dir`.
+fn images_url_prefix(images_dir: &Path) -> String {
+    let mut prefix = path_to_file_url(&images_dir.to_string_lossy());
+    prefix.push('/');
+    prefix
+}
+
+/// The image file name `url` refers to inside the images folder whose URL
+/// prefix is `url_prefix`: either a URL under that prefix, as rewritten by
+/// [`prepare_markdown_for_preview`], or a leftover `images/…` path. No I/O.
+fn local_image_name_in(url_prefix: &str, url: &str) -> Option<String> {
+    match url.strip_prefix(url_prefix) {
+        Some(rest) => image_name_in_url_path(rest),
+        None => local_image_name(url),
+    }
+}
+
+/// `path` if it is a regular file (not a link, directory or device) of at
+/// most `max_bytes`.
+fn existing_image_file(path: PathBuf, max_bytes: u64) -> Option<PathBuf> {
+    let metadata = std::fs::symlink_metadata(&path).ok()?;
+    (metadata.is_file() && metadata.len() <= max_bytes).then_some(path)
+}
+
+/// The file a preview may load for `url`, if any: see [`LocalImages`].
+#[cfg(test)]
+fn resolve_local_image(images_dir: &Path, url: &str, max_bytes: u64) -> Option<PathBuf> {
+    let name = local_image_name_in(&images_url_prefix(images_dir), url)?;
+    existing_image_file(images_dir.join(name), max_bytes)
+}
+
+/// Resolves the URLs of a prepared note: images in its images folder load
+/// from disk, `data:` URLs decode inline, every other `file:` URL fails to
+/// load, and anything else goes to GPUI's default loader.
+fn image_resolver(
+    local: LocalImages,
     decoded: DecodedImages,
 ) -> impl Fn(&SharedUri) -> ImageSource + Send + Sync + 'static {
     move |uri| {
         let url: &str = uri.as_ref();
-        if let Some(path) = file_url_to_path(url) {
-            return ImageSource::from(PathBuf::from(path));
-        }
-        if url.starts_with("data:")
-            && let Some(image) = decoded.get(url)
-        {
-            return ImageSource::from(image);
-        }
-        if let Some(name) = local_image_name(url) {
-            return ImageSource::from(images_dir.join(name));
+        if url.starts_with("data:") {
+            if let Some(image) = decoded.get(url) {
+                return ImageSource::from(image);
+            }
+        } else if let Some(path) = local.resolve(url) {
+            return ImageSource::from(path);
+        } else if is_file_url(url) {
+            // Never a path: a UNC host would receive the user's Windows
+            // credentials, and a device or huge file would hang the loader.
+            return refused_image();
         }
         ImageSource::from(uri.clone())
     }
+}
+
+/// An image source that fails to load (the view shows its fallback).
+fn refused_image() -> ImageSource {
+    ImageSource::Custom(Arc::new(|_, _| {
+        Some(Err(ImageCacheError::Asset(
+            "only images in the note's images folder load from disk".into(),
+        )))
+    }))
 }
 
 /// Decodes `data:image/<type>[;base64],<data>`.
@@ -629,26 +699,168 @@ mod tests {
                       ![up](images/../secret.png)\n";
         assert_eq!(prepare(source, UNIX_DATA), source);
         let prepared = PreparedMarkdown::new(source, Path::new(UNIX_DATA));
-        assert!(!prepared.has_local_images);
+        assert_eq!(&*prepared.text, source);
     }
 
     #[test]
-    fn file_urls_round_trip() {
-        for path in [
-            "/home/ann/images/a b(1).png",
-            "C:/Users/Ann Lee/images/日本.png",
-            "//server/share/images/x.png",
+    fn only_image_file_names_are_rewritten() {
+        for source in [
+            "![](images/notes.txt)",
+            "![](images/CON.png)",
+            "![](images/a%2Fb.png)",
+            "![](images/a%5Cb.png)",
+            "![](images/)",
         ] {
-            assert_eq!(
-                file_url_to_path(&path_to_file_url(path)).as_deref(),
-                Some(path)
-            );
+            assert_eq!(prepare(source, UNIX_DATA), source, "{source}");
         }
+    }
+
+    #[test]
+    fn file_urls_encode_every_path_form() {
         assert_eq!(
             path_to_file_url(r"C:\notes\images\x.png"),
             "file:///C:/notes/images/x.png"
         );
-        assert_eq!(file_url_to_path("https://example.com/x.png"), None);
+        assert_eq!(
+            path_to_file_url("/home/ann/images/a b(1).png"),
+            "file:///home/ann/images/a%20b%281%29.png"
+        );
+        assert_eq!(
+            path_to_file_url("//server/share/x.png"),
+            "file://server/share/x.png"
+        );
+        assert!(is_file_url("FILE:///x.png") && is_file_url("file:x"));
+        assert!(!is_file_url("https://example.com/x.png") && !is_file_url("fil"));
+    }
+
+    /// A data folder with `images/cat.png` (and some decoys) in a temp dir.
+    struct ImageFixture {
+        _root: tempfile::TempDir,
+        images: PathBuf,
+    }
+
+    impl ImageFixture {
+        fn new() -> Self {
+            let root = tempfile::tempdir().expect("temp dir");
+            let images = root.path().join("data").join(IMAGES_DIR_NAME);
+            std::fs::create_dir_all(images.join("folder.png")).expect("images dir");
+            std::fs::write(images.join("cat.png"), b"\x89PNG").expect("image");
+            std::fs::write(images.join("notes.txt"), b"text").expect("non-image");
+            // A sibling folder whose URL starts like the images folder's.
+            let evil = root.path().join("data").join("images-evil");
+            std::fs::create_dir_all(&evil).expect("sibling dir");
+            std::fs::write(evil.join("x.png"), b"\x89PNG").expect("sibling image");
+            std::fs::write(root.path().join("data").join("outside.png"), b"\x89PNG")
+                .expect("outside image");
+            Self {
+                _root: root,
+                images,
+            }
+        }
+
+        fn url(&self, name: &str) -> String {
+            format!("{}{name}", images_url_prefix(&self.images))
+        }
+
+        fn resolve(&self, url: &str) -> Option<PathBuf> {
+            resolve_local_image(&self.images, url, MAX_PREVIEW_IMAGE_BYTES)
+        }
+    }
+
+    #[test]
+    fn rewritten_images_resolve_to_files_in_the_images_folder() {
+        let fixture = ImageFixture::new();
+        let expected = Some(fixture.images.join("cat.png"));
+        // The exact URL `prepare_markdown_for_preview` writes.
+        let data_dir = fixture.images.parent().expect("data dir");
+        let rewritten = prepare_markdown_for_preview("![](images/cat.png)", data_dir);
+        let url = rewritten
+            .strip_prefix("![](")
+            .and_then(|rest| rest.strip_suffix(')'))
+            .expect("rewritten image");
+        assert_eq!(fixture.resolve(url), expected);
+        assert_eq!(fixture.resolve(&fixture.url("cat.png?v=2#top")), expected);
+        // Leftover relative references get the same checks.
+        assert_eq!(fixture.resolve("images/cat.png"), expected);
+        assert_eq!(fixture.resolve("./images/cat.png"), expected);
+    }
+
+    #[test]
+    fn other_file_urls_never_become_paths() {
+        let fixture = ImageFixture::new();
+        for url in [
+            // A UNC host would receive the user's Windows credentials.
+            "file://attacker.example/share/x.png".to_owned(),
+            "file:////attacker.example/share/x.png".to_owned(),
+            "file:///etc/passwd".to_owned(),
+            "file:///C:/Windows/win.ini".to_owned(),
+            "file:///dev/zero".to_owned(),
+            // Traversal out of the images folder, plain and encoded.
+            fixture.url("../outside.png"),
+            fixture.url("%2E%2E/outside.png"),
+            fixture.url("..%2Foutside.png"),
+            fixture.url("..%5Coutside.png"),
+            fixture.url("sub/cat.png"),
+            "images/../outside.png".to_owned(),
+            // A sibling folder sharing the prefix minus the separator.
+            path_to_file_url(
+                &fixture
+                    .images
+                    .with_file_name("images-evil")
+                    .join("x.png")
+                    .to_string_lossy(),
+            ),
+            // The folder itself, a directory, a non-image, a device name,
+            // a missing file.
+            fixture.url(""),
+            fixture.url("folder.png"),
+            fixture.url("notes.txt"),
+            fixture.url("NUL.png"),
+            fixture.url("missing.png"),
+        ] {
+            assert_eq!(fixture.resolve(&url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn oversized_images_are_not_loaded() {
+        let fixture = ImageFixture::new();
+        let url = fixture.url("cat.png");
+        assert!(resolve_local_image(&fixture.images, &url, 4).is_some());
+        assert_eq!(resolve_local_image(&fixture.images, &url, 3), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_in_the_images_folder_are_not_followed() {
+        let fixture = ImageFixture::new();
+        std::os::unix::fs::symlink("/etc/passwd", fixture.images.join("link.png"))
+            .expect("symlink");
+        assert_eq!(fixture.resolve(&fixture.url("link.png")), None);
+    }
+
+    #[test]
+    fn the_resolver_refuses_foreign_file_urls_without_a_path() {
+        let fixture = ImageFixture::new();
+        let resolver = image_resolver(
+            LocalImages::new(fixture.images.clone()),
+            DecodedImages::default(),
+        );
+        let resolve = |url: &str| resolver(&SharedUri::from(url.to_owned()));
+        assert!(matches!(
+            resolve(&fixture.url("cat.png")),
+            ImageSource::Resource(gpui_kit::Resource::Path(path)) if *path == *fixture.images.join("cat.png")
+        ));
+        for url in ["file://attacker.example/share/x.png", "FILE:///etc/passwd"] {
+            assert!(
+                matches!(resolve(url), ImageSource::Custom(_)),
+                "{url} must not load"
+            );
+        }
+        assert!(matches!(
+            resolve("https://example.com/x.png"),
+            ImageSource::Resource(gpui_kit::Resource::Uri(_))
+        ));
     }
 
     #[test]

@@ -14,7 +14,7 @@ use std::time::Duration;
 use floret_core::i18n::{Locale, TextKey};
 use floret_core::markdown::FormatAction;
 use floret_core::model::NoteId;
-use floret_core::storage::IMAGE_EXTENSIONS;
+use floret_core::storage::{IMAGE_EXTENSIONS, MAX_IMAGE_BYTES};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState, InputEvent, TabSize};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
@@ -91,15 +91,7 @@ impl NoteEditorPane {
         });
         let subscriptions = vec![
             cx.subscribe_in(&editor, window, Self::on_editor_event),
-            cx.observe_in(&app, window, |this, app, window, cx| {
-                this.on_app_changed(&app, window, cx);
-            }),
-            // Moving the data folder copies it; unsaved text must be in it.
-            cx.subscribe(&app, |this, _, event: &AppEvent, cx| {
-                if matches!(event, AppEvent::FlushEditors) {
-                    this.flush(cx);
-                }
-            }),
+            cx.subscribe_in(&app, window, Self::on_app_event),
             // Unsaved text must survive quitting from the tray or a shortcut.
             cx.on_app_quit(|this, cx| {
                 this.flush(cx);
@@ -243,41 +235,38 @@ impl NoteEditorPane {
         }));
     }
 
-    /// Follows the store: deleted notes, edits made elsewhere and editor
-    /// settings.
-    fn on_app_changed(
+    fn on_app_event(
         &mut self,
-        app: &Entity<AppState>,
+        _: &Entity<AppState>,
+        event: &AppEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (body, tab_size, locale) = {
-            let state = app.read(cx);
-            let body = self
-                .note_id
-                .map(|id| state.note(id).map(|note| note.body.clone()));
-            (body, state.config().tab_indent_size, state.locale())
+        match event {
+            // Before the data folder is copied or a task toggle edits the
+            // stored text: unsaved text must be in the store first.
+            AppEvent::FlushEditors => self.flush(cx),
+            AppEvent::NotesChanged => self.sync_body(window, cx),
+            AppEvent::ConfigChanged => self.sync_settings(window, cx),
+            _ => {}
+        }
+    }
+
+    /// Follows the store: deleted notes and edits made elsewhere (a task
+    /// ticked in a preview or tile, another window). Without unsaved text of
+    /// its own the pane shows the stored text.
+    fn sync_body(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.note_id else {
+            return;
         };
-        if locale != self.locale {
-            self.locale = locale;
-            let placeholder = tr_app(cx, AppText::EditorPlaceholder);
-            self.editor.update(cx, |editor, cx| {
-                editor.set_placeholder(placeholder, window, cx);
-            });
-        }
-        if tab_size != self.tab_size {
-            self.tab_size = tab_size;
-            self.editor.update(cx, |editor, cx| {
-                editor.set_tab_size(tab_size_of(tab_size), cx);
-            });
-        }
+        let body = self.app.read(cx).note(id).map(|note| note.body.clone());
         match body {
             // The note was deleted.
-            Some(None) => {
+            None => {
                 self.dirty = false;
                 self.set_note(None, window, cx);
             }
-            Some(Some(body)) if body != self.synced_body => {
+            Some(body) if body != self.synced_body => {
                 if self.dirty {
                     // Last writer wins: this pane's next save replaces the
                     // other edit, which the user can see on screen here.
@@ -292,8 +281,30 @@ impl NoteEditorPane {
                         editor.set_selected_range(cursor..cursor, cx);
                     });
                 }
+                cx.notify();
             }
-            _ => {}
+            Some(_) => {}
+        }
+    }
+
+    /// Follows the editor settings: tab width and the placeholder's locale.
+    fn sync_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (tab_size, locale) = {
+            let state = self.app.read(cx);
+            (state.config().tab_indent_size, state.locale())
+        };
+        if locale != self.locale {
+            self.locale = locale;
+            let placeholder = tr_app(cx, AppText::EditorPlaceholder);
+            self.editor.update(cx, |editor, cx| {
+                editor.set_placeholder(placeholder, window, cx);
+            });
+        }
+        if tab_size != self.tab_size {
+            self.tab_size = tab_size;
+            self.editor.update(cx, |editor, cx| {
+                editor.set_tab_size(tab_size_of(tab_size), cx);
+            });
         }
         cx.notify();
     }
@@ -428,7 +439,8 @@ impl NoteEditorPane {
         let Some(ext) = image_extension(path) else {
             return;
         };
-        match std::fs::read(path) {
+        // The store refuses larger images anyway; refuse before loading one.
+        match floret_core::storage::read_bounded(path, "image", MAX_IMAGE_BYTES) {
             Ok(bytes) => self.insert_image(&bytes, &ext, window, cx),
             Err(error) => self.toast_image_error(&error, cx),
         }

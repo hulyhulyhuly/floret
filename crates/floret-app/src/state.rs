@@ -8,13 +8,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use floret_core::Result;
 use floret_core::config::AppConfig;
 use floret_core::i18n::Locale;
 use floret_core::model::{CategoryName, Note, NoteColor, NoteGeometry, NoteId, NoteKind, ViewMode};
 use floret_core::storage::{AppDirs, DeleteMode, FsNoteStore};
+use floret_core::{CoreError, Result};
 use floret_platform::window_ext::{WindowCapabilities, WindowLayer};
 use gpui_kit::{
     AnyWindowHandle, App, Context, Entity, EventEmitter, Global, SharedString, WindowId,
@@ -39,6 +39,10 @@ pub enum AppEvent {
         message: SharedString,
         is_error: bool,
     },
+    /// The library now reads another data folder (it moved, or the setting
+    /// changed). The old folder's tiles are closing; the new one's should
+    /// open, which [`crate::commands`] does.
+    LibraryReplaced,
     RequestOpenTile(NoteId),
     RequestOpenQuickNote,
     RequestOpenSettings,
@@ -75,26 +79,51 @@ pub enum WindowSlot {
     QuickNote,
 }
 
+/// What [`WindowRegistry`] needs from a window handle. A trait so the
+/// registry's rules can be unit-tested with stand-in handles: GPUI only
+/// creates real ones for real windows.
+pub trait RegisteredWindow: Copy {
+    fn id(&self) -> WindowId;
+}
+
+impl RegisteredWindow for AnyWindowHandle {
+    fn id(&self) -> WindowId {
+        self.window_id()
+    }
+}
+
 /// Every open window, so commands can focus instead of duplicating them.
 ///
 /// GPUI opens windows asynchronously, so a slot is reserved with
 /// [`Self::begin_open`] before the request and filled by
 /// [`Self::finish_open`] once the window exists; a second request in between
 /// is ignored instead of opening a duplicate.
-#[derive(Default)]
-pub struct WindowRegistry {
-    pub main_window: Option<AnyWindowHandle>,
-    pub tile_windows: HashMap<NoteId, AnyWindowHandle>,
-    pub quick_note_windows: Vec<AnyWindowHandle>,
-    pub settings_window: Option<AnyWindowHandle>,
-    pub about_window: Option<AnyWindowHandle>,
+pub struct WindowRegistry<H = AnyWindowHandle> {
+    pub main_window: Option<H>,
+    pub tile_windows: HashMap<NoteId, H>,
+    pub quick_note_windows: Vec<H>,
+    pub settings_window: Option<H>,
+    pub about_window: Option<H>,
     opening: HashSet<WindowSlot>,
 }
 
-impl WindowRegistry {
+impl<H> Default for WindowRegistry<H> {
+    fn default() -> Self {
+        Self {
+            main_window: None,
+            tile_windows: HashMap::new(),
+            quick_note_windows: Vec::new(),
+            settings_window: None,
+            about_window: None,
+            opening: HashSet::new(),
+        }
+    }
+}
+
+impl<H: RegisteredWindow> WindowRegistry<H> {
     /// The open window in a single-instance slot ([`WindowSlot::QuickNote`]
     /// allows many and always returns `None`).
-    pub fn get(&self, slot: WindowSlot) -> Option<AnyWindowHandle> {
+    pub fn get(&self, slot: WindowSlot) -> Option<H> {
         match slot {
             WindowSlot::Main => self.main_window,
             WindowSlot::Settings => self.settings_window,
@@ -113,7 +142,7 @@ impl WindowRegistry {
     }
 
     /// Records the opened window (`None` if opening failed).
-    pub fn finish_open(&mut self, slot: WindowSlot, handle: Option<AnyWindowHandle>) {
+    pub fn finish_open(&mut self, slot: WindowSlot, handle: Option<H>) {
         self.opening.remove(&slot);
         let Some(handle) = handle else { return };
         match slot {
@@ -127,10 +156,12 @@ impl WindowRegistry {
         }
     }
 
-    /// Drops a closed window; returns the slot it occupied.
+    /// Drops a closed window; returns the slot it occupied, or `None` for a
+    /// window it no longer tracks (e.g. a tile already handed to
+    /// [`Self::take_tile`] for closing).
     pub fn forget(&mut self, id: WindowId) -> Option<WindowSlot> {
-        fn take_if(slot: &mut Option<AnyWindowHandle>, id: WindowId) -> bool {
-            if slot.is_some_and(|handle| handle.window_id() == id) {
+        fn take_if<H: RegisteredWindow>(slot: &mut Option<H>, id: WindowId) -> bool {
+            if slot.is_some_and(|handle| handle.id() == id) {
                 *slot = None;
                 true
             } else {
@@ -149,23 +180,29 @@ impl WindowRegistry {
         if let Some(note_id) = self
             .tile_windows
             .iter()
-            .find_map(|(note_id, handle)| (handle.window_id() == id).then_some(*note_id))
+            .find_map(|(note_id, handle)| (handle.id() == id).then_some(*note_id))
         {
             self.tile_windows.remove(&note_id);
             return Some(WindowSlot::Tile(note_id));
         }
         let before = self.quick_note_windows.len();
-        self.quick_note_windows
-            .retain(|handle| handle.window_id() != id);
+        self.quick_note_windows.retain(|handle| handle.id() != id);
         (self.quick_note_windows.len() != before).then_some(WindowSlot::QuickNote)
     }
 
-    /// Tile and quick-note windows: what "show/hide all notes" acts on.
-    pub fn note_windows(&self) -> impl Iterator<Item = AnyWindowHandle> + '_ {
+    /// Stops tracking the tile of `note_id` and returns its window for the
+    /// caller to close, so the slot is free at once (a new tile for the note
+    /// may open before the old window is gone).
+    pub fn take_tile(&mut self, note_id: NoteId) -> Option<H> {
+        self.tile_windows.remove(&note_id)
+    }
+
+    /// [`Self::take_tile`] for every tile.
+    pub fn take_tiles(&mut self) -> Vec<H> {
         self.tile_windows
-            .values()
-            .chain(&self.quick_note_windows)
-            .copied()
+            .drain()
+            .map(|(_, handle)| handle)
+            .collect()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -254,6 +291,12 @@ pub struct AppState {
     category_filter: CategoryFilter,
     /// Ids matching the search and category filter, in sidebar order.
     visible_note_ids: Vec<NoteId>,
+    /// Where the data folder is being copied in the background; the library
+    /// is read-only meanwhile (see [`Self::start_data_dir_migration`]).
+    migration: Option<PathBuf>,
+    /// Warnings from startup (e.g. a damaged settings file) for the main
+    /// window to show once it exists.
+    startup_notices: Vec<SharedString>,
     pub windows: WindowRegistry,
 }
 
@@ -273,6 +316,8 @@ impl AppState {
             search_query: String::new(),
             category_filter: CategoryFilter::All,
             visible_note_ids: Vec::new(),
+            migration: None,
+            startup_notices: Vec::new(),
             windows: WindowRegistry::default(),
         };
         state.refresh_visible();
@@ -283,6 +328,17 @@ impl AppState {
 
     pub fn config(&self) -> &AppConfig {
         &self.config
+    }
+
+    /// Whether the data folder is being moved (see
+    /// [`Self::start_data_dir_migration`]).
+    pub fn is_migrating(&self) -> bool {
+        self.migration.is_some()
+    }
+
+    /// The folder the data is being moved to, while that is in progress.
+    pub fn migration_target(&self) -> Option<&Path> {
+        self.migration.as_deref()
     }
 
     pub fn locale(&self) -> Locale {
@@ -457,24 +513,51 @@ impl AppState {
     }
 
     /// Stores a tile's window bounds. Geometry is not shown anywhere, so
-    /// observers are not woken for it.
+    /// observers are not woken for it. While the data folder moves it is
+    /// skipped without a toast: the next move or close of the tile saves it.
     pub fn update_note_geometry(
         &mut self,
         id: NoteId,
         geometry: NoteGeometry,
         cx: &mut Context<Self>,
     ) {
-        if self.note(id).is_none() {
+        if self.is_migrating() || self.note(id).is_none() {
             return;
         }
         let result = self.library.update_geometry(id, geometry);
         self.report(result, cx);
     }
 
-    /// Toggles the `task_index`-th task checkbox (document order).
-    pub fn toggle_task_checkbox(&mut self, id: NoteId, task_index: usize, cx: &mut Context<Self>) {
-        let result = self.library.toggle_task(id, task_index);
-        self.apply(result, cx);
+    /// Toggles the `task_index`-th task checkbox (document order) of
+    /// `shown_body`, the note text the clicked view rendered.
+    ///
+    /// Every editor saves its unsaved text first: a dirty editor showing this
+    /// note would otherwise keep its stale text and overwrite the toggle with
+    /// its next save. The toggle runs once they have, and only if the note
+    /// still has the body the click was made on. If saving changed it, the
+    /// index may now name another task, so the click is dropped; the views
+    /// re-render with the saved text.
+    pub fn toggle_task_checkbox(
+        &mut self,
+        id: NoteId,
+        task_index: usize,
+        shown_body: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.request_flush(cx);
+        let this = cx.weak_entity();
+        // Deferred work runs after the `FlushEditors` subscribers.
+        cx.defer(move |cx| {
+            this.update(cx, |state, cx| {
+                if state.note(id).is_some_and(|note| note.body == shown_body) {
+                    let result = state.library.toggle_task(id, task_index);
+                    state.apply(result, cx);
+                } else {
+                    tracing::debug!(%id, task_index, "note changed before the task toggle; click dropped");
+                }
+            })
+            .ok();
+        });
     }
 
     /// Moves a note to the OS trash and closes its tile.
@@ -484,11 +567,7 @@ impl AppState {
             self.toast_error(AppText::DeleteFailed, &error, cx);
             return false;
         }
-        if let Some(handle) = self.windows.tile_windows.remove(&id) {
-            handle
-                .update(cx, |_, window, _| window.remove_window())
-                .ok();
-        }
+        close_windows_after_update(self.windows.take_tile(id).into_iter().collect(), cx);
         if self.active_note_id == Some(id) {
             self.set_active_note(next, cx);
         }
@@ -608,14 +687,36 @@ impl AppState {
     /// Persists `config` and applies every side effect of the change: UI
     /// locale, theme, launch at login, global shortcuts and the data folder.
     ///
-    /// The file is written first; if that fails nothing else changes. OS
-    /// integrations that then fail are toasted but keep the saved choice, so
-    /// the next launch retries them.
+    /// A new data folder is opened and loaded before anything is saved: if
+    /// that fails, the previous settings and library stay in use untouched
+    /// and `false` is returned, so a folder that cannot be read never becomes
+    /// the saved choice. Then the file is written; if that fails nothing else
+    /// changes. OS integrations that fail afterwards are toasted but keep the
+    /// saved choice, so the next launch retries them.
     pub fn save_config(&mut self, config: &AppConfig, cx: &mut Context<Self>) -> bool {
         let mut config = config.sanitized();
         if config == self.config {
             return true;
         }
+        let new_dir = config.effective_data_dir(&self.dirs);
+        let new_library = if new_dir == self.config.effective_data_dir(&self.dirs) {
+            None
+        } else if self.is_migrating() {
+            // The copy in flight would switch folders again when it ends.
+            self.toast_error(AppText::OpenDataFolderFailed, &CoreError::DataDirBusy, cx);
+            cx.notify();
+            return false;
+        } else {
+            match FsNoteStore::open(&new_dir).and_then(NoteLibrary::load) {
+                Ok(library) => Some(library),
+                Err(error) => {
+                    self.toast_error(AppText::OpenDataFolderFailed, &error, cx);
+                    // Re-render so controls show the unchanged setting.
+                    cx.notify();
+                    return false;
+                }
+            }
+        };
         // Launch at login is the one setting whose OS side is checked first:
         // a switch that shows "on" while the OS refused the entry would lie,
         // and nothing retries it later. The other settings still save.
@@ -660,10 +761,8 @@ impl AppState {
             }
         }
 
-        let old_dir = old.effective_data_dir(&self.dirs);
-        let new_dir = self.config.effective_data_dir(&self.dirs);
-        if old_dir != new_dir {
-            self.reopen_library(&new_dir, cx);
+        if let Some(library) = new_library {
+            self.replace_library(library, cx);
         }
 
         cx.emit(AppEvent::ConfigChanged);
@@ -679,25 +778,94 @@ impl AppState {
     }
 
     /// Copies the data folder to `target` (which must be empty of Floret
-    /// data), then switches to it by saving `data_dir_override`. The old
-    /// folder is left in place. Call after editors flushed (see
-    /// [`Self::request_flush`]); runs on the main thread, so no save can
-    /// touch the source while it is copied.
-    pub fn migrate_data_dir(&mut self, target: &Path, cx: &mut Context<Self>) -> bool {
+    /// data) in the background, then switches to it by saving
+    /// `data_dir_override`. The old folder is left in place.
+    ///
+    /// Editors save first. While the copy runs the library is read-only
+    /// ([`Self::is_migrating`]): edits fail with a "being moved" error and
+    /// stay unsaved in their editors, which write them into the new folder
+    /// once it is in use (or back into the old one if the copy fails).
+    pub fn start_data_dir_migration(&mut self, target: PathBuf, cx: &mut Context<Self>) {
+        if self.is_migrating() {
+            return;
+        }
+        self.request_flush(cx);
+        let this = cx.weak_entity();
+        // Deferred work runs after the `FlushEditors` subscribers, so the
+        // copy includes what they saved.
+        cx.defer(move |cx| {
+            this.update(cx, |state, cx| state.copy_data_dir(target, cx))
+                .ok();
+        });
+    }
+
+    fn copy_data_dir(&mut self, target: PathBuf, cx: &mut Context<Self>) {
+        if self.is_migrating() {
+            return;
+        }
+        self.migration = Some(target.clone());
+        self.library.set_read_only(true);
+        cx.notify();
         let source = self.store().data_dir().to_path_buf();
-        if let Err(error) = floret_core::storage::migrate_data_dir(&source, target) {
-            self.toast_error(AppText::MigrateDataFailed, &error, cx);
-            return false;
+        tracing::info!(from = %source.display(), to = %target.display(), "moving the data folder");
+        let copy = cx.background_executor().spawn(async move {
+            floret_core::storage::migrate_data_dir(&source, &target).map(|()| target)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = copy.await;
+            this.update(cx, |state, cx| state.finish_migration(result, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    fn finish_migration(&mut self, result: Result<PathBuf>, cx: &mut Context<Self>) {
+        if self.migration.take().is_none() {
+            return; // Abandoned while quitting.
         }
-        let mut config = self.config.clone();
-        config.data_dir_override = Some(target.to_path_buf());
-        if !self.save_config(&config, cx) {
-            return false;
+        self.library.set_read_only(false);
+        match result {
+            Ok(target) => {
+                let mut config = self.config.clone();
+                config.data_dir_override = Some(target.clone());
+                if self.save_config(&config, cx) {
+                    let path = target.display();
+                    let message = self.text_fmt(AppText::MigrateDataDone, &[("path", &path)]);
+                    self.toast(message, false, cx);
+                }
+            }
+            Err(error) => self.toast_error(AppText::MigrateDataFailed, &error, cx),
         }
-        let path = target.display();
-        let message = self.text_fmt(AppText::MigrateDataDone, &[("path", &path)]);
-        self.toast(message, false, cx);
-        true
+        // Edits refused during the copy are still in their editors.
+        self.request_flush(cx);
+        cx.notify();
+    }
+
+    /// Ends a migration without switching folders because the app is
+    /// quitting: the old folder stays current, so the editors' final saves
+    /// (which run after this) must be allowed to land in it. The background
+    /// copy is abandoned with the process; the half-filled target is left
+    /// for the user to delete.
+    pub fn abandon_migration(&mut self) {
+        if let Some(target) = self.migration.take() {
+            tracing::warn!(
+                target = %target.display(),
+                "quitting while the data folder was being moved; the move is abandoned"
+            );
+            self.library.set_read_only(false);
+        }
+    }
+
+    // ----- Startup notices -----------------------------------------------
+
+    /// Queues a warning for the main window to show when it opens.
+    pub fn push_startup_notice(&mut self, message: impl Into<SharedString>) {
+        self.startup_notices.push(message.into());
+    }
+
+    /// The queued startup warnings, each returned once.
+    pub fn take_startup_notices(&mut self) -> Vec<SharedString> {
+        std::mem::take(&mut self.startup_notices)
     }
 
     // ----- Messages and window requests ----------------------------------
@@ -721,22 +889,20 @@ impl AppState {
 
     // ----- Internals -----------------------------------------------------
 
-    fn reopen_library(&mut self, dir: &Path, cx: &mut Context<Self>) {
-        let result = FsNoteStore::open(dir).and_then(NoteLibrary::load);
-        let Some(library) = self.report(result, cx) else {
-            return;
-        };
-        // Tiles show notes of the old folder; their ids mean nothing now.
-        for (_, handle) in self.windows.tile_windows.drain() {
-            handle
-                .update(cx, |_, window, _| window.remove_window())
-                .ok();
-        }
+    /// Switches to `library` (already loaded from the new data folder).
+    fn replace_library(&mut self, library: NoteLibrary, cx: &mut Context<Self>) {
+        // Tiles show notes of the old folder. They close silently: their
+        // `tile_open` flags belong to the old folder and stay as they are.
+        // The new folder's open tiles are restored on `LibraryReplaced`.
+        close_windows_after_update(self.windows.take_tiles(), cx);
+        // A migration copies note ids, so the selection usually survives.
+        let keep = self.active_note_id.filter(|id| library.note(*id).is_some());
         self.library = library;
         self.category_filter = CategoryFilter::All;
         self.notes_changed(cx);
-        let first = self.library.notes().first().map(|note| note.id);
-        self.set_active_note(first, cx);
+        let next = keep.or_else(|| self.library.notes().first().map(|note| note.id));
+        self.set_active_note(next, cx);
+        cx.emit(AppEvent::LibraryReplaced);
     }
 
     /// The note to select after `id` disappears: the next visible one, else
@@ -829,6 +995,28 @@ fn supported_locale(tags: &[String]) -> Locale {
         .unwrap_or_default()
 }
 
+/// Closes `windows` once the current update is over.
+///
+/// Removing a window runs the app's window-closed observers synchronously,
+/// and [`crate::commands`] answers those by updating [`AppState`]. Inside an
+/// `AppState` update that would lease the entity a second time and panic, so
+/// every close requested from state code goes through here. Callers stop
+/// tracking the windows first (see [`WindowRegistry::take_tile`]) so the
+/// slots are free at once.
+fn close_windows_after_update(windows: Vec<AnyWindowHandle>, cx: &mut App) {
+    if windows.is_empty() {
+        return;
+    }
+    cx.defer(move |cx| {
+        for window in windows {
+            // Fails only if the window is already gone.
+            window
+                .update(cx, |_, window, _| window.remove_window())
+                .ok();
+        }
+    });
+}
+
 /// Opens the store and library at the configured data folder.
 pub fn open_library(config: &AppConfig, dirs: &AppDirs) -> Result<NoteLibrary> {
     let store = FsNoteStore::open(config.effective_data_dir(dirs))?;
@@ -839,9 +1027,19 @@ pub fn open_library(config: &AppConfig, dirs: &AppDirs) -> Result<NoteLibrary> {
 mod tests {
     use super::*;
 
+    /// A stand-in window handle: GPUI only creates real ones for real windows.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct FakeWindow(u64);
+
+    impl RegisteredWindow for FakeWindow {
+        fn id(&self) -> WindowId {
+            WindowId::from(self.0)
+        }
+    }
+
     #[test]
     fn window_registry_reserves_slots_while_opening() {
-        let mut registry = WindowRegistry::default();
+        let mut registry = WindowRegistry::<FakeWindow>::default();
         assert!(registry.begin_open(WindowSlot::Settings));
         assert!(
             !registry.begin_open(WindowSlot::Settings),
@@ -859,6 +1057,60 @@ mod tests {
         );
         registry.finish_open(WindowSlot::Settings, None);
         assert!(registry.is_empty());
+    }
+
+    #[test]
+    fn taken_tiles_free_their_slots_and_are_not_reported_again() {
+        let (a, b) = (NoteId::new(), NoteId::new());
+        let mut registry = WindowRegistry::<FakeWindow>::default();
+        for (note, window) in [(a, FakeWindow(1)), (b, FakeWindow(2))] {
+            assert!(registry.begin_open(WindowSlot::Tile(note)));
+            registry.finish_open(WindowSlot::Tile(note), Some(window));
+        }
+        registry.finish_open(WindowSlot::Main, Some(FakeWindow(3)));
+
+        assert_eq!(registry.take_tile(a), Some(FakeWindow(1)));
+        assert_eq!(registry.take_tile(a), None);
+        assert!(
+            registry.begin_open(WindowSlot::Tile(a)),
+            "the slot is free before the old window is gone"
+        );
+        registry.finish_open(WindowSlot::Tile(a), None);
+        // The deferred close later reports the window; it is no longer ours.
+        assert_eq!(registry.forget(FakeWindow(1).id()), None);
+
+        assert_eq!(registry.take_tiles(), vec![FakeWindow(2)]);
+        assert_eq!(registry.forget(FakeWindow(2).id()), None);
+        assert_eq!(registry.forget(FakeWindow(3).id()), Some(WindowSlot::Main));
+        assert!(registry.is_empty());
+    }
+
+    /// P0 regression guard. Removing a window runs the window-closed
+    /// observers synchronously, and those update `AppState`; doing it inside
+    /// an `AppState` update panics with a double lease. GPUI test windows
+    /// are not available here, so this pins the rule at the source level:
+    /// state code closes windows only through `close_windows_after_update`.
+    #[test]
+    fn state_code_closes_windows_only_after_the_update() {
+        let source = include_str!("state.rs");
+        let needle = concat!(".remove", "_window()");
+        let helper_start = source
+            .find("fn close_windows_after_update(")
+            .expect("helper exists");
+        let helper_end = helper_start + source[helper_start..].find("\n}\n").expect("helper ends");
+        let hits: Vec<usize> = source.match_indices(needle).map(|(at, _)| at).collect();
+        assert_eq!(hits.len(), 1, "one window removal in state code: {hits:?}");
+        assert!(
+            (helper_start..helper_end).contains(&hits[0]),
+            "the removal must be the deferred one in close_windows_after_update"
+        );
+        let defer = source[helper_start..helper_end]
+            .find("cx.defer(")
+            .expect("the helper defers");
+        assert!(
+            helper_start + defer < hits[0],
+            "removal happens inside the deferred closure"
+        );
     }
 
     #[test]

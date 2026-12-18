@@ -145,10 +145,12 @@ impl MainWindow {
                     note_id,
                     task_index,
                 } => {
-                    // Save typed text first so the toggle applies to it.
+                    // Save typed text first so the toggle applies to it: the
+                    // preview shows the editor text, which is then stored.
                     this.editor.update(cx, |editor, cx| editor.flush(cx));
+                    let shown = this.preview.read(cx).source().to_owned();
                     this.app.update(cx, |state, cx| {
-                        state.toggle_task_checkbox(note_id, task_index, cx);
+                        state.toggle_task_checkbox(note_id, task_index, shown, cx);
                     });
                 }
             }),
@@ -180,6 +182,12 @@ impl MainWindow {
         };
         this.sync_title_input(window, cx);
         this.sync_text(cx);
+        // Problems found while starting (e.g. damaged settings) are shown
+        // in the first main window; there is nowhere to show them before.
+        let notices = this.app.update(cx, |state, _| state.take_startup_notices());
+        if !notices.is_empty() {
+            this.show_toast(notices.join("\n").into(), true, cx);
+        }
         this
     }
 
@@ -224,6 +232,7 @@ impl MainWindow {
                 self.show_toast(message.clone(), *is_error, cx);
             }
             AppEvent::FlushEditors
+            | AppEvent::LibraryReplaced
             | AppEvent::RequestOpenTile(_)
             | AppEvent::RequestOpenQuickNote
             | AppEvent::RequestOpenSettings
@@ -330,7 +339,7 @@ impl MainWindow {
 
     fn on_export(&mut self, _: &ExportMarkdown, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.active_id(cx) {
-            self.editor.update(cx, |editor, cx| editor.flush(cx));
+            // `export_note` saves every editor first.
             note_actions::export_note(id, window, cx);
         }
     }

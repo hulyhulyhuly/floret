@@ -5,7 +5,7 @@
 //! also applies its side effects (locale, theme, launch at login, global
 //! shortcuts, data folder). Pages offer "reset" for options with a default.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use floret_core::config::{
     AUTO_SAVE_DELAY_MS_RANGE, AppConfig, FONT_SIZE_RANGE, TAB_INDENT_SIZE_RANGE,
@@ -22,7 +22,8 @@ use gpui_kit::component::setting::{
 };
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Sizable as _, StyledExt as _, TitleBar, WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, TitleBar,
+    WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
     App, AppContext as _, Axis, Context, Entity, IntoElement, ParentElement as _, Render,
@@ -135,7 +136,9 @@ impl SettingsView {
     }
 
     fn clean_images(&mut self, cx: &mut Context<Self>) {
-        if self.cleaning_images {
+        // Deleting images while the folder is being copied would fail the
+        // copy; the button is disabled then, this guards the action too.
+        if self.cleaning_images || self.app.read(cx).is_migrating() {
             return;
         }
         self.cleaning_images = true;
@@ -427,6 +430,12 @@ impl SettingsView {
         let data_dir: PathBuf = self.app.read(cx).store().data_dir().to_path_buf();
         let shown_dir: SharedString = data_dir.display().to_string().into();
         let cleaning = self.cleaning_images;
+        let migration = self.app.read(cx).migration_target().map(Path::to_path_buf);
+        let migrating = migration.is_some();
+        let migrate_description = match &migration {
+            Some(target) => tr_app_fmt(cx, AppText::MigratingData, &[("path", &target.display())]),
+            None => tr_app(cx, AppText::MigrateDataHint).to_owned(),
+        };
         let view = cx.entity().downgrade();
         let migrate_view = view.clone();
 
@@ -477,6 +486,8 @@ impl SettingsView {
                                     .label(tr_app(cx, AppText::ChooseFolder))
                                     .outline()
                                     .small()
+                                    .loading(migrating)
+                                    .disabled(migrating || cleaning)
                                     .on_click(move |_, window, cx| {
                                         update_view(&view, cx, |this, cx| {
                                             this.choose_data_folder(window, cx);
@@ -484,7 +495,7 @@ impl SettingsView {
                                     })
                             }),
                         )
-                        .description(tr_app(cx, AppText::MigrateDataHint)),
+                        .description(migrate_description),
                     )
                     .item(
                         SettingItem::new(
@@ -497,6 +508,7 @@ impl SettingsView {
                                     .outline()
                                     .small()
                                     .loading(cleaning)
+                                    .disabled(migrating)
                                     .on_click(move |_, _, cx| {
                                         update_view(&view, cx, |this, cx| this.clean_images(cx));
                                     })
@@ -564,24 +576,14 @@ fn confirm_migration(target: PathBuf, window: &mut Window, cx: &mut App) {
                     .cancel_text(tr(cx, TextKey::Cancel)),
             )
             .on_ok(move |_, _, cx| {
-                migrate_to(target.clone(), cx);
+                // Copies in the background; the page shows the progress and
+                // the app switches folders (and reopens tiles) when done.
+                let target = target.clone();
+                FloretAppGlobal::state(cx).update(cx, |state, cx| {
+                    state.start_data_dir_migration(target, cx);
+                });
                 true
             })
-    });
-}
-
-/// Saves every editor, then copies the data folder and switches to it.
-/// The copy runs after the editors' flush: both are queued effects, and
-/// events are delivered before a later `defer`.
-fn migrate_to(target: PathBuf, cx: &mut App) {
-    let state = FloretAppGlobal::state(cx);
-    state.update(cx, |state, cx| state.request_flush(cx));
-    cx.defer(move |cx| {
-        let state = FloretAppGlobal::state(cx);
-        if state.update(cx, |state, cx| state.migrate_data_dir(&target, cx)) {
-            // Switching folders closed the tiles; reopen them from the copy.
-            crate::commands::restore_tiles(cx);
-        }
     });
 }
 

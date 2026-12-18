@@ -261,11 +261,12 @@ fn failure(accelerator: Option<&str>, error: &PlatformError) -> HotkeyFailure {
     }
 }
 
-/// Adds or removes the launch-at-login entry for the running executable.
+/// Adds or removes the launch-at-login entry for the running executable
+/// (the AppImage file, not its temporary mount, when run as one).
 /// The entry starts Floret hidden ([`crate::cli::HIDDEN_FLAG`]): logging in
 /// should restore tiles and the tray icon, not pop the main window up.
 pub fn sync_autostart(enabled: bool) -> anyhow::Result<()> {
-    let entry = autostart_entry(std::env::current_exe()?);
+    let entry = autostart_entry(floret_platform::autostart::launch_executable()?);
     NativeAutostart::new().set_enabled(&entry, enabled)?;
     Ok(())
 }

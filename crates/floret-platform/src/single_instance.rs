@@ -289,6 +289,24 @@ fn timed_out(
     )
 }
 
+/// Whether a fallback instance directory may hold the lock file and socket:
+/// a real directory (not a symlink) that `our_uid` owns and nobody else can
+/// read, write or enter. In a shared `/tmp` anything else may have been
+/// planted by another user to hijack or block the election.
+///
+/// Platform-neutral so the rule is unit-tested on every CI runner.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn is_private_dir(is_dir: bool, owner: u32, mode: u32, our_uid: u32) -> bool {
+    is_dir && owner == our_uid && mode & 0o077 == 0
+}
+
+/// Where the Unix primary listens for `key` (for diagnostics and tests).
+#[cfg(unix)]
+pub fn unix_socket_path(key: &str) -> Result<std::path::PathBuf> {
+    validate_key(key)?;
+    Ok(sys::Endpoint::new(key)?.socket_path().to_owned())
+}
+
 // ---------------------------------------------------------------------------
 // Unix: flock election + Unix domain socket
 // ---------------------------------------------------------------------------
@@ -298,7 +316,7 @@ mod sys {
     use std::fmt;
     use std::fs::{self, File, OpenOptions, TryLockError};
     use std::io::{self, Read, Write};
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -333,9 +351,7 @@ mod sys {
 
     impl Endpoint {
         pub(super) fn new(key: &str) -> Result<Self> {
-            // `$XDG_RUNTIME_DIR` is per-user, mode 0700 and wiped at logout.
-            // macOS has none, but its `$TMPDIR` is already per-user and private.
-            let dir = dirs::runtime_dir().unwrap_or_else(std::env::temp_dir);
+            let dir = instance_dir()?;
             let socket_path = dir.join(format!("{key}.sock"));
             if socket_path.as_os_str().len() > MAX_SOCKET_PATH {
                 return Err(PlatformError::InvalidArgument {
@@ -349,6 +365,64 @@ mod sys {
                 socket_path,
             })
         }
+
+        pub(super) fn socket_path(&self) -> &Path {
+            &self.socket_path
+        }
+    }
+
+    /// The directory holding the lock file and socket.
+    ///
+    /// `$XDG_RUNTIME_DIR` is per-user, mode 0700 and wiped at logout. Without
+    /// it (macOS never has one; minimal Linux sessions may not) the temp dir
+    /// is used, which on Linux is the world-writable `/tmp`: there another
+    /// user could pre-create `<key>.lock` or `<key>.sock` to block or hijack
+    /// the election. So the fallback is a `floret-<uid>` subdirectory that
+    /// must be a real directory owned by us with mode 0700.
+    fn instance_dir() -> Result<PathBuf> {
+        if let Some(dir) = dirs::runtime_dir() {
+            return Ok(dir);
+        }
+        let temp = std::env::temp_dir();
+        let uid = effective_uid(&temp)?;
+        let dir = temp.join(format!("floret-{uid}"));
+        match fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err.into()),
+        }
+        // `symlink_metadata`: a symlink planted at the path is rejected, not
+        // followed.
+        let meta = fs::symlink_metadata(&dir)?;
+        if !super::is_private_dir(meta.file_type().is_dir(), meta.uid(), meta.mode(), uid) {
+            return Err(PlatformError::InvalidArgument {
+                what: "instance directory",
+                value: dir.display().to_string(),
+                reason: "is not a private directory owned by the current user",
+            });
+        }
+        Ok(dir)
+    }
+
+    /// The effective uid, as the owner of a file this process just created
+    /// (std has no `geteuid`, and this crate links no libc bindings).
+    /// `create_new` never follows or reuses a planted file.
+    fn effective_uid(temp: &Path) -> Result<u32> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.subsec_nanos());
+        let probe = temp.join(format!(".floret-uid-{}-{nanos}", std::process::id()));
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&probe)?;
+        let uid = file.metadata().map(|meta| meta.uid());
+        drop(file);
+        if let Err(err) = fs::remove_file(&probe) {
+            tracing::debug!(%err, path = %probe.display(), "could not remove uid probe");
+        }
+        Ok(uid?)
     }
 
     impl fmt::Display for Endpoint {
@@ -1068,6 +1142,20 @@ mod tests {
     #[test]
     fn instance_key_is_sanitized() {
         assert_eq!(instance_key("floret", r"CORP\huly x"), "floret-CORP_huly_x");
+    }
+
+    #[test]
+    fn fallback_instance_dir_must_be_private_to_us() {
+        const ME: u32 = 1000;
+        assert!(is_private_dir(true, ME, 0o40700, ME));
+        assert!(is_private_dir(true, ME, 0o700, ME));
+        // Planted by someone else, opened up, or not a directory at all.
+        assert!(!is_private_dir(true, 1001, 0o700, ME), "foreign owner");
+        assert!(!is_private_dir(true, 0, 0o700, ME), "root-owned");
+        assert!(!is_private_dir(true, ME, 0o755, ME), "readable by others");
+        assert!(!is_private_dir(true, ME, 0o1777, ME), "world-writable");
+        assert!(!is_private_dir(true, ME, 0o720, ME), "group-writable");
+        assert!(!is_private_dir(false, ME, 0o700, ME), "symlink or file");
     }
 
     #[test]

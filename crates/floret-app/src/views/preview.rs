@@ -71,6 +71,11 @@ impl MarkdownPreviewPane {
         cx.notify();
     }
 
+    /// The Markdown shown, as last pushed by [`Self::set_source`].
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
     fn reprepare(&mut self) {
         self.prepared = PreparedMarkdown::new(&self.source, &self.prepared_dir);
     }

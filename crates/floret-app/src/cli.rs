@@ -1,10 +1,13 @@
 //! Command-line handling that must finish before any GUI is created.
 //!
-//! Note: release builds may later switch to the Windows GUI subsystem, which
-//! detaches stdout; `--version`/`--help` would then need `AttachConsole`.
+//! Windows release builds use the GUI subsystem (no console window flashes
+//! up at login), so they start without a console. [`run`] attaches to the
+//! console of the shell that started Floret before it prints anything, so
+//! `--version`, `--help` and usage errors still show there.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 /// Starts without showing the main window; launch-at-login entries pass it.
 pub const HIDDEN_FLAG: &str = "--hidden";
@@ -72,6 +75,63 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliAction, CliE
         open_file = Some(PathBuf::from(arg));
     }
     Ok(CliAction::Run { open_file, hidden })
+}
+
+/// What `main` does after the command line is handled.
+#[derive(Debug)]
+pub enum Invocation {
+    /// Start (or activate) the GUI; see [`CliAction::Run`].
+    Gui {
+        open_file: Option<PathBuf>,
+        hidden: bool,
+    },
+    /// The command line was answered on the console; exit with this code.
+    Exit(ExitCode),
+}
+
+/// Handles `args` (excluding the program name): prints the version, help or
+/// a usage error to the parent console, or asks for the GUI.
+pub fn run(args: impl IntoIterator<Item = OsString>) -> Invocation {
+    match reply_to(parse(args)) {
+        Ok(invocation) => invocation,
+        Err(reply) => {
+            // Only now: a GUI start must not grab the console of the shell
+            // that launched it.
+            floret_platform::console::attach_parent_console();
+            if reply.is_error {
+                print_stderr(&reply.text);
+            } else {
+                print_stdout(&reply.text);
+            }
+            Invocation::Exit(ExitCode::from(reply.exit_code))
+        }
+    }
+}
+
+/// Console output answering the command line.
+#[derive(Debug, PartialEq, Eq)]
+struct Reply {
+    text: String,
+    is_error: bool,
+    exit_code: u8,
+}
+
+/// The GUI request, or the console reply to print instead.
+fn reply_to(parsed: Result<CliAction, CliError>) -> Result<Invocation, Reply> {
+    let (text, is_error, exit_code) = match parsed {
+        Ok(CliAction::Run { open_file, hidden }) => {
+            return Ok(Invocation::Gui { open_file, hidden });
+        }
+        Ok(CliAction::PrintVersion) => (version_text(), false, 0),
+        Ok(CliAction::PrintHelp) => (help_text(), false, 0),
+        // 2 is the customary exit code for command-line misuse.
+        Err(error) => (format!("floret: {error}\n\n{}", help_text()), true, 2),
+    };
+    Err(Reply {
+        text,
+        is_error,
+        exit_code,
+    })
 }
 
 pub fn version_text() -> String {
@@ -210,6 +270,44 @@ mod tests {
             parse_strs(&["--hidden=yes"]),
             Err(CliError::UnknownArgument("--hidden=yes".to_owned()))
         );
+    }
+
+    #[test]
+    fn console_replies_and_exit_codes() {
+        let reply = |args: &[&str]| reply_to(parse_strs(args)).expect_err("console reply");
+        assert_eq!(
+            reply(&["--version"]),
+            Reply {
+                text: version_text(),
+                is_error: false,
+                exit_code: 0
+            }
+        );
+        assert_eq!(
+            reply(&["--help"]),
+            Reply {
+                text: help_text(),
+                is_error: false,
+                exit_code: 0
+            }
+        );
+        let error = reply(&["--bogus"]);
+        assert!(error.is_error && error.exit_code == 2);
+        assert!(
+            error
+                .text
+                .starts_with("floret: unrecognized argument \"--bogus\"")
+        );
+        assert!(error.text.ends_with(&help_text()));
+    }
+
+    #[test]
+    fn gui_starts_print_nothing() {
+        let invocation = reply_to(parse_strs(&["--hidden", "note.md"])).expect("gui");
+        assert!(matches!(
+            invocation,
+            Invocation::Gui { open_file: Some(ref path), hidden: true } if path == &PathBuf::from("note.md")
+        ));
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ffi::OsStr;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, PoisonError, RwLock};
 use std::time::{Duration, SystemTime};
@@ -13,9 +13,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-    CATEGORIES_FILE_NAME, DeleteMode, IMAGE_EXTENSIONS, IMAGES_DIR_NAME, META_DIR_NAME,
-    NOTES_DIR_NAME, NoteStore, SEEDED_MARKER_FILE_NAME, is_temp_file_name, read_lock, remove_file,
-    write_atomic, write_lock,
+    CATEGORIES_FILE_NAME, DeleteMode, IMAGE_EXTENSIONS, IMAGES_DIR_NAME, MAX_IMAGE_BYTES,
+    MAX_IMPORT_BYTES, META_DIR_NAME, NOTES_DIR_NAME, NoteStore, SEEDED_MARKER_FILE_NAME,
+    is_temp_file_name, read_lock, remove_file, write_atomic, write_lock,
 };
 use crate::error::{CoreError, Result};
 use crate::i18n::{Locale, TextKey};
@@ -102,7 +102,9 @@ pub struct FsNoteStore {
     lock: RwLock<()>,
     /// Lowercase names of images written through this instance. They are
     /// never garbage-collected by it, because the note that references a
-    /// just-pasted image may not have been saved yet.
+    /// just-pasted image may not have been saved yet. Updated only while
+    /// `lock` is held (read side), so the image clean-up, which holds the
+    /// write side, sees every image that exists on disk in this set.
     session_images: Mutex<HashSet<String>>,
 }
 
@@ -240,7 +242,8 @@ impl FsNoteStore {
     /// Imports a `.md`, `.markdown` or `.txt` file as a new note in
     /// `category` (`""` for uncategorized). The content is kept verbatim
     /// apart from a UTF-8 byte-order mark. If the content yields no title,
-    /// the file name becomes the title override.
+    /// the file name becomes the title override. Files over
+    /// [`MAX_IMPORT_BYTES`] fail with [`CoreError::TooLarge`].
     pub fn import_markdown_file(&self, path: &Path, category: &str) -> Result<Note> {
         let supported = path.extension().and_then(OsStr::to_str).is_some_and(|ext| {
             IMPORT_EXTENSIONS
@@ -251,7 +254,7 @@ impl FsNoteStore {
             return Err(CoreError::UnsupportedImportFile(path.to_owned()));
         }
         let category = normalize_category(category)?;
-        let bytes = std::fs::read(path).map_err(|e| CoreError::io(path, e))?;
+        let bytes = read_bounded(path, "imported file", MAX_IMPORT_BYTES)?;
         let mut note = Note::new(decode_body(path, bytes)?);
         note.category = category
             .as_ref()
@@ -283,15 +286,20 @@ impl FsNoteStore {
 
     /// Stores image bytes under a fresh name and returns the Markdown-ready
     /// relative path `images/<uuid>.<ext>`. `ext` may have a leading dot and
-    /// any case but must be one of [`IMAGE_EXTENSIONS`].
+    /// any case but must be one of [`IMAGE_EXTENSIONS`]; images over
+    /// [`MAX_IMAGE_BYTES`] fail with [`CoreError::TooLarge`].
     pub fn save_image_bytes(&self, bytes: &[u8], ext: &str) -> Result<String> {
         let ext = normalize_image_extension(ext)?;
         if bytes.is_empty() {
             return Err(CoreError::EmptyImage);
         }
+        check_size("image", bytes.len() as u64, MAX_IMAGE_BYTES)?;
         let file_name = format!("{}.{ext}", Uuid::now_v7());
-        // Protect the image before it exists, so a concurrent clean-up can
-        // never observe it unprotected.
+        // The read lock excludes `clean_unused_images_with` (write lock) for
+        // the whole protect-then-write sequence: the clean-up either finishes
+        // before this image exists, or starts after it is protected. Pastes
+        // still run concurrently with each other and with readers.
+        let _guard = read_lock(&self.lock);
         lock_mutex(&self.session_images).insert(file_name.to_lowercase());
         write_atomic(&self.images_dir().join(&file_name), bytes)?;
         Ok(format!("{IMAGES_DIR_NAME}/{file_name}"))
@@ -354,6 +362,11 @@ impl FsNoteStore {
     /// kept (their note may be unsaved), only files with image extensions
     /// are touched, and an unreadable note aborts the whole run. Callers
     /// should flush pending saves first.
+    ///
+    /// The write lock is held from the reference scan to the last deletion,
+    /// which also blocks [`Self::save_image_bytes`]: an image pasted during
+    /// the run waits for it, so it can never be deleted between being
+    /// written and being protected.
     pub fn clean_unused_images_with(&self, mode: DeleteMode) -> Result<usize> {
         let _guard = write_lock(&self.lock);
         let referenced = self.referenced_images_unlocked()?;
@@ -795,6 +808,41 @@ fn normalize_image_extension(ext: &str) -> Result<&'static str> {
 fn image_extension(file_name: &str) -> Option<&'static str> {
     let ext = Path::new(file_name).extension()?.to_str()?;
     normalize_image_extension(ext).ok()
+}
+
+/// Whether `name` (already percent-decoded) is something Floret may load as
+/// a note image when joined onto the images directory: a single plain file
+/// name — no separators, `..`, drive or stream syntax, control characters or
+/// Windows device names — with one of the [`IMAGE_EXTENSIONS`].
+///
+/// This is the one rule both [`FsNoteStore::resolve_image_path`] and the
+/// preview's image loader apply, so they cannot drift apart.
+pub fn is_safe_image_file_name(name: &str) -> bool {
+    is_plain_file_name(name) && image_extension(name).is_some()
+}
+
+fn check_size(what: &'static str, size: u64, limit: u64) -> Result<()> {
+    if size > limit {
+        Err(CoreError::TooLarge { what, size, limit })
+    } else {
+        Ok(())
+    }
+}
+
+/// Reads at most `limit` bytes of `path`, failing with
+/// [`CoreError::TooLarge`] beyond that. The cap applies to the bytes actually
+/// read, not just the reported size, so files that grow while being read and
+/// endless devices (`/dev/zero`, which reports size 0) are bounded too.
+pub fn read_bounded(path: &Path, what: &'static str, limit: u64) -> Result<Vec<u8>> {
+    let file = std::fs::File::open(path).map_err(|e| CoreError::io(path, e))?;
+    let reported = file.metadata().map_err(|e| CoreError::io(path, e))?.len();
+    check_size(what, reported, limit)?;
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| CoreError::io(path, e))?;
+    check_size(what, bytes.len() as u64, limit)?;
+    Ok(bytes)
 }
 
 /// A single, ordinary file name that is safe to join onto a directory on
@@ -1355,6 +1403,55 @@ mod tests {
     }
 
     #[test]
+    fn import_rejects_oversized_files() {
+        let (dir, store) = store();
+        let huge = dir.path().join("huge.md");
+        std::fs::File::create(&huge)
+            .and_then(|file| file.set_len(MAX_IMPORT_BYTES + 1))
+            .expect("sparse file");
+        assert!(matches!(
+            store.import_markdown_file(&huge, ""),
+            Err(CoreError::TooLarge { size, limit, .. })
+                if size == MAX_IMPORT_BYTES + 1 && limit == MAX_IMPORT_BYTES
+        ));
+        assert!(store.list().expect("list").is_empty());
+    }
+
+    #[test]
+    fn bounded_reads_cap_the_bytes_actually_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("ten.txt");
+        std::fs::write(&path, b"0123456789").expect("write");
+        assert_eq!(
+            read_bounded(&path, "file", 10).expect("fits"),
+            b"0123456789"
+        );
+        assert!(matches!(
+            read_bounded(&path, "file", 4),
+            Err(CoreError::TooLarge {
+                size: 10,
+                limit: 4,
+                ..
+            })
+        ));
+        assert!(
+            read_bounded(&dir.path().join("missing"), "file", 4)
+                .expect_err("missing")
+                .is_not_found()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_reads_stop_on_endless_devices() {
+        // `/dev/zero` reports size 0 and never ends.
+        assert!(matches!(
+            read_bounded(Path::new("/dev/zero"), "file", 1024),
+            Err(CoreError::TooLarge { limit: 1024, .. })
+        ));
+    }
+
+    #[test]
     fn export_writes_pure_markdown() {
         let (dir, store) = store();
         let mut note = note_in("# Export me\r\n\r\nbody", "Work");
@@ -1405,6 +1502,50 @@ mod tests {
             store.save_image_bytes(b"", "png"),
             Err(CoreError::EmptyImage)
         ));
+    }
+
+    #[test]
+    fn save_image_rejects_oversized_images() {
+        let (_dir, store) = store();
+        // `vec!` of zeros is a lazily zeroed allocation, so this stays cheap.
+        let too_big = vec![0u8; usize::try_from(MAX_IMAGE_BYTES + 1).expect("fits usize")];
+        assert!(matches!(
+            store.save_image_bytes(&too_big, "png"),
+            Err(CoreError::TooLarge { limit, .. }) if limit == MAX_IMAGE_BYTES
+        ));
+        assert_eq!(
+            std::fs::read_dir(store.images_dir())
+                .expect("read_dir")
+                .count(),
+            0,
+            "nothing is written"
+        );
+    }
+
+    #[test]
+    fn safe_image_file_names() {
+        for good in ["a.png", "My Cat.JPG", "日本.webp", "x.y.svg", "console.png"] {
+            assert!(is_safe_image_file_name(good), "{good:?}");
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            "a",
+            "a.txt",
+            "a.png.exe",
+            "../a.png",
+            "sub/a.png",
+            "sub\\a.png",
+            "C:a.png",
+            "a.png:stream",
+            "CON.png",
+            "lpt1.gif",
+            "a\u{0}.png",
+            "/etc/passwd",
+        ] {
+            assert!(!is_safe_image_file_name(bad), "{bad:?}");
+        }
     }
 
     #[test]
@@ -1560,6 +1701,57 @@ mod tests {
                 .expect("clean"),
             0
         );
+    }
+
+    #[test]
+    fn clean_up_never_deletes_images_pasted_while_it_runs() {
+        let (_dir, store) = store();
+        let store = Arc::new(store);
+        // Unreferenced leftovers give every clean-up run real work, widening
+        // the window in which a paste could slip between the protection
+        // snapshot and the deletions.
+        for i in 0..40 {
+            std::fs::write(store.images_dir().join(format!("old-{i}.png")), "x").expect("write");
+        }
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cleaner = {
+            let store = Arc::clone(&store);
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut runs = 0;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) || runs == 0 {
+                    store
+                        .clean_unused_images_with(DeleteMode::Permanent)
+                        .expect("clean");
+                    runs += 1;
+                }
+                runs
+            })
+        };
+        let pasters: Vec<_> = (0..4)
+            .map(|_| {
+                let store = Arc::clone(&store);
+                std::thread::spawn(move || {
+                    (0..25)
+                        .map(|_| store.save_image_bytes(b"img", "png").expect("paste"))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let pasted: Vec<String> = pasters
+            .into_iter()
+            .flat_map(|paster| paster.join().expect("join paster"))
+            .collect();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(cleaner.join().expect("join cleaner") > 0);
+
+        for rel in &pasted {
+            assert!(
+                store.resolve_image_path(rel).expect("resolve").exists(),
+                "{rel} was pasted during a clean-up and must survive it"
+            );
+        }
+        assert!(!store.images_dir().join("old-0.png").exists());
     }
 
     #[test]

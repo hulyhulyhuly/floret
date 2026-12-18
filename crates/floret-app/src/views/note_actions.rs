@@ -51,8 +51,17 @@ pub fn import_markdown(window: &mut Window, cx: &mut App) {
     .detach();
 }
 
-/// Picks a destination and writes the note's Markdown there.
+/// Picks a destination and writes the note's Markdown there, including text
+/// still unsaved in any editor (from the menu or the shortcut alike).
 pub fn export_note(id: NoteId, window: &mut Window, cx: &mut App) {
+    let state = FloretAppGlobal::state(cx);
+    // Unsaved text may also rename the note: suggest a file name once the
+    // editors have handled the request (deferred work runs after them).
+    state.update(cx, |state, cx| state.request_flush(cx));
+    window.defer(cx, move |window, cx| pick_export_file(id, window, cx));
+}
+
+fn pick_export_file(id: NoteId, window: &mut Window, cx: &mut App) {
     let state = FloretAppGlobal::state(cx);
     let untitled = tr(cx, TextKey::Untitled);
     let Some(title) = state
@@ -69,7 +78,11 @@ pub fn export_note(id: NoteId, window: &mut Window, cx: &mut App) {
         };
         let path = file.path().to_path_buf();
         cx.update(|cx| {
-            state.update(cx, |state, cx| state.export_markdown_file(id, &path, cx));
+            // Again for text typed while the dialog was open.
+            state.update(cx, |state, cx| state.request_flush(cx));
+            cx.defer(move |cx| {
+                state.update(cx, |state, cx| state.export_markdown_file(id, &path, cx));
+            });
         });
     })
     .detach();

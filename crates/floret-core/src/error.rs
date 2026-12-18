@@ -59,6 +59,21 @@ pub enum CoreError {
 
     #[error("data directory migration failed: {0}")]
     Migration(String),
+
+    /// A file or buffer exceeds the size Floret is willing to load or store,
+    /// e.g. an import of a multi-gigabyte log or a device file such as
+    /// `/dev/zero` that never ends.
+    #[error("{what} is too large ({size} bytes; the limit is {limit} bytes)")]
+    TooLarge {
+        what: &'static str,
+        size: u64,
+        limit: u64,
+    },
+
+    /// The data folder is being copied elsewhere; writes would be lost, so
+    /// they are refused until the move finishes.
+    #[error("the data folder is being moved; try again when the move has finished")]
+    DataDirBusy,
 }
 
 impl CoreError {
@@ -110,6 +125,15 @@ mod tests {
             CoreError::PathTraversal(PathBuf::from("images/../x"))
                 .to_string()
                 .contains("images")
+        );
+        let too_large = CoreError::TooLarge {
+            what: "image",
+            size: 11,
+            limit: 10,
+        }
+        .to_string();
+        assert!(
+            too_large.contains("image") && too_large.contains("11") && too_large.contains("10")
         );
     }
 }

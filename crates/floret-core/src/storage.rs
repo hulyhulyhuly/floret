@@ -23,7 +23,7 @@ use std::sync::RwLock;
 use crate::error::{CoreError, Result};
 use crate::model::{Note, NoteId};
 
-pub use fs_store::FsNoteStore;
+pub use fs_store::{FsNoteStore, is_safe_image_file_name, read_bounded};
 pub use migrate::migrate_data_dir;
 
 /// Directory of note bodies, relative to the data directory.
@@ -39,6 +39,12 @@ pub const CATEGORIES_FILE_NAME: &str = "categories.json";
 pub const SEEDED_MARKER_FILE_NAME: &str = ".seeded";
 /// Image file extensions accepted for storage (lowercase).
 pub const IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "webp", "gif", "svg"];
+/// Largest image Floret stores or previews, in bytes. Far above any real
+/// screenshot or photo, low enough that a stray paste or a hostile
+/// reference cannot exhaust memory.
+pub const MAX_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
+/// Largest Markdown/text file [`FsNoteStore::import_markdown_file`] reads.
+pub const MAX_IMPORT_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Prefix and suffix of the temp files [`write_atomic`] creates; anything
 /// matching both is an in-flight or crashed write, never user data.
@@ -171,7 +177,9 @@ pub(crate) fn write_lock<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_,
 /// new content, never a torn file, even if the process dies mid-write.
 ///
 /// The temp file lives in the destination directory so the final rename never
-/// crosses filesystems.
+/// crosses filesystems. On Unix the directory is synced after the rename, so
+/// the new directory entry (not just the file contents) survives a power
+/// loss; Windows offers no portable way to sync a directory.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = path
         .parent()
@@ -191,7 +199,24 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         .map_err(|e| CoreError::io(tmp.path(), e))?;
     tmp.persist(path)
         .map_err(|e| CoreError::io(path, e.error))?;
+    sync_dir(dir);
     Ok(())
+}
+
+/// Flushes a directory's entries to disk (Unix only; a no-op elsewhere).
+///
+/// Best effort: the data itself is already durable and renamed into place,
+/// and some filesystems (network mounts, FUSE) refuse to sync directories,
+/// so a failure is logged rather than turned into a failed save.
+fn sync_dir(dir: &Path) {
+    #[cfg(unix)]
+    {
+        if let Err(error) = std::fs::File::open(dir).and_then(|handle| handle.sync_all()) {
+            tracing::debug!(dir = %dir.display(), %error, "could not sync directory");
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
 }
 
 /// Removes a file according to `mode`.

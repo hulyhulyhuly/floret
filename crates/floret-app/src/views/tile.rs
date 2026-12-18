@@ -10,8 +10,8 @@
 //!
 //! Lifecycle: geometry is saved shortly after every move or resize and again
 //! when the window closes or the app quits. Closing a tile un-marks it
-//! (`Note::tile_open`); quitting keeps it marked so it reopens at launch
-//! ([`restore_tile_window`]).
+//! (`Note::tile_open`); quitting and hiding the notes keep it marked so it
+//! reopens at launch or when the notes are shown ([`restore_tile_window`]).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -48,10 +48,15 @@ use crate::views::widgets::{
 const GEOMETRY_SAVE_DELAY: Duration = Duration::from_millis(600);
 const TILE_MIN_WIDTH: f32 = 200.;
 const TILE_MIN_HEIGHT: f32 = 120.;
+/// The header's own close button. macOS tiles close with the traffic
+/// lights (the title bar keeps them), so a second close button would only
+/// duplicate the red one.
+const SHOW_CLOSE_BUTTON: bool = !cfg!(target_os = "macos");
 /// Below this width the color dots fold into a menu so the title keeps some
-/// room. macOS reserves space for the traffic lights on the left.
+/// room. macOS reserves space for the traffic lights on the left but has no
+/// close button on the right (see [`SHOW_CLOSE_BUTTON`]).
 const COMPACT_HEADER_WIDTH: f32 = if cfg!(target_os = "macos") {
-    370.
+    346.
 } else {
     300.
 };
@@ -116,6 +121,30 @@ pub fn close_tile_window(note_id: NoteId, cx: &mut App) {
     }
 }
 
+/// Closes every tile but keeps them marked open (`Note::tile_open`), for
+/// "hide notes": each saves its position and inline edits first, and
+/// [`crate::commands::restore_tiles`] brings them back.
+pub fn hide_tile_windows(cx: &mut App) {
+    let state = FloretAppGlobal::state(cx);
+    // Untracked at once, so showing the notes again can reopen them even
+    // before GPUI reports these windows closed.
+    let handles = state.update(cx, |state, _| state.windows.take_tiles());
+    for handle in handles {
+        handle
+            .update(cx, |root, window, cx| {
+                let tile = root
+                    .downcast::<Root>()
+                    .ok()
+                    .and_then(|root| root.read(cx).view().clone().downcast::<TileView>().ok());
+                if let Some(tile) = tile {
+                    tile.update(cx, |tile, cx| tile.save_before_close(window, cx));
+                }
+                window.remove_window();
+            })
+            .ok();
+    }
+}
+
 /// The saved bounds, or the same size centered on the primary display when
 /// the saved spot is on no display any more (a monitor was unplugged): the
 /// header must be reachable to drag the tile.
@@ -174,7 +203,8 @@ pub struct TileView {
     translucent: bool,
     /// The OS window title (taskbar, Alt-Tab), kept equal to the note title.
     window_title: String,
-    source: String,
+    /// The note text `prepared` renders; shared with task-toggle handlers.
+    source: Arc<str>,
     prepared: PreparedMarkdown,
     /// The inline editor while editing in place.
     editor: Option<Entity<NoteEditorPane>>,
@@ -236,7 +266,7 @@ impl TileView {
             applied_layer: None,
             translucent,
             window_title: String::new(),
-            source: String::new(),
+            source: Arc::from(""),
             prepared,
             editor: None,
             pending_geometry: None,
@@ -397,12 +427,17 @@ impl TileView {
     /// The user closed the window: keep its last position and edits, and
     /// stop reopening it at launch.
     fn before_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.on_bounds_changed(window, cx);
-        self.flush_geometry(cx);
-        self.flush_editor(cx);
+        self.save_before_close(window, cx);
         let note_id = self.note_id;
         self.app
             .update(cx, |state, cx| state.set_note_tile_open(note_id, false, cx));
+    }
+
+    /// Writes the window's last position and any inline edits now.
+    fn save_before_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.on_bounds_changed(window, cx);
+        self.flush_geometry(cx);
+        self.flush_editor(cx);
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -417,8 +452,8 @@ impl TileView {
         let Some(note) = state.note(self.note_id) else {
             return;
         };
-        if note.body != self.source {
-            self.source.clone_from(&note.body);
+        if *note.body != *self.source {
+            self.source = Arc::from(note.body.as_str());
             self.prepared = PreparedMarkdown::new(&self.source, state.store().data_dir());
         }
     }
@@ -644,12 +679,14 @@ impl TileView {
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| this.open_in_main(cx))),
                             )
-                            .child(
-                                tool("tile-close", Lucide::Close, tr(cx, TextKey::CloseTile))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.close(window, cx);
-                                    })),
-                            ),
+                            .when(SHOW_CLOSE_BUTTON, |this| {
+                                this.child(
+                                    tool("tile-close", Lucide::Close, tr(cx, TextKey::CloseTile))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.close(window, cx);
+                                        })),
+                                )
+                            }),
                     ),
             )
     }
@@ -669,10 +706,14 @@ impl TileView {
         let font_size = px(f32::from(config.font_size));
         if config.tile_render_markdown {
             let note_id = self.note_id;
+            // The text the clicked checkbox belongs to; see
+            // `AppState::toggle_task_checkbox`.
+            let shown = Arc::clone(&self.source);
             let on_toggle: TaskToggleHandler = Arc::new(move |task_index, _, cx| {
                 let state = FloretAppGlobal::state(cx);
+                let shown = shown.to_string();
                 state.update(cx, |state, cx| {
-                    state.toggle_task_checkbox(note_id, task_index, cx);
+                    state.toggle_task_checkbox(note_id, task_index, shown, cx);
                 });
             });
             self.prepared

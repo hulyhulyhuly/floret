@@ -69,6 +69,10 @@ app_text_catalog! {
     LaunchAtLoginFailed => "Couldn't change Launch at Login: {error}", "無法變更登入時自動啟動：{error}", "无法更改开机自动启动：{error}";
     MigrateDataDone => "Notes now live in {path}", "筆記已移至 {path}", "笔记已移至 {path}";
     MigrateDataFailed => "Couldn't move the data folder: {error}", "無法移動資料目錄：{error}", "无法移动数据文件夹：{error}";
+    MigratingData => "Moving notes to {path}… Changes are saved when the move is done.", "正在將筆記移至 {path}…完成後才會儲存變更。", "正在将笔记移至 {path}…完成后才会保存更改。";
+    OpenDataFolderFailed => "Couldn't open the data folder: {error}", "無法開啟資料目錄：{error}", "无法打开数据文件夹：{error}";
+    ConfigRecovered => "Settings were damaged and have been reset. The old file was kept as {path}", "設定檔已損毀並重設為預設值。舊檔案保留為 {path}", "设置文件已损坏并已重置为默认值。旧文件保留为 {path}";
+    ConfigUnreadable => "Couldn't read settings; using defaults: {error}", "無法讀取設定，改用預設值：{error}", "无法读取设置，改用默认值：{error}";
     CleanImagesFailed => "Couldn't clean images: {error}", "無法清除圖片：{error}", "无法清理图片：{error}";
 
     // Tiles and quick notes.
