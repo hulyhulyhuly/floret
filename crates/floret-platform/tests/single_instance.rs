@@ -17,7 +17,10 @@ use floret_platform::single_instance::{
 const RECEIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn unique_key() -> String {
-    format!("floret-test-{}", uuid::Uuid::now_v7().simple())
+    // Keep short enough to stay well within macOS's 103-byte Unix socket path
+    // limit even under `/var/folders/.../T/`.
+    let hex = uuid::Uuid::now_v7().simple().to_string();
+    format!("ft-{}", &hex[16..])
 }
 
 fn acquire_primary(key: &str) -> (NativeInstanceGuard, Receiver<InstanceMessage>) {

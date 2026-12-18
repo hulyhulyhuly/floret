@@ -385,7 +385,16 @@ mod sys {
         }
         let temp = std::env::temp_dir();
         let uid = effective_uid(&temp)?;
-        let dir = temp.join(format!("floret-{uid}"));
+        // macOS gives every user a private 0700 `$TMPDIR` (`/var/folders/.../T`).
+        // Reusing it directly avoids spending 11 bytes of the 103-byte `sun_path`
+        // budget on a redundant `floret-<uid>` subdirectory.
+        let temp_clean = temp.components().as_path();
+        if let Ok(meta) = fs::symlink_metadata(temp_clean)
+            && super::is_private_dir(meta.file_type().is_dir(), meta.uid(), meta.mode(), uid)
+        {
+            return Ok(temp_clean.to_path_buf());
+        }
+        let dir = temp_clean.join(format!("floret-{uid}"));
         match fs::DirBuilder::new().mode(0o700).create(&dir) {
             Ok(()) => {}
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
