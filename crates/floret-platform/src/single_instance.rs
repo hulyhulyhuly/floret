@@ -408,21 +408,37 @@ mod sys {
     /// (std has no `geteuid`, and this crate links no libc bindings).
     /// `create_new` never follows or reuses a planted file.
     fn effective_uid(temp: &Path) -> Result<u32> {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.subsec_nanos());
-        let probe = temp.join(format!(".floret-uid-{}-{nanos}", std::process::id()));
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&probe)?;
-        let uid = file.metadata().map(|meta| meta.uid());
-        drop(file);
-        if let Err(err) = fs::remove_file(&probe) {
-            tracing::debug!(%err, path = %probe.display(), "could not remove uid probe");
+        static PROBE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let pid = std::process::id();
+        for _ in 0..32 {
+            let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.subsec_nanos());
+            let probe = temp.join(format!(".floret-uid-{pid}-{seq}-{nanos}"));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&probe)
+            {
+                Ok(file) => {
+                    let uid = file.metadata().map(|meta| meta.uid());
+                    drop(file);
+                    if let Err(err) = fs::remove_file(&probe) {
+                        tracing::debug!(%err, path = %probe.display(), "could not remove uid probe");
+                    }
+                    return Ok(uid?);
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err.into()),
+            }
         }
-        Ok(uid?)
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not allocate a unique uid probe file",
+        )
+        .into())
     }
 
     impl fmt::Display for Endpoint {

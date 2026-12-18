@@ -1092,7 +1092,7 @@ mod tests {
     /// state code closes windows only through `close_windows_after_update`.
     #[test]
     fn state_code_closes_windows_only_after_the_update() {
-        let source = include_str!("state.rs");
+        let source = include_str!("state.rs").replace("\r\n", "\n");
         let needle = concat!(".remove", "_window()");
         let helper_start = source
             .find("fn close_windows_after_update(")
