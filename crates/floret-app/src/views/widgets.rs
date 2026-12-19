@@ -4,6 +4,7 @@ use std::rc::Rc;
 
 use chrono::{DateTime, Local, Utc};
 use floret_core::i18n::TextKey;
+use floret_core::markdown::TaskProgress;
 use floret_core::model::NoteColor;
 use floret_core::storage::IMAGE_EXTENSIONS;
 use gpui_kit::component::notification::Notification;
@@ -16,7 +17,7 @@ use gpui_kit::{
 
 use crate::assets::Lucide;
 use crate::text::{AppText, tr, tr_app, tr_app_fmt};
-use crate::theme::{blossom_heart, blossom_petal, note_palette_for, ui_rems};
+use crate::theme::{NotePalette, blossom_heart, blossom_petal, note_palette_for, ui_rems};
 use crate::views::TITLE_BAR_HEIGHT_AT_100;
 
 /// gpui-component's `TitleBar`, its height following the UI scale like the
@@ -140,6 +141,63 @@ pub(crate) fn blossom_badge() -> impl IntoElement {
         .bg(blossom_heart())
         .text_color(blossom_petal())
         .child(Icon::new(Lucide::Flower2).small())
+}
+
+/// A compact, scaled pill showing GFM task completion (e.g. `3/5`).
+///
+/// Uses a quiet tint while tasks remain and an accented check pill once every
+/// task is done (`progress.is_complete()`). `on_note_paper` adapts colors for
+/// a tinted tile header versus the main window's neutral sidebar.
+pub(crate) fn task_progress_badge(
+    progress: TaskProgress,
+    palette: &NotePalette,
+    on_note_paper: bool,
+    cx: &App,
+) -> Div {
+    let theme = cx.theme();
+    let complete = progress.is_complete();
+    let (bg, fg, border) = match (on_note_paper, complete) {
+        (true, true) => (
+            palette.accent.opacity(0.18),
+            palette.accent,
+            palette.accent.opacity(0.45),
+        ),
+        (true, false) => (
+            palette.surface_bg.opacity(0.7),
+            palette.foreground.opacity(0.8),
+            palette.border,
+        ),
+        (false, true) => (
+            theme.success.opacity(0.14),
+            theme.success,
+            theme.success.opacity(0.35),
+        ),
+        (false, false) => (theme.secondary, theme.muted_foreground, theme.border),
+    };
+    let icon = if complete {
+        Lucide::Check
+    } else {
+        Lucide::ListTodo
+    };
+
+    h_flex()
+        .flex_none()
+        .items_center()
+        .gap(ui_rems(3.))
+        .px(ui_rems(5.))
+        .py(ui_rems(1.))
+        .rounded_full()
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .text_color(fg)
+        .text_xs()
+        .font_weight(gpui_kit::FontWeight::MEDIUM)
+        .child(Icon::new(icon).size(ui_rems(11.)))
+        .child(SharedString::from(format!(
+            "{}/{}",
+            progress.done, progress.total
+        )))
 }
 
 /// "Just now", "5 min ago", "Yesterday" or a local date.

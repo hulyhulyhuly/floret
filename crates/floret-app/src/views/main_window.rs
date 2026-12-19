@@ -10,6 +10,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use floret_core::config::ThemePreference;
 use floret_core::i18n::TextKey;
+use floret_core::markdown::TaskProgress;
 use floret_core::model::{Note, NoteId, ViewMode};
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -43,8 +44,8 @@ use crate::views::editor::{NoteEditorEvent, NoteEditorPane, SaveStatus};
 use crate::views::note_actions;
 use crate::views::preview::{MarkdownPreviewPane, PreviewEvent};
 use crate::views::widgets::{
-    blossom_badge, color_dot, color_swatches, empty_state, relative_time, row_excerpt, title_bar,
-    title_bar_controls,
+    blossom_badge, color_dot, color_swatches, empty_state, relative_time, row_excerpt,
+    task_progress_badge, title_bar, title_bar_controls,
 };
 use crate::views::{centered_window_options, open_in_slot};
 
@@ -75,12 +76,13 @@ pub fn open_or_focus_main_window(cx: &mut App) {
     });
 }
 
-/// Title and excerpt of a sidebar row, recomputed only when the note changes
-/// (both parse Markdown).
+/// Title, excerpt and task progress of a sidebar row, recomputed only when
+/// the note changes (all three parse Markdown).
 struct RowText {
     updated_at: DateTime<Utc>,
     title: SharedString,
     excerpt: SharedString,
+    task_progress: TaskProgress,
 }
 
 struct Toast {
@@ -1013,6 +1015,7 @@ impl MainWindow {
                     updated_at: DateTime::<Utc>::MIN_UTC,
                     title: SharedString::default(),
                     excerpt: SharedString::default(),
+                    task_progress: TaskProgress::default(),
                 });
                 if text.updated_at != note.updated_at || text.title.is_empty() {
                     text.updated_at = note.updated_at;
@@ -1022,7 +1025,9 @@ impl MainWindow {
                     let excerpt = note.excerpt(EXCERPT_CHARS + title.chars().count());
                     text.excerpt = row_excerpt(&excerpt, &title).into();
                     text.title = title.into();
+                    text.task_progress = note.task_progress();
                 }
+                let progress = text.task_progress;
                 let id = note.id;
                 let is_active = active == Some(id);
                 let palette = note_palette_for(note.color, cx);
@@ -1066,6 +1071,11 @@ impl MainWindow {
                                             .font_medium()
                                             .child(text.title.clone()),
                                     )
+                                    .when(progress.has_tasks(), |this| {
+                                        this.child(task_progress_badge(
+                                            progress, &palette, false, cx,
+                                        ))
+                                    })
                                     .when(note.pinned, |this| {
                                         this.child(
                                             Icon::new(Lucide::Pin)
@@ -1076,6 +1086,7 @@ impl MainWindow {
                                     .when(tiles.contains(&id) || note.tile_open, |this| {
                                         this.child(
                                             div()
+                                                .flex_none()
                                                 .px_1()
                                                 .rounded(ui_rems(4.))
                                                 .text_xs()

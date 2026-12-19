@@ -85,6 +85,8 @@ app_text_catalog! {
     TileOpacityChanged => "Tile opacity: {percent}%", "磁貼不透明度：{percent}%", "磁贴不透明度：{percent}%";
     TileMarkdownOn => "Tiles now render Markdown", "磁貼現在會轉譯 Markdown", "磁贴现在会渲染 Markdown";
     TileMarkdownOff => "Tiles now show the Markdown source", "磁貼現在顯示 Markdown 原始碼", "磁贴现在显示 Markdown 源码";
+    RollUpTile => "Roll Up", "收起磁貼", "收起磁贴";
+    ExpandTile => "Expand", "展開磁貼", "展开磁贴";
 
     // In-app keyboard shortcuts (cheat sheet rows and groups).
     CommandPalette => "Command Palette", "命令面板", "命令面板";
@@ -114,6 +116,7 @@ app_text_catalog! {
     CloseWindow => "Close Window", "關閉視窗", "关闭窗口";
     NoteColorSeries => "Note Color (Yellow, Green, Blue, Pink, Purple, Gray)", "筆記顏色（黃、綠、藍、粉紅、紫、灰）", "笔记颜色（黄、绿、蓝、粉、紫、灰）";
     ToggleEditing => "Start or Finish Editing", "開始或完成編輯", "开始或完成编辑";
+    ToggleTileShade => "Roll Up / Expand", "收起／展開磁貼", "收起/展开磁贴";
     IncreaseOpacity => "Increase Opacity", "提高不透明度", "提高不透明度";
     DecreaseOpacity => "Decrease Opacity", "降低不透明度", "降低不透明度";
     ShortcutGroupApp => "Application", "應用程式", "应用程序";

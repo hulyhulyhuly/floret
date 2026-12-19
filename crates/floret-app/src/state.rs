@@ -509,6 +509,15 @@ impl AppState {
         self.apply(result, cx);
     }
 
+    /// Rolls a note's desktop tile up to its header bar, or expands it again.
+    pub fn set_note_shaded(&mut self, id: NoteId, shaded: bool, cx: &mut Context<Self>) {
+        if self.note(id).is_none() {
+            return;
+        }
+        let result = self.library.set_shaded(id, shaded);
+        self.apply(result, cx);
+    }
+
     /// Moves the note's tile to `layer` (floating above other windows,
     /// pinned to the desktop, or normal); see [`TileLayer`].
     pub fn set_note_layer(&mut self, id: NoteId, layer: TileLayer, cx: &mut Context<Self>) {

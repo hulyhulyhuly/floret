@@ -193,6 +193,10 @@ impl NoteLibrary {
         self.modify(id, |note| replace(&mut note.tile_open, open))
     }
 
+    pub fn set_shaded(&mut self, id: NoteId, shaded: bool) -> Result<bool> {
+        self.modify(id, |note| replace(&mut note.shaded, shaded))
+    }
+
     /// Sets the note's presentation kind and always-on-top flag together,
     /// so a layer change is one write.
     pub fn set_layer(&mut self, id: NoteId, kind: NoteKind, on_top: bool) -> Result<bool> {
@@ -436,6 +440,7 @@ mod tests {
         assert!(busy(library.set_category(note.id, "Home").map(drop)));
         assert!(busy(library.toggle_pinned(note.id).map(drop)));
         assert!(busy(library.set_tile_open(note.id, true).map(drop)));
+        assert!(busy(library.set_shaded(note.id, true).map(drop)));
         assert!(busy(
             library.set_layer(note.id, NoteKind::Tile, false).map(drop)
         ));
@@ -513,6 +518,7 @@ mod tests {
         assert_eq!(library.notes()[0].id, a.id, "pinned notes come first");
         assert!(library.set_color(a.id, NoteColor::Green).expect("color"));
         assert!(library.set_tile_open(a.id, true).expect("tile"));
+        assert!(library.set_shaded(a.id, true).expect("shade"));
         assert_eq!(library.note(a.id).expect("a").updated_at, stamp);
         assert!(library.toggle_pinned(a.id).expect("unpin"));
         assert_eq!(library.notes()[0].id, b.id);
@@ -781,6 +787,11 @@ mod tests {
             height: 180.0,
         };
         assert!(library.set_tile_open(note.id, true).expect("open"));
+        assert!(library.set_shaded(note.id, true).expect("shade"));
+        assert!(
+            !library.set_shaded(note.id, true).expect("unchanged"),
+            "an unchanged shade flag is not a write"
+        );
         assert!(
             library
                 .update_geometry(note.id, geometry)
@@ -801,6 +812,7 @@ mod tests {
         let disk = reloaded(&library);
         let stored = disk.note(note.id).expect("note");
         assert!(stored.tile_open);
+        assert!(stored.shaded);
         assert_eq!(stored.geometry, geometry);
         assert_eq!(stored.kind, NoteKind::Tile);
         assert!(!stored.always_on_top);

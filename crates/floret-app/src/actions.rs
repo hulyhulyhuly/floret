@@ -85,6 +85,8 @@ gpui_kit::actions!(
         ToggleEditInPlace,
         /// Finish editing a tile in place; passes the key on otherwise.
         StopEditing,
+        /// Roll a desktop tile up to its header bar, or expand it again.
+        ToggleTileShade,
         ToggleAlwaysOnTop,
         TogglePinToDesktop,
         IncreaseTileOpacity,
@@ -349,6 +351,7 @@ shortcut_table! {
     TileToggleEdit => Shortcut::new(Scope::Tile, Local(AppText::ToggleEditing), &["secondary-e"], unit::<ToggleEditInPlace>),
     TileStopEditing => Shortcut::new(Scope::Tile, Local(AppText::DoneEditing), &["escape"], unit::<StopEditing>),
     TileOpenMain => Shortcut::new(Scope::Tile, Local(AppText::OpenInMainWindow), &["secondary-enter"], unit::<OpenInMainWindow>),
+    TileShade => Shortcut::new(Scope::Tile, Local(AppText::ToggleTileShade), &["secondary-shift-s"], unit::<ToggleTileShade>),
     TileOnTop => Shortcut::new(Scope::Tile, Core(TextKey::AlwaysOnTop), &["secondary-shift-p"], unit::<ToggleAlwaysOnTop>),
     TileDesktop => Shortcut::new(Scope::Tile, Local(AppText::PinToDesktop), &["secondary-shift-d"], unit::<TogglePinToDesktop>),
     TileMoreOpaque => Shortcut::new(Scope::Tile, Local(AppText::IncreaseOpacity), &["secondary-alt-="], unit::<IncreaseTileOpacity>),

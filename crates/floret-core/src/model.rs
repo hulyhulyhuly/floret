@@ -355,6 +355,11 @@ pub struct Note {
     /// restored on the next launch.
     #[serde(default)]
     pub tile_open: bool,
+    /// Whether the note's desktop tile is rolled up to its header bar.
+    /// `geometry` then keeps the unshaded height, which rolling the tile
+    /// down restores; see [`Note::geometry_from_window`].
+    #[serde(default)]
+    pub shaded: bool,
     /// Explicit title. Blank values are ignored in favor of the title derived
     /// from the body; see [`Note::display_title`].
     #[serde(default)]
@@ -376,6 +381,7 @@ impl Note {
             category: String::new(),
             pinned: false,
             tile_open: false,
+            shaded: false,
             title_override: None,
             created_at: now,
             updated_at: now,
@@ -408,6 +414,26 @@ impl Note {
     /// See [`crate::markdown::excerpt`].
     pub fn excerpt(&self, max_chars: usize) -> String {
         crate::markdown::excerpt(&self.body, max_chars)
+    }
+
+    /// See [`crate::markdown::task_progress`].
+    pub fn task_progress(&self) -> crate::markdown::TaskProgress {
+        crate::markdown::task_progress(&self.body)
+    }
+
+    /// The geometry to store for this note's tile while its window has the
+    /// bounds `window`. A shaded tile's window is only its header bar, so
+    /// the stored height, the one rolling the tile down restores, is kept;
+    /// position and width always follow the window.
+    pub fn geometry_from_window(&self, window: NoteGeometry) -> NoteGeometry {
+        if self.shaded {
+            NoteGeometry {
+                height: self.geometry.height,
+                ..window
+            }
+        } else {
+            window
+        }
     }
 
     pub fn is_uncategorized(&self) -> bool {
@@ -605,6 +631,7 @@ mod tests {
         let json = serde_json::to_value(&note).expect("serialize");
         assert_eq!(json["kind"], "sticky");
         assert_eq!(json["color"], "yellow");
+        assert_eq!(json["shaded"], false);
 
         let mut minimal = json;
         let obj = minimal.as_object_mut().expect("object");
@@ -616,12 +643,17 @@ mod tests {
             "category",
             "pinned",
             "tile_open",
+            "shaded",
             "title_override",
         ] {
             obj.remove(key);
         }
         let back: Note = serde_json::from_value(minimal).expect("deserialize");
         assert_eq!(back, note);
+        assert!(
+            !back.shaded,
+            "notes saved before roll-up existed are unshaded"
+        );
     }
 
     #[test]
@@ -630,10 +662,55 @@ mod tests {
         note.category = "Work".into();
         note.pinned = true;
         note.tile_open = true;
+        note.shaded = true;
         note.title_override = Some("Custom".into());
         let json = serde_json::to_string(&note).expect("serialize");
         let back: Note = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(back, note);
+    }
+
+    #[test]
+    fn shaded_tiles_keep_their_unshaded_height() {
+        let mut note = Note::new("x");
+        note.geometry = NoteGeometry {
+            x: 10.0,
+            y: 20.0,
+            width: 300.0,
+            height: 240.0,
+        };
+        let header_bar = NoteGeometry {
+            x: 50.0,
+            y: -60.0,
+            width: 320.0,
+            height: 36.0,
+        };
+        assert_eq!(
+            note.geometry_from_window(header_bar),
+            header_bar,
+            "an unshaded tile stores its window as it is"
+        );
+
+        note.shaded = true;
+        assert_eq!(
+            note.geometry_from_window(header_bar),
+            NoteGeometry {
+                x: 50.0,
+                y: -60.0,
+                width: 320.0,
+                height: 240.0,
+            },
+            "moving or widening a shaded tile keeps the height it rolls down to"
+        );
+    }
+
+    #[test]
+    fn task_progress_delegates_to_markdown() {
+        let note = Note::new("- [x] done\n- [ ] open\n- [X] also done\n");
+        assert_eq!(
+            note.task_progress(),
+            crate::markdown::TaskProgress { done: 2, total: 3 }
+        );
+        assert_eq!(Note::new("no tasks").task_progress().total, 0);
     }
 
     #[test]

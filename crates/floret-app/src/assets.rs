@@ -115,6 +115,8 @@ mod tests {
             // Component icons Floret relies on through the fallback.
             Lucide::Close,
             Lucide::Check,
+            Lucide::ChevronUp,
+            Lucide::ChevronDown,
             Lucide::FolderOpen,
             Lucide::HardDrive,
             Lucide::Info,

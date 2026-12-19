@@ -140,6 +140,51 @@ pub fn list_tasks(source: &str) -> Vec<TaskItem> {
         .collect()
 }
 
+/// How many GFM task list items a note has, and how many of them are
+/// checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct TaskProgress {
+    pub done: usize,
+    pub total: usize,
+}
+
+impl TaskProgress {
+    /// Whether the note has tasks at all; notes without any show no
+    /// progress.
+    pub const fn has_tasks(self) -> bool {
+        self.total > 0
+    }
+
+    /// Whether the note has tasks and every one of them is checked.
+    pub const fn is_complete(self) -> bool {
+        self.has_tasks() && self.done == self.total
+    }
+}
+
+/// Counts the GFM task list items (`- [ ]`, `- [x]`, `- [X]`) of a note,
+/// with the rules of [`toggle_task_checkbox`] and the renderer: items inside
+/// code blocks, HTML or front matter are not tasks, while items nested in
+/// blockquotes or other lists are.
+pub fn task_progress(source: &str) -> TaskProgress {
+    fn walk(node: &Node, progress: &mut TaskProgress) {
+        if let Node::ListItem(item) = node
+            && let Some(checked) = item.checked
+        {
+            progress.total += 1;
+            progress.done += usize::from(checked);
+        }
+        for child in node.children().into_iter().flatten() {
+            walk(child, progress);
+        }
+    }
+
+    let mut progress = TaskProgress::default();
+    if let Some(root) = parse(source) {
+        walk(&root, &mut progress);
+    }
+    progress
+}
+
 /// Local image paths (`images/<file>`) referenced by a note, in document
 /// order without duplicates.
 ///
@@ -719,6 +764,93 @@ mod tests {
     fn no_tasks_in_plain_documents() {
         assert!(list_tasks("").is_empty());
         assert!(list_tasks("- plain\n- [link](x)\n\n[ ] not in a list").is_empty());
+    }
+
+    // ----- task_progress -----
+
+    fn progress(done: usize, total: usize) -> TaskProgress {
+        TaskProgress { done, total }
+    }
+
+    #[test]
+    fn task_progress_counts_checked_items_in_every_case() {
+        let src = "- [ ] a\n- [x] b\n* [X] c\n+ [ ] d\n1. [x] e\n2) [ ] f\n";
+        assert_eq!(task_progress(src), progress(3, 6));
+        assert_eq!(
+            task_progress("標題\r\n\r\n- [x] 買牛奶 🥛\r\n- [ ] done\r\n"),
+            progress(1, 2),
+            "CRLF and Unicode"
+        );
+    }
+
+    #[test]
+    fn task_progress_counts_nested_and_quoted_tasks() {
+        let src = concat!(
+            "- [x] parent\n",
+            "  - [ ] child\n",
+            "    1. [X] grandchild\n",
+            "  - plain child\n",
+            "> - [ ] quoted\n",
+            "> > * [x] deep\n",
+        );
+        assert_eq!(task_progress(src), progress(3, 5));
+    }
+
+    #[test]
+    fn task_progress_skips_code_html_and_front_matter() {
+        let src = concat!(
+            "---\nitems:\n- [x] yaml\n---\n\n",
+            "```\n- [ ] fenced\n- [x] fenced\n```\n\n",
+            "~~~md\n- [ ] tilde\n~~~\n\n",
+            "    - [ ] indented code\n\n",
+            "<div>\n- [x] html\n</div>\n\n",
+            "`- [ ] inline code`\n\n",
+            "- [x] real one\n",
+            "- [ ] real two\n",
+        );
+        assert_eq!(task_progress(src), progress(1, 2));
+        let toml = "+++\ntodo = \"- [ ] toml\"\n+++\n\n- [x] real\n";
+        assert_eq!(task_progress(toml), progress(1, 1));
+    }
+
+    #[test]
+    fn task_progress_is_empty_without_tasks() {
+        for src in [
+            "",
+            "   \n\n",
+            "# Title\n\nJust text.",
+            "- plain item\n- [link](x)\n",
+            "[ ] not in a list",
+            "-[ ] no space",
+            "```\n- [x] only in code\n```",
+        ] {
+            let found = task_progress(src);
+            assert_eq!(found, TaskProgress::default(), "{src:?}");
+            assert!(!found.has_tasks());
+            assert!(!found.is_complete(), "no tasks is not \"all done\"");
+        }
+    }
+
+    #[test]
+    fn task_progress_reports_completion() {
+        assert!(task_progress("- [x] a\n- [X] b\n").is_complete());
+        assert!(!task_progress("- [x] a\n- [ ] b\n").is_complete());
+        assert!(task_progress("- [ ] a\n").has_tasks());
+    }
+
+    #[test]
+    fn task_progress_agrees_with_toggle_indices() {
+        // Every counted task can be toggled, and toggling moves `done` by one.
+        let src = "---\na: 1\n---\n\n```\n- [ ] code\n```\n\n- [ ] a\n  - [x] b\n> - [ ] c\n";
+        let before = task_progress(src);
+        assert_eq!(before, progress(1, 3));
+        assert!(toggle_task_checkbox(src, before.total).is_none());
+        for index in 0..before.total {
+            let toggled = toggle_task_checkbox(src, index).expect("countable task");
+            let after = task_progress(&toggled);
+            assert_eq!(after.total, before.total);
+            assert_eq!(after.done.abs_diff(before.done), 1, "task {index}");
+        }
     }
 
     // ----- extract_local_images -----

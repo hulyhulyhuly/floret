@@ -55,6 +55,7 @@ struct NoteMeta {
     category: String,
     pinned: bool,
     tile_open: bool,
+    shaded: bool,
     title_override: Option<String>,
     created_at: Option<DateTime<Utc>>,
     updated_at: Option<DateTime<Utc>>,
@@ -72,6 +73,7 @@ impl NoteMeta {
             category: category.to_owned(),
             pinned: note.pinned,
             tile_open: note.tile_open,
+            shaded: note.shaded,
             title_override: note.title_override.clone(),
             created_at: Some(note.created_at),
             updated_at: Some(note.updated_at),
@@ -630,6 +632,7 @@ impl FsNoteStore {
             category: category.map(CategoryName::into_string).unwrap_or_default(),
             pinned: meta.pinned,
             tile_open: meta.tile_open,
+            shaded: meta.shaded,
             title_override: meta.title_override,
             created_at: meta.created_at.unwrap_or(times.created),
             updated_at: meta.updated_at.unwrap_or(times.modified),
@@ -1265,6 +1268,7 @@ mod tests {
         note.category = "Work".into();
         note.pinned = true;
         note.tile_open = true;
+        note.shaded = true;
         note.title_override = Some("Custom".into());
         store.save(&note).expect("save");
 
@@ -1299,6 +1303,7 @@ mod tests {
             "category",
             "pinned",
             "tile_open",
+            "shaded",
             "title_override",
             "created_at",
             "updated_at",
@@ -1390,6 +1395,39 @@ mod tests {
         );
         // A self-healed note can always be saved back.
         store.save(&loaded_foreign).expect("save healed note");
+    }
+
+    #[test]
+    fn shaded_flag_is_backward_compatible_and_persists() {
+        let (_dir, store) = store();
+        let mut note = Note::new("- [ ] rolled up");
+        note.geometry = NoteGeometry {
+            x: 5.0,
+            y: 6.0,
+            width: 300.0,
+            height: 260.0,
+        };
+        store.save(&note).expect("save");
+
+        // A sidecar written before tiles could roll up.
+        let path = store.meta_path(note.id);
+        let mut legacy: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("json");
+        assert_eq!(
+            legacy.as_object_mut().expect("object").remove("shaded"),
+            Some(serde_json::Value::Bool(false))
+        );
+        std::fs::write(&path, serde_json::to_vec(&legacy).expect("json")).expect("write");
+        assert_eq!(store.load(note.id).expect("legacy loads"), note);
+
+        // Rolled up: the flag and the unshaded height survive a restart.
+        note.shaded = true;
+        store.save(&note).expect("save shaded");
+        let reopened = FsNoteStore::open(store.data_dir()).expect("reopen");
+        let loaded = reopened.load(note.id).expect("load");
+        assert!(loaded.shaded);
+        assert_eq!(loaded.geometry.height, 260.0);
+        assert_eq!(loaded, note);
     }
 
     #[test]
