@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use floret_core::config::{AppConfig, ZoomStep, ui_scale_percent};
 use floret_core::i18n::Locale;
 use floret_core::model::{CategoryName, Note, NoteColor, NoteGeometry, NoteId, NoteKind, ViewMode};
-use floret_core::storage::{AppDirs, DeleteMode, FsNoteStore};
+use floret_core::storage::{AppDirs, DeleteMode, FsNoteStore, WriterHold};
 use floret_core::{CoreError, Result};
 use floret_platform::window_ext::{WindowCapabilities, WindowLayer};
 use gpui_kit::{
@@ -294,6 +294,10 @@ pub struct AppState {
     /// Where the data folder is being copied in the background; the library
     /// is read-only meanwhile (see [`Self::start_data_dir_migration`]).
     migration: Option<PathBuf>,
+    /// Shared cross-process lock held on the source data folder while copying
+    /// it elsewhere, keeping other processes (`floret-cli`) from writing into
+    /// the folder being left behind.
+    migration_hold: Option<WriterHold>,
     /// Warnings from startup (e.g. a damaged settings file) for the main
     /// window to show once it exists.
     startup_notices: Vec<SharedString>,
@@ -317,6 +321,7 @@ impl AppState {
             category_filter: CategoryFilter::All,
             visible_note_ids: Vec::new(),
             migration: None,
+            migration_hold: None,
             startup_notices: Vec::new(),
             windows: WindowRegistry::default(),
         };
@@ -550,7 +555,7 @@ impl AppState {
         cx.defer(move |cx| {
             this.update(cx, |state, cx| {
                 if state.note(id).is_some_and(|note| note.body == shown_body) {
-                    let result = state.library.toggle_task(id, task_index);
+                    let result = state.library.toggle_task(id, task_index, &shown_body);
                     state.apply(result, cx);
                 } else {
                     tracing::debug!(%id, task_index, "note changed before the task toggle; click dropped");
@@ -821,7 +826,19 @@ impl AppState {
         if self.is_migrating() {
             return;
         }
+        // Take the shared cross-process hold on the main thread before
+        // spawning the copy: concurrent writers wait (then fail with busy),
+        // and `abandon_migration` can release it synchronously on quit before
+        // editors flush their final saves.
+        let hold = match self.store().hold_off_writers() {
+            Ok(hold) => hold,
+            Err(error) => {
+                self.toast_error(AppText::MigrateDataFailed, &error, cx);
+                return;
+            }
+        };
         self.migration = Some(target.clone());
+        self.migration_hold = Some(hold);
         self.library.set_read_only(true);
         cx.notify();
         let source = self.store().data_dir().to_path_buf();
@@ -841,18 +858,29 @@ impl AppState {
         if self.migration.take().is_none() {
             return; // Abandoned while quitting.
         }
+        let hold = self.migration_hold.take();
         self.library.set_read_only(false);
         match result {
             Ok(target) => {
                 let mut config = self.config.clone();
                 config.data_dir_override = Some(target.clone());
                 if self.save_config(&config, cx) {
+                    if let Some(hold) = hold
+                        && let Err(error) = hold.mark_moved(&target)
+                    {
+                        tracing::warn!(%error, "could not mark the old data folder as moved");
+                    }
                     let path = target.display();
                     let message = self.text_fmt(AppText::MigrateDataDone, &[("path", &path)]);
                     self.toast(message, false, cx);
+                } else {
+                    drop(hold);
                 }
             }
-            Err(error) => self.toast_error(AppText::MigrateDataFailed, &error, cx),
+            Err(error) => {
+                drop(hold);
+                self.toast_error(AppText::MigrateDataFailed, &error, cx);
+            }
         }
         // Edits refused during the copy are still in their editors.
         self.request_flush(cx);
@@ -870,8 +898,71 @@ impl AppState {
                 target = %target.display(),
                 "quitting while the data folder was being moved; the move is abandoned"
             );
+            // Release the shared cross-process hold first so editors' final
+            // exclusive saves are never blocked by it.
+            self.migration_hold = None;
             self.library.set_read_only(false);
         }
+    }
+
+    // ----- Changes made by other processes -------------------------------
+
+    /// Re-reads every note and category after another process (e.g.
+    /// `floret-cli`) changed the data folder, and brings windows in line:
+    ///
+    /// - tiles of deleted notes close, and so do tiles whose note another
+    ///   process marked closed (`tile_open` went from true to false); they
+    ///   close without writing `tile_open` back, and save their edits and
+    ///   position as any closing tile does;
+    /// - notes another process marked open (`tile_open` went from false to
+    ///   true) get their tiles through [`AppEvent::RequestOpenTile`];
+    /// - a deleted active note gives way to the first visible note, and a
+    ///   filter on a deleted category falls back to all notes.
+    ///
+    /// Open editors keep unsaved text (see `NoteEditorPane::sync_body`).
+    /// Returns `false`, changing nothing, while the data folder is being
+    /// moved (the library is about to be replaced) or when reading failed.
+    pub fn reload_from_disk(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.is_migrating() {
+            tracing::warn!("ignoring a reload request while the data folder is being moved");
+            return false;
+        }
+        let was_open: HashSet<NoteId> = self
+            .notes()
+            .iter()
+            .filter(|note| note.tile_open)
+            .map(|note| note.id)
+            .collect();
+        if let Err(error) = self.library.reload() {
+            self.toast_error(AppText::ActionFailed, &error, cx);
+            return false;
+        }
+        let changes = TileChanges::between(
+            &was_open,
+            self.library.notes(),
+            self.windows.tile_windows.keys().copied(),
+        );
+        let closing = changes
+            .close
+            .iter()
+            .filter_map(|id| self.windows.take_tile(*id))
+            .collect();
+        close_windows_after_update(closing, cx);
+
+        // Replaced below in one step, so views see a single selection change.
+        let lost_active = self
+            .active_note_id
+            .take_if(|id| self.library.note(*id).is_none())
+            .is_some();
+        self.notes_changed(cx);
+        if lost_active {
+            self.active_note_id = self.visible_note_ids.first().copied();
+            cx.emit(AppEvent::ActiveNoteChanged(self.active_note_id));
+        }
+        for id in changes.open {
+            cx.emit(AppEvent::RequestOpenTile(id));
+        }
+        true
     }
 
     // ----- Startup notices -----------------------------------------------
@@ -968,10 +1059,16 @@ impl AppState {
         }
     }
 
-    /// `Some(value)` on success; toasts the error otherwise.
+    /// `Some(value)` on success; refreshes from disk if a note disappeared
+    /// elsewhere, and toasts other errors.
     fn report<T>(&mut self, result: Result<T>, cx: &mut Context<Self>) -> Option<T> {
         match result {
             Ok(value) => Some(value),
+            Err(CoreError::NoteNotFound(id)) => {
+                tracing::info!(%id, "note disappeared on disk; reloading library");
+                self.reload_from_disk(cx);
+                None
+            }
             Err(error) => {
                 self.toast_error(AppText::ActionFailed, &error, cx);
                 None
@@ -1011,6 +1108,51 @@ fn supported_locale(tags: &[String]) -> Locale {
     tags.iter()
         .find_map(|tag| Locale::from_tag(tag))
         .unwrap_or_default()
+}
+
+/// The tiles to close and open after the notes were re-read from disk; see
+/// [`AppState::reload_from_disk`].
+#[derive(Debug, Default, PartialEq, Eq)]
+struct TileChanges {
+    /// Shown tiles whose note was deleted or marked closed elsewhere.
+    close: Vec<NoteId>,
+    /// Notes marked open elsewhere that have no tile yet, in sidebar order.
+    open: Vec<NoteId>,
+}
+
+impl TileChanges {
+    /// `was_open`: notes marked open before the reload; `notes`: the notes
+    /// now; `shown`: notes with a tracked tile window.
+    ///
+    /// Only *changes* of the flag count, so tiles hidden with "hide notes"
+    /// (still marked open, but closed) stay hidden, and a tile shown while
+    /// its flag failed to save stays shown.
+    fn between(
+        was_open: &HashSet<NoteId>,
+        notes: &[Note],
+        shown: impl IntoIterator<Item = NoteId>,
+    ) -> Self {
+        let now: HashMap<NoteId, bool> =
+            notes.iter().map(|note| (note.id, note.tile_open)).collect();
+        let shown: HashSet<NoteId> = shown.into_iter().collect();
+        let mut close: Vec<NoteId> = shown
+            .iter()
+            .copied()
+            .filter(|id| match now.get(id) {
+                None => true,
+                Some(&open) => !open && was_open.contains(id),
+            })
+            .collect();
+        close.sort_unstable();
+        let open = notes
+            .iter()
+            .filter(|note| {
+                note.tile_open && !was_open.contains(&note.id) && !shown.contains(&note.id)
+            })
+            .map(|note| note.id)
+            .collect();
+        Self { close, open }
+    }
 }
 
 /// Closes `windows` once the current update is over.
@@ -1101,6 +1243,52 @@ mod tests {
         assert_eq!(registry.forget(FakeWindow(2).id()), None);
         assert_eq!(registry.forget(FakeWindow(3).id()), Some(WindowSlot::Main));
         assert!(registry.is_empty());
+    }
+
+    fn note_marked_open(open: bool) -> Note {
+        let mut note = Note::new("body");
+        note.tile_open = open;
+        note
+    }
+
+    #[test]
+    fn reloads_close_tiles_of_deleted_or_closed_notes_only() {
+        let kept = note_marked_open(true);
+        let closed_elsewhere = note_marked_open(false);
+        let deleted = NoteId::new();
+        // Marked closed before the reload too, e.g. its flag failed to save.
+        let never_marked = note_marked_open(false);
+        let was_open = HashSet::from([kept.id, closed_elsewhere.id, deleted]);
+        let notes = [kept.clone(), closed_elsewhere.clone(), never_marked.clone()];
+
+        let changes = TileChanges::between(
+            &was_open,
+            &notes,
+            [kept.id, closed_elsewhere.id, deleted, never_marked.id],
+        );
+        let mut expected = vec![closed_elsewhere.id, deleted];
+        expected.sort_unstable();
+        assert_eq!(changes.close, expected);
+        assert!(changes.open.is_empty());
+    }
+
+    #[test]
+    fn reloads_open_tiles_only_for_notes_newly_marked_open() {
+        let newly_open = note_marked_open(true);
+        let already_shown = note_marked_open(true);
+        // Hidden with "hide notes": still marked open, but has no window.
+        let hidden = note_marked_open(true);
+        let closed = note_marked_open(false);
+        let was_open = HashSet::from([hidden.id]);
+        let notes = [newly_open.clone(), already_shown.clone(), hidden, closed];
+
+        let changes = TileChanges::between(&was_open, &notes, [already_shown.id]);
+        assert_eq!(changes.open, vec![newly_open.id]);
+        assert!(changes.close.is_empty());
+        assert_eq!(
+            TileChanges::between(&HashSet::new(), &[], []),
+            TileChanges::default()
+        );
     }
 
     /// P0 regression guard. Removing a window runs the window-closed

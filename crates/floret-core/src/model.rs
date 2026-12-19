@@ -26,6 +26,114 @@ impl NoteId {
     pub const fn as_uuid(&self) -> &Uuid {
         &self.0
     }
+
+    /// The first `len` digits of the id's lowercase, hyphen-free hex form
+    /// (all 32 if `len` is larger): an abbreviation in the style of Git's
+    /// short hashes, which [`resolve_note_id`] accepts back. See
+    /// [`unique_prefix_len`] for a length that keeps a list unambiguous.
+    pub fn short(&self, len: usize) -> String {
+        let mut hex = self.0.simple().to_string();
+        hex.truncate(len);
+        hex
+    }
+}
+
+/// Fewest hex digits [`resolve_note_id`] accepts as an id prefix.
+pub const NOTE_ID_PREFIX_MIN_LEN: usize = 4;
+
+/// Why [`resolve_note_id`] found no single note.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum NoteIdLookupError {
+    /// Neither a UUID nor a prefix of at least [`NOTE_ID_PREFIX_MIN_LEN`]
+    /// hex digits.
+    #[error("{0:?} is not a note id or a prefix of at least 4 hex digits")]
+    Invalid(String),
+    #[error("no note matches {0:?}")]
+    NotFound(String),
+    /// Several notes share the prefix; `candidates` is sorted.
+    #[error("{query:?} matches {} notes; give more of the id", candidates.len())]
+    Ambiguous {
+        query: String,
+        candidates: Vec<NoteId>,
+    },
+}
+
+/// Resolves `query` to one of `ids` (e.g. every note of a library).
+///
+/// `query` is, ignoring case and surrounding whitespace, either a full UUID
+/// in any form `uuid` parses, or a prefix of at least
+/// [`NOTE_ID_PREFIX_MIN_LEN`] hex digits of the canonical hyphenated form
+/// (`0193a4b2-c3`) or of the hyphen-free form (`0193a4b2c3`). A full UUID
+/// must be one of `ids`; a prefix must match exactly one of them.
+///
+/// Note ids are UUIDv7, whose leading digits encode the creation time, so
+/// notes created close together share long prefixes: abbreviate with
+/// [`unique_prefix_len`] rather than a fixed length.
+pub fn resolve_note_id(
+    query: &str,
+    ids: impl IntoIterator<Item = NoteId>,
+) -> Result<NoteId, NoteIdLookupError> {
+    let query = query.trim();
+    if let Ok(uuid) = Uuid::parse_str(query) {
+        let wanted = NoteId(uuid);
+        return ids
+            .into_iter()
+            .any(|id| id == wanted)
+            .then_some(wanted)
+            .ok_or_else(|| NoteIdLookupError::NotFound(query.to_owned()));
+    }
+
+    let needle = query.to_ascii_lowercase();
+    let hex_digits = needle.chars().filter(char::is_ascii_hexdigit).count();
+    let well_formed = needle.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+        && hex_digits >= NOTE_ID_PREFIX_MIN_LEN;
+    if !well_formed {
+        return Err(NoteIdLookupError::Invalid(query.to_owned()));
+    }
+    let hyphenated = needle.contains('-');
+    let mut candidates: Vec<NoteId> = ids
+        .into_iter()
+        .filter(|id| {
+            let mut buffer = Uuid::encode_buffer();
+            let text = if hyphenated {
+                id.0.hyphenated().encode_lower(&mut buffer)
+            } else {
+                id.0.simple().encode_lower(&mut buffer)
+            };
+            text.starts_with(&needle)
+        })
+        .collect();
+    candidates.sort_unstable();
+    candidates.dedup();
+    match candidates.as_slice() {
+        [] => Err(NoteIdLookupError::NotFound(query.to_owned())),
+        [only] => Ok(*only),
+        _ => Err(NoteIdLookupError::Ambiguous {
+            query: query.to_owned(),
+            candidates,
+        }),
+    }
+}
+
+/// The shortest [`NoteId::short`] length that tells every id in `ids` apart,
+/// and at least `min_len` (and [`NOTE_ID_PREFIX_MIN_LEN`]); at most 32.
+pub fn unique_prefix_len(ids: &[NoteId], min_len: usize) -> usize {
+    let mut hex: Vec<String> = ids.iter().map(|id| id.short(32)).collect();
+    hex.sort_unstable();
+    hex.dedup();
+    let longest_shared = hex
+        .windows(2)
+        .map(|pair| {
+            pair[0]
+                .bytes()
+                .zip(pair[1].bytes())
+                .take_while(|(a, b)| a == b)
+                .count()
+        })
+        .max()
+        .unwrap_or(0);
+    let floor = min_len.clamp(NOTE_ID_PREFIX_MIN_LEN, 32);
+    (longest_shared + 1).clamp(floor, 32)
 }
 
 impl Default for NoteId {
@@ -383,6 +491,105 @@ mod tests {
         let parsed: NoteId = id.to_string().parse().expect("valid uuid");
         assert_eq!(id, parsed);
         assert!("not-a-uuid".parse::<NoteId>().is_err());
+    }
+
+    fn id(text: &str) -> NoteId {
+        text.parse().expect("valid uuid")
+    }
+
+    #[test]
+    fn resolve_note_id_accepts_full_ids_in_any_form() {
+        let a = id("0193a4b2-c3d4-7e5f-8a6b-1c2d3e4f5a6b");
+        let ids = [a, id("0193a4b2-c3d4-7e5f-8a6b-000000000000")];
+        for query in [
+            "0193a4b2-c3d4-7e5f-8a6b-1c2d3e4f5a6b",
+            " 0193A4B2-C3D4-7E5F-8A6B-1C2D3E4F5A6B\n",
+            "0193a4b2c3d47e5f8a6b1c2d3e4f5a6b",
+            "{0193a4b2-c3d4-7e5f-8a6b-1c2d3e4f5a6b}",
+            "urn:uuid:0193a4b2-c3d4-7e5f-8a6b-1c2d3e4f5a6b",
+        ] {
+            assert_eq!(resolve_note_id(query, ids), Ok(a), "{query:?}");
+        }
+        let unknown = "0193a4b2-c3d4-7e5f-8a6b-ffffffffffff";
+        assert_eq!(
+            resolve_note_id(unknown, ids),
+            Err(NoteIdLookupError::NotFound(unknown.to_owned()))
+        );
+    }
+
+    #[test]
+    fn resolve_note_id_matches_unique_prefixes() {
+        let a = id("0193a4b2-c3d4-7e5f-8a6b-1c2d3e4f5a6b");
+        let b = id("0193a4b2-c3d5-7000-8000-000000000000");
+        let c = id("0193ffff-0000-7000-8000-000000000000");
+        let ids = [a, b, c];
+        assert_eq!(resolve_note_id("0193ff", ids), Ok(c));
+        assert_eq!(resolve_note_id("0193A4B2C3D4", ids), Ok(a), "hyphen-free");
+        assert_eq!(resolve_note_id("0193a4b2-c3d5", ids), Ok(b), "hyphenated");
+        assert_eq!(
+            resolve_note_id("0193a4b2c3d", ids),
+            Err(NoteIdLookupError::Ambiguous {
+                query: "0193a4b2c3d".to_owned(),
+                candidates: vec![a, b],
+            })
+        );
+        assert_eq!(
+            resolve_note_id("0193", ids),
+            Err(NoteIdLookupError::Ambiguous {
+                query: "0193".to_owned(),
+                candidates: vec![a, b, c],
+            })
+        );
+        assert_eq!(
+            resolve_note_id("abcd", ids),
+            Err(NoteIdLookupError::NotFound("abcd".to_owned()))
+        );
+        // A hyphen where the canonical form has none matches nothing.
+        assert!(matches!(
+            resolve_note_id("0193-a4b2", ids),
+            Err(NoteIdLookupError::NotFound(_))
+        ));
+        // Listing an id twice does not make it ambiguous.
+        assert_eq!(resolve_note_id("0193ff", [c, c]), Ok(c));
+    }
+
+    #[test]
+    fn resolve_note_id_rejects_malformed_queries() {
+        let ids = [NoteId::new()];
+        for bad in [
+            "",
+            "   ",
+            "019",
+            "01-9",
+            "xyz12345",
+            "0193a4b2 c3",
+            "../0193",
+        ] {
+            assert_eq!(
+                resolve_note_id(bad, ids),
+                Err(NoteIdLookupError::Invalid(bad.trim().to_owned())),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unique_prefixes_tell_every_id_apart() {
+        let a = id("0193a4b2-c3d4-7e5f-8a6b-1c2d3e4f5a6b");
+        let b = id("0193a4b2-c3d5-7000-8000-000000000000");
+        let c = id("0193ffff-0000-7000-8000-000000000000");
+        assert_eq!(unique_prefix_len(&[a, b, c], 0), 12);
+        assert_eq!(unique_prefix_len(&[a, c], 0), NOTE_ID_PREFIX_MIN_LEN + 1);
+        assert_eq!(unique_prefix_len(&[a, c], 8), 8, "never below the minimum");
+        assert_eq!(unique_prefix_len(&[], 8), 8);
+        assert_eq!(unique_prefix_len(&[a, a], 0), NOTE_ID_PREFIX_MIN_LEN);
+        assert_eq!(unique_prefix_len(&[a], 99), 32, "never above 32");
+        let len = unique_prefix_len(&[a, b, c], 0);
+        for id in [a, b, c] {
+            assert_eq!(resolve_note_id(&id.short(len), [a, b, c]), Ok(id));
+        }
+        assert_eq!(a.short(8), "0193a4b2");
+        assert_eq!(a.short(99), "0193a4b2c3d47e5f8a6b1c2d3e4f5a6b");
     }
 
     #[test]

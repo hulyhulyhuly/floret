@@ -159,7 +159,7 @@ impl NoteLibrary {
             if note.title_override == title {
                 return false;
             }
-            note.title_override = title;
+            note.title_override.clone_from(&title);
             note.touch();
             true
         })
@@ -173,7 +173,7 @@ impl NoteLibrary {
     /// not an edit, so `updated_at` is kept.
     pub fn set_category(&mut self, id: NoteId, category: &str) -> Result<bool> {
         let category = normalized_category(category)?;
-        let changed = self.modify(id, |note| replace(&mut note.category, category))?;
+        let changed = self.modify(id, |note| replace(&mut note.category, category.clone()))?;
         if changed {
             self.refresh_categories()?;
         }
@@ -208,20 +208,23 @@ impl NoteLibrary {
         self.modify(id, |note| replace(&mut note.geometry, geometry))
     }
 
-    /// Toggles the `task_index`-th task checkbox; see
+    /// Toggles the `task_index`-th task checkbox when the note on disk still
+    /// matches `shown_body`; see
     /// [`floret_core::markdown::toggle_task_checkbox`]. `Ok(false)` if the
-    /// note has no such task.
-    pub fn toggle_task(&mut self, id: NoteId, task_index: usize) -> Result<bool> {
-        self.modify(
-            id,
-            |note| match floret_core::markdown::toggle_task_checkbox(&note.body, task_index) {
+    /// note changed elsewhere or has no such task.
+    pub fn toggle_task(&mut self, id: NoteId, task_index: usize, shown_body: &str) -> Result<bool> {
+        self.modify(id, |note| {
+            if note.body != shown_body {
+                return false;
+            }
+            match floret_core::markdown::toggle_task_checkbox(&note.body, task_index) {
                 Some(body) => {
                     note.set_body(body);
                     true
                 }
                 None => false,
-            },
-        )
+            }
+        })
     }
 
     pub fn delete_note(&mut self, id: NoteId, mode: DeleteMode) -> Result<()> {
@@ -297,24 +300,43 @@ impl NoteLibrary {
         self.note(id).ok_or(CoreError::NoteNotFound(id))
     }
 
-    /// Applies `change` to a copy of the note; if it reports a change, the
-    /// copy is persisted and only then replaces the cached note. A change
-    /// that changes nothing succeeds even while read-only.
-    fn modify(&mut self, id: NoteId, change: impl FnOnce(&mut Note) -> bool) -> Result<bool> {
+    /// Applies `change` to the note *as stored on disk*, under the store's
+    /// exclusive lock ([`FsNoteStore::update_note`]), then caches the result.
+    ///
+    /// The cache may be stale: another process may have changed or deleted the
+    /// note since the last reload. Saving the cached copy would revert those
+    /// changes or resurrect the note; applying the field-level `change` to the
+    /// stored note keeps them. `change` first runs on the cached copy so a
+    /// no-op never touches the disk (and succeeds while read-only). It must
+    /// not call back into the store: the store lock is not reentrant.
+    fn modify(&mut self, id: NoteId, change: impl Fn(&mut Note) -> bool) -> Result<bool> {
         let index = self
             .notes
             .iter()
             .position(|note| note.id == id)
             .ok_or(CoreError::NoteNotFound(id))?;
-        let mut note = self.notes[index].clone();
-        if !change(&mut note) {
+        let mut preview = self.notes[index].clone();
+        if !change(&mut preview) {
             return Ok(false);
         }
         self.ensure_writable()?;
-        self.store.save(&note)?;
-        self.notes.remove(index);
-        self.insert_sorted(note);
-        Ok(true)
+        match self
+            .store
+            .update_note(id, |stored| Ok::<_, CoreError>(change(stored)))
+        {
+            Ok((stored, written)) => {
+                let changed = written || stored != self.notes[index];
+                self.notes.remove(index);
+                self.insert_sorted(stored);
+                Ok(changed)
+            }
+            Err(CoreError::NoteNotFound(id)) => {
+                // Deleted elsewhere since the last reload: never resurrect it.
+                self.notes.remove(index);
+                Err(CoreError::NoteNotFound(id))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn insert_sorted(&mut self, note: Note) {
@@ -417,7 +439,9 @@ mod tests {
         assert!(busy(
             library.set_layer(note.id, NoteKind::Tile, false).map(drop)
         ));
-        assert!(busy(library.toggle_task(note.id, 0).map(drop)));
+        assert!(busy(
+            library.toggle_task(note.id, 0, "- [ ] task").map(drop)
+        ));
         assert!(busy(library.delete_note(note.id, DeleteMode::Permanent)));
         assert!(busy(library.create_category("New").map(drop)));
         assert!(busy(library.rename_category("Work", "Job").map(drop)));
@@ -524,13 +548,110 @@ mod tests {
         let note = library
             .create_note("- [ ] one\n- [x] two\n", "", NoteColor::Yellow)
             .expect("create");
-        assert!(library.toggle_task(note.id, 0).expect("toggle"));
-        assert!(library.toggle_task(note.id, 1).expect("toggle"));
+        assert!(
+            library
+                .toggle_task(note.id, 0, "- [ ] one\n- [x] two\n")
+                .expect("toggle")
+        );
+        assert!(
+            library
+                .toggle_task(note.id, 1, "- [x] one\n- [x] two\n")
+                .expect("toggle")
+        );
         assert_eq!(
             library.note(note.id).expect("note").body,
             "- [x] one\n- [ ] two\n"
         );
-        assert!(!library.toggle_task(note.id, 7).expect("no such task"));
+        assert!(
+            !library
+                .toggle_task(note.id, 7, "- [x] one\n- [ ] two\n")
+                .expect("no such task")
+        );
+    }
+
+    #[test]
+    fn metadata_changes_merge_onto_edits_made_elsewhere() {
+        let (_dir, mut library) = library();
+        let note = library
+            .create_note("# Before", "", NoteColor::Yellow)
+            .expect("create");
+
+        // Another process (e.g. `floret-cli`) edits the body on disk.
+        let other_store = FsNoteStore::open(library.store().data_dir()).expect("open other");
+        other_store
+            .update_note::<CoreError>(note.id, |stored| {
+                stored.set_body("# Updated by CLI");
+                Ok(true)
+            })
+            .expect("cli edit");
+
+        // The GUI still has a stale cache and updates only geometry.
+        let moved = NoteGeometry {
+            x: 120.0,
+            y: 80.0,
+            width: 320.0,
+            height: 240.0,
+        };
+        assert!(library.update_geometry(note.id, moved).expect("geometry"));
+
+        let cached = library.note(note.id).expect("cached");
+        assert_eq!(cached.body, "# Updated by CLI");
+        assert_eq!(cached.geometry, moved);
+
+        let disk = other_store.load(note.id).expect("disk");
+        assert_eq!(disk.body, "# Updated by CLI");
+        assert_eq!(disk.geometry, moved);
+    }
+
+    #[test]
+    fn a_note_deleted_elsewhere_is_not_resurrected() {
+        let (_dir, mut library) = library();
+        let note = library
+            .create_note("# Ephemeral", "", NoteColor::Yellow)
+            .expect("create");
+
+        let other_store = FsNoteStore::open(library.store().data_dir()).expect("open other");
+        other_store
+            .delete(note.id, DeleteMode::Permanent)
+            .expect("cli delete");
+
+        assert!(matches!(
+            library.set_color(note.id, NoteColor::Blue),
+            Err(CoreError::NoteNotFound(id)) if id == note.id
+        ));
+        assert!(library.note(note.id).is_none(), "removed from stale cache");
+        assert!(
+            !other_store.note_path(note.id).exists(),
+            "never resurrected on disk"
+        );
+    }
+
+    #[test]
+    fn task_toggle_refuses_a_body_changed_elsewhere() {
+        let (_dir, mut library) = library();
+        let initial = "- [ ] first\n- [ ] second\n";
+        let note = library
+            .create_note(initial, "", NoteColor::Yellow)
+            .expect("create");
+
+        let other_store = FsNoteStore::open(library.store().data_dir()).expect("open other");
+        other_store
+            .update_note::<CoreError>(note.id, |stored| {
+                stored.set_body("- [ ] inserted\n- [ ] first\n- [ ] second\n");
+                Ok(true)
+            })
+            .expect("cli edit");
+
+        // The task index was for `initial`, not the inserted list on disk:
+        // the toggle must not flip the wrong checkbox, and the cache catches up.
+        assert!(
+            library
+                .toggle_task(note.id, 0, initial)
+                .expect("stale click returns updated cache state")
+        );
+        let expected = "- [ ] inserted\n- [ ] first\n- [ ] second\n";
+        assert_eq!(other_store.load(note.id).expect("disk").body, expected);
+        assert_eq!(library.note(note.id).expect("cache").body, expected);
     }
 
     #[test]

@@ -7,7 +7,7 @@
 mod format;
 
 use markdown::ParseOptions;
-use markdown::mdast::Node;
+use markdown::mdast::{ListItem, Node};
 
 pub use format::{FormatAction, apply_format};
 
@@ -79,9 +79,12 @@ pub fn word_count(source: &str) -> usize {
 /// `None` if there are not that many task items.
 pub fn toggle_task_checkbox(source: &str, task_index: usize) -> Option<String> {
     let root = parse(source)?;
-    let mut items = Vec::new();
-    collect_task_item_offsets(&root, &mut items);
-    let item_start = *items.get(task_index)?;
+    let item_start = task_items(&root)
+        .get(task_index)?
+        .position
+        .as_ref()?
+        .start
+        .offset;
     let check = find_task_check(source.as_bytes(), item_start)?;
 
     let replacement = match source.as_bytes()[check] {
@@ -93,6 +96,48 @@ pub fn toggle_task_checkbox(source: &str, task_index: usize) -> Option<String> {
     out.push_str(replacement);
     out.push_str(&source[check + 1..]);
     Some(out)
+}
+
+/// A GFM task list item, as [`list_tasks`] reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskItem {
+    /// Position in document order: the `task_index` that
+    /// [`toggle_task_checkbox`] (and the preview's checkboxes) use.
+    pub index: usize,
+    pub checked: bool,
+    /// The item's own visible text with whitespace collapsed; nested lists
+    /// are left out (their tasks are items of their own).
+    pub text: String,
+}
+
+/// Every GFM task list item in document order, numbered exactly as
+/// [`toggle_task_checkbox`] and the renderer number them (the same parser
+/// and traversal), so `index` can be passed straight back to it.
+pub fn list_tasks(source: &str) -> Vec<TaskItem> {
+    let Some(root) = parse(source) else {
+        return Vec::new();
+    };
+    task_items(&root)
+        .into_iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let own_text: Vec<String> = item
+                .children
+                .iter()
+                .filter(|child| !matches!(child, Node::List(_)))
+                .flat_map(leaf_block_texts)
+                .collect();
+            TaskItem {
+                index,
+                checked: item.checked == Some(true),
+                text: own_text
+                    .join(" ")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            }
+        })
+        .collect()
 }
 
 /// Local image paths (`images/<file>`) referenced by a note, in document
@@ -248,17 +293,25 @@ fn is_word_separator(c: char) -> bool {
     }
 }
 
-/// Byte offsets where GFM task list items start, in document order.
-fn collect_task_item_offsets(node: &Node, out: &mut Vec<usize>) {
-    if let Node::ListItem(item) = node
-        && item.checked.is_some()
-        && let Some(position) = &item.position
-    {
-        out.push(position.start.offset);
+/// GFM task list items in document order: the one numbering shared by
+/// [`toggle_task_checkbox`] and [`list_tasks`]. Like the renderer, it
+/// descends into blockquotes and nested lists but never into code, HTML or
+/// front matter (the parser yields no list items there).
+fn task_items(root: &Node) -> Vec<&ListItem> {
+    fn walk<'a>(node: &'a Node, out: &mut Vec<&'a ListItem>) {
+        if let Node::ListItem(item) = node
+            && item.checked.is_some()
+        {
+            out.push(item);
+        }
+        for child in node.children().into_iter().flatten() {
+            walk(child, out);
+        }
     }
-    for child in node.children().into_iter().flatten() {
-        collect_task_item_offsets(child, out);
-    }
+
+    let mut items = Vec::new();
+    walk(root, &mut items);
+    items
 }
 
 /// Finds the byte inside `[ ]` / `[x]` of the task item starting at `start`:
@@ -611,6 +664,61 @@ mod tests {
         assert_eq!(toggle_task_checkbox("[ ] not in a list", 0), None);
         assert_eq!(toggle_task_checkbox("-[ ] no space", 0), None);
         assert_eq!(toggle_task_checkbox("`- [ ] inline code`", 0), None);
+    }
+
+    // ----- list_tasks -----
+
+    fn task(index: usize, checked: bool, text: &str) -> TaskItem {
+        TaskItem {
+            index,
+            checked,
+            text: text.to_owned(),
+        }
+    }
+
+    #[test]
+    fn lists_tasks_in_document_order_with_their_own_text() {
+        let src = "# Plan\n\n- [ ] call `mom`\n- [x] **buy** milk\n  - [X] nested child\n  - plain\n> - [ ] quoted [link](https://x.y)\n\n1. [ ] numbered\n   second line\n";
+        assert_eq!(
+            list_tasks(src),
+            vec![
+                task(0, false, "call mom"),
+                task(1, true, "buy milk"),
+                task(2, true, "nested child"),
+                task(3, false, "quoted link"),
+                task(4, false, "numbered second line"),
+            ]
+        );
+    }
+
+    #[test]
+    fn listed_indices_are_the_ones_toggle_uses() {
+        let src = "---\nitems:\n- [ ] yaml\n---\n\n```\n- [ ] fenced\n```\n\n<div>\n- [ ] html\n</div>\n\n- [ ] parent\n  - [ ] child\n> > * [x] deep\r\n- [ ] 買牛奶 🥛\n";
+        let tasks = list_tasks(src);
+        assert_eq!(
+            tasks
+                .iter()
+                .map(|task| task.text.as_str())
+                .collect::<Vec<_>>(),
+            ["parent", "child", "deep", "買牛奶 🥛"],
+            "code, HTML and front matter hold no tasks"
+        );
+        for task in &tasks {
+            let toggled = toggle_task_checkbox(src, task.index).expect("toggle");
+            let after = list_tasks(&toggled);
+            assert_eq!(after.len(), tasks.len());
+            for other in &after {
+                let expected = tasks[other.index].checked != (other.index == task.index);
+                assert_eq!(other.checked, expected, "toggling {} only", task.index);
+            }
+        }
+        assert_eq!(toggle_task_checkbox(src, tasks.len()), None);
+    }
+
+    #[test]
+    fn no_tasks_in_plain_documents() {
+        assert!(list_tasks("").is_empty());
+        assert!(list_tasks("- plain\n- [link](x)\n\n[ ] not in a list").is_empty());
     }
 
     // ----- extract_local_images -----

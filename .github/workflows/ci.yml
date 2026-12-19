@@ -88,5 +88,5 @@ jobs:
         if: runner.os == 'Linux'
         run: rm -rf target/debug
 
-      - name: Build release binary
-        run: cargo build --release --locked -p floret-app --bin floret
+      - name: Build release binaries
+        run: cargo build --release --locked -p floret-app --bin floret -p floret-cli --bin floret-cli

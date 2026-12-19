@@ -15,6 +15,11 @@
 //! Both election primitives are released by the kernel when a process dies,
 //! so a crashed primary never leaves a stale "already running" state behind.
 //!
+//! Other tools (`floret-cli`) reach a running primary with
+//! [`notify_running_primary`], which only connects to the transport and
+//! never touches the election, so it can neither become nor block the
+//! primary, and it returns at once when nothing listens.
+//!
 //! Wire format: one compact JSON [`InstanceMessage`] per line (serde_json
 //! never emits raw newlines); a connection may carry several lines. The
 //! primary bounds every connection in size and time, so a misbehaving peer
@@ -34,11 +39,17 @@ pub enum InstanceRole {
     Secondary,
 }
 
-/// Intent forwarded from a secondary launch to the primary instance.
+/// Intent forwarded to the primary instance: by a secondary launch of the
+/// GUI, or by another tool (`floret-cli`) through
+/// [`notify_running_primary`].
 ///
 /// The serialized names are a wire format between possibly different Floret
 /// versions (an update can start while the old primary still runs), so they
-/// are pinned by a test and must only ever be extended.
+/// are pinned by a test and must only ever be extended. An older primary
+/// logs and skips a message it does not know.
+///
+/// Note ids travel as plain strings: this crate does not depend on
+/// `floret-core`, and the receiver validates them anyway.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InstanceMessage {
@@ -47,6 +58,14 @@ pub enum InstanceMessage {
     NewNote,
     /// Open (import) a Markdown file, e.g. from "Open with Floret".
     OpenFile(std::path::PathBuf),
+    /// Another process changed notes or categories on disk: re-read them.
+    Reload,
+    /// Re-read the notes, then open (or focus) the desktop tile of this note.
+    OpenTile(String),
+    /// Close the desktop tile of this note, then re-read the notes.
+    CloseTile(String),
+    /// Re-read the notes, select this one and show the main window.
+    FocusNote(String),
 }
 
 /// IPC transport used to detect and reach the primary instance.
@@ -164,10 +183,58 @@ impl NativeInstanceGuard {
             return Err(PlatformError::NotSecondary);
         }
         let frame = encode_frame(message)?;
-        sys::send(&self.endpoint, &frame, timeout)?;
+        // The election says a primary exists; it may still be setting up its
+        // listener, so wait for it.
+        sys::send(&self.endpoint, &frame, timeout, Listener::WaitForIt)?;
         tracing::debug!(?message, "forwarded message to primary instance");
         Ok(())
     }
+}
+
+/// Sends `message` to the running primary instance for `app_id` (see
+/// [`instance_key`]), if there is one, *without* taking part in the
+/// election: no mutex or `flock` is touched, so a tool such as `floret-cli`
+/// can never become (or block) the primary.
+///
+/// Returns `Ok(false)` right away when nothing listens (no primary is
+/// running), `Ok(true)` once the message was handed over. Delivery is not
+/// processing: an older primary skips messages it does not know.
+pub fn notify_running_primary(app_id: &str, message: &InstanceMessage) -> Result<bool> {
+    notify_running_primary_with_key(
+        &instance_key(app_id, &current_user()),
+        message,
+        DEFAULT_NOTIFY_TIMEOUT,
+    )
+}
+
+/// [`notify_running_primary`] with an explicit key (e.g. a unique one so
+/// tests run in isolation) and a timeout for a busy primary.
+pub fn notify_running_primary_with_key(
+    key: &str,
+    message: &InstanceMessage,
+    timeout: Duration,
+) -> Result<bool> {
+    validate_key(key)?;
+    let frame = encode_frame(message)?;
+    let endpoint = sys::Endpoint::new(key)?;
+    let delivered = sys::send(&endpoint, &frame, timeout, Listener::GiveUpIfAbsent)?;
+    if delivered {
+        tracing::debug!(?message, "notified the running primary instance");
+    } else {
+        tracing::debug!(endpoint = %endpoint, "no primary instance is listening");
+    }
+    Ok(delivered)
+}
+
+/// What a sender does when no listener exists at the endpoint yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Listener {
+    /// A primary was elected and is about to listen: retry until the
+    /// timeout (a secondary launch).
+    WaitForIt,
+    /// Nobody may be running at all: report it at once (non-electing
+    /// notification).
+    GiveUpIfAbsent,
 }
 
 impl InstanceGuard for NativeInstanceGuard {
@@ -326,8 +393,8 @@ mod sys {
     use std::time::{Duration, Instant};
 
     use super::{
-        CONNECT_RETRY_INTERVAL, CONNECTION_DEADLINE, InstanceMessage, MAX_CONNECTION_BYTES,
-        dispatch, timed_out,
+        CONNECT_RETRY_INTERVAL, CONNECTION_DEADLINE, InstanceMessage, Listener,
+        MAX_CONNECTION_BYTES, dispatch, timed_out,
     };
     use crate::{PlatformError, Result};
 
@@ -643,11 +710,28 @@ mod sys {
         bytes
     }
 
-    pub(super) fn send(endpoint: &Endpoint, frame: &[u8], timeout: Duration) -> Result<()> {
+    /// Connects and writes `frame`. `Ok(false)` only with
+    /// [`Listener::GiveUpIfAbsent`] when no socket accepts connections.
+    pub(super) fn send(
+        endpoint: &Endpoint,
+        frame: &[u8],
+        timeout: Duration,
+        listener: Listener,
+    ) -> Result<bool> {
         let deadline = Instant::now() + timeout;
         let mut stream = loop {
             match UnixStream::connect(&endpoint.socket_path) {
                 Ok(stream) => break stream,
+                // No socket file, or a stale one left by a crashed primary.
+                Err(err)
+                    if listener == Listener::GiveUpIfAbsent
+                        && matches!(
+                            err.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                        ) =>
+                {
+                    return Ok(false);
+                }
                 // The primary holds the lock but has not bound its socket yet
                 // (or is shutting down): retry until the deadline.
                 Err(err)
@@ -676,7 +760,7 @@ mod sys {
         stream.set_write_timeout(Some(remaining))?;
         stream.write_all(frame)?;
         stream.flush()?;
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -719,8 +803,8 @@ mod sys {
     };
 
     use super::{
-        CONNECT_RETRY_INTERVAL, CONNECTION_DEADLINE, InstanceMessage, MAX_CONNECTION_BYTES,
-        dispatch, timed_out,
+        CONNECT_RETRY_INTERVAL, CONNECTION_DEADLINE, InstanceMessage, Listener,
+        MAX_CONNECTION_BYTES, dispatch, timed_out,
     };
     use crate::Result;
     use crate::win32::to_wide;
@@ -1077,11 +1161,16 @@ mod sys {
         Ok(Some(bytes))
     }
 
+    /// Opens the client end of the pipe. `Ok(None)` only with
+    /// [`Listener::GiveUpIfAbsent`] when no pipe of that name exists. A busy
+    /// pipe (the primary is serving another client, or between two clients)
+    /// is always waited for: it proves a primary is running.
     fn connect_client(
         name: &[u16],
         deadline: Instant,
         timeout: Duration,
-    ) -> io::Result<OwnedHandle> {
+        listener: Listener,
+    ) -> io::Result<Option<OwnedHandle>> {
         loop {
             // SECURITY_IDENTIFICATION: should a squatter ever own the pipe, it
             // may identify but never impersonate this process.
@@ -1101,9 +1190,12 @@ mod sys {
             };
             if raw != INVALID_HANDLE_VALUE {
                 // SAFETY: freshly opened, valid handle owned by us.
-                return Ok(unsafe { OwnedHandle::from_raw_handle(raw) });
+                return Ok(Some(unsafe { OwnedHandle::from_raw_handle(raw) }));
             }
             let err = io::Error::last_os_error();
+            if listener == Listener::GiveUpIfAbsent && raw_os_error_is(&err, ERROR_FILE_NOT_FOUND) {
+                return Ok(None);
+            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(timed_out(
@@ -1126,9 +1218,18 @@ mod sys {
         }
     }
 
-    pub(super) fn send(endpoint: &Endpoint, frame: &[u8], timeout: Duration) -> Result<()> {
+    /// Connects and writes `frame`. `Ok(false)` only with
+    /// [`Listener::GiveUpIfAbsent`] when no primary's pipe exists.
+    pub(super) fn send(
+        endpoint: &Endpoint,
+        frame: &[u8],
+        timeout: Duration,
+        listener: Listener,
+    ) -> Result<bool> {
         let deadline = Instant::now() + timeout;
-        let pipe = connect_client(&endpoint.pipe_name, deadline, timeout)?;
+        let Some(pipe) = connect_client(&endpoint.pipe_name, deadline, timeout, listener)? else {
+            return Ok(false);
+        };
         let handle = pipe.as_raw_handle();
         let event = create_event()?;
         let mut written = 0;
@@ -1162,7 +1263,7 @@ mod sys {
                 }
             }
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -1233,6 +1334,19 @@ mod tests {
                 InstanceMessage::OpenFile(PathBuf::from("notes/test.md")),
                 r#"{"open_file":"notes/test.md"}"#,
             ),
+            (InstanceMessage::Reload, r#""reload""#),
+            (
+                InstanceMessage::OpenTile("0193a4b2-c3d4-7e5f-8a6b-1c2d3e4f5a6b".to_owned()),
+                r#"{"open_tile":"0193a4b2-c3d4-7e5f-8a6b-1c2d3e4f5a6b"}"#,
+            ),
+            (
+                InstanceMessage::CloseTile("0193a4b2-c3d4-7e5f-8a6b-1c2d3e4f5a6b".to_owned()),
+                r#"{"close_tile":"0193a4b2-c3d4-7e5f-8a6b-1c2d3e4f5a6b"}"#,
+            ),
+            (
+                InstanceMessage::FocusNote("0193a4b2-c3d4-7e5f-8a6b-1c2d3e4f5a6b".to_owned()),
+                r#"{"focus_note":"0193a4b2-c3d4-7e5f-8a6b-1c2d3e4f5a6b"}"#,
+            ),
         ];
         for (message, json) in cases {
             let frame = encode_frame(&message).expect("encode");
@@ -1272,6 +1386,23 @@ mod tests {
         let huge = InstanceMessage::OpenFile(PathBuf::from("x".repeat(MAX_FRAME_BYTES)));
         assert!(matches!(
             encode_frame(&huge),
+            Err(PlatformError::InvalidArgument { .. })
+        ));
+    }
+
+    #[test]
+    fn non_electing_notify_validates_its_arguments() {
+        assert!(matches!(
+            notify_running_primary_with_key(
+                "a/b",
+                &InstanceMessage::Reload,
+                DEFAULT_NOTIFY_TIMEOUT
+            ),
+            Err(PlatformError::InvalidArgument { .. })
+        ));
+        let huge = InstanceMessage::FocusNote("x".repeat(MAX_FRAME_BYTES));
+        assert!(matches!(
+            notify_running_primary_with_key("floret-test", &huge, DEFAULT_NOTIFY_TIMEOUT),
             Err(PlatformError::InvalidArgument { .. })
         ));
     }

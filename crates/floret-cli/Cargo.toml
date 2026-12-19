@@ -1,0 +1,28 @@
+[package]
+name = "floret-cli"
+description = "Command-line access to a Floret library, for scripts and AI agents."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "floret-cli"
+path = "src/main.rs"
+
+[dependencies]
+floret-core.workspace = true
+floret-platform.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

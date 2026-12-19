@@ -1,0 +1,430 @@
+//! Command-line grammar.
+
+use std::path::PathBuf;
+
+use chrono::{DateTime, Utc};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use floret_core::model::{NoteColor, NoteKind};
+
+const ID_HELP: &str = "Note id: the full UUID or a unique prefix of at least 4 hex digits";
+const IF_UNMODIFIED_HELP: &str = "Fail with exit code 4, changing nothing, if the note's content \
+     was edited after this RFC 3339 time (its `updated_at` from an earlier read)";
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "floret-cli",
+    version,
+    about = "Read and change Floret notes from scripts and AI agents.",
+    long_about = "Read and change Floret notes from scripts and AI agents.\n\n\
+        Works on the same notes as the Floret app, whether it runs or not; a running \
+        app is told about every change and shows it at once.\n\n\
+        Exit codes: 0 success, 1 I/O or internal error, 2 usage or invalid input, \
+        3 note/category/task not found or ambiguous id, 4 conflict (--if-unmodified-since), \
+        5 busy (data folder locked or moved; retryable), 6 Floret app is not running.",
+    propagate_version = true
+)]
+pub struct Cli {
+    /// Print results as JSON on stdout, and errors as JSON on stderr
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    /// Folder holding Floret's settings and notes, as FLORET_HOME does
+    /// [default: FLORET_HOME, else the platform folders]
+    #[arg(long, global = true, value_name = "PATH")]
+    pub home: Option<PathBuf>,
+
+    /// Notes folder to use, ignoring the one in the settings
+    #[arg(long, global = true, value_name = "PATH")]
+    pub data_dir: Option<PathBuf>,
+
+    /// Do not tell a running Floret app about changes
+    #[arg(long, global = true)]
+    pub no_notify: bool,
+
+    /// Single-instance key of the app to notify (tests run their own)
+    #[arg(long, global = true, value_name = "KEY", hide = true)]
+    pub instance_key: Option<String>,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Show the version and the folders in use
+    Info,
+    /// List, read, create, change and delete notes
+    #[command(subcommand)]
+    Note(NoteCommand),
+    /// List and tick Markdown task checkboxes (`- [ ] ...`)
+    #[command(subcommand)]
+    Task(TaskCommand),
+    /// List, create, rename and delete categories
+    #[command(subcommand)]
+    Category(CategoryCommand),
+    /// Show or close notes as desktop tiles
+    #[command(subcommand)]
+    Tile(TileCommand),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum NoteCommand {
+    /// List notes, pinned first, then most recently edited
+    List(ListArgs),
+    /// Show one note
+    Get {
+        #[arg(help = ID_HELP)]
+        id: String,
+        /// Print only the Markdown body, verbatim (even with --json)
+        #[arg(long)]
+        body_only: bool,
+    },
+    /// Create a note
+    Create(CreateArgs),
+    /// Change a note's title, body, category, color or pin
+    Update(UpdateArgs),
+    /// Append text to a note's body
+    Append(AppendArgs),
+    /// Delete a note (to the OS trash unless --permanent)
+    Delete {
+        #[arg(help = ID_HELP)]
+        id: String,
+        /// Delete for good instead of moving the file to the trash (requires full UUID)
+        #[arg(long)]
+        permanent: bool,
+        #[arg(long, value_name = "TIME", value_parser = parse_time, help = IF_UNMODIFIED_HELP)]
+        if_unmodified_since: Option<DateTime<Utc>>,
+    },
+    /// Find notes whose title, body or category contain every word
+    Search {
+        /// Words to look for (case-insensitive, any order)
+        #[arg(allow_hyphen_values = true)]
+        query: String,
+        /// Only notes in this category
+        #[arg(long, value_name = "NAME")]
+        category: Option<String>,
+        /// Show at most this many notes
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+    },
+    /// Select the note in the running app and bring its window up
+    Open {
+        #[arg(help = ID_HELP)]
+        id: String,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct ListArgs {
+    /// Only notes in this category
+    #[arg(long, value_name = "NAME", conflicts_with = "uncategorized")]
+    pub category: Option<String>,
+    /// Only notes without a category
+    #[arg(long)]
+    pub uncategorized: bool,
+    /// Only pinned notes
+    #[arg(long)]
+    pub pinned: bool,
+    /// Only notes of this color
+    #[arg(long, value_enum)]
+    pub color: Option<ColorArg>,
+    /// Only notes shown as desktop tiles
+    #[arg(long)]
+    pub tile_open: bool,
+    /// Only notes containing every word of this text
+    #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
+    pub search: Option<String>,
+    /// Show at most this many notes
+    #[arg(long, value_name = "N")]
+    pub limit: Option<usize>,
+}
+
+/// Where a new body comes from; at most one.
+#[derive(Debug, Args)]
+#[group(multiple = false)]
+pub struct BodySource {
+    /// Markdown body
+    #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
+    pub body: Option<String>,
+    /// Read the Markdown body from this UTF-8 file
+    #[arg(long, value_name = "PATH")]
+    pub body_file: Option<PathBuf>,
+    /// Read the Markdown body from standard input
+    #[arg(long)]
+    pub stdin: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct CreateArgs {
+    /// Title (else the body's first heading or line)
+    #[arg(long, allow_hyphen_values = true)]
+    pub title: Option<String>,
+    #[command(flatten)]
+    pub body: BodySource,
+    /// File under this category, creating it if needed
+    #[arg(long, value_name = "NAME")]
+    pub category: Option<String>,
+    /// Note color [default: the app's default color]
+    #[arg(long, value_enum)]
+    pub color: Option<ColorArg>,
+    /// Pin the note to the top of the list
+    #[arg(long)]
+    pub pinned: bool,
+    /// Also show the note as a desktop tile
+    #[arg(long)]
+    pub open_tile: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct UpdateArgs {
+    #[arg(help = ID_HELP)]
+    pub id: String,
+    /// New title
+    #[arg(long, conflicts_with = "clear_title", allow_hyphen_values = true)]
+    pub title: Option<String>,
+    /// Remove the title, so the body's first heading or line is used
+    #[arg(long)]
+    pub clear_title: bool,
+    #[command(flatten)]
+    pub body: BodySource,
+    /// Move to this category, creating it if needed ("" for none)
+    #[arg(long, value_name = "NAME")]
+    pub category: Option<String>,
+    /// New color
+    #[arg(long, value_enum)]
+    pub color: Option<ColorArg>,
+    /// Pin the note to the top of the list
+    #[arg(long, conflicts_with = "unpin")]
+    pub pin: bool,
+    /// Unpin the note
+    #[arg(long)]
+    pub unpin: bool,
+    #[arg(long, value_name = "TIME", value_parser = parse_time, help = IF_UNMODIFIED_HELP)]
+    pub if_unmodified_since: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Args)]
+pub struct AppendArgs {
+    #[arg(help = ID_HELP)]
+    pub id: String,
+    /// Text to append
+    #[arg(
+        required_unless_present = "stdin",
+        conflicts_with = "stdin",
+        allow_hyphen_values = true
+    )]
+    pub text: Option<String>,
+    /// Read the text to append from standard input
+    #[arg(long)]
+    pub stdin: bool,
+    /// Put between the body and the text unless the body already ends
+    /// with it; \n, \t, \r and \\ are unescaped
+    #[arg(
+        long,
+        value_name = "TEXT",
+        default_value = "\\n",
+        allow_hyphen_values = true
+    )]
+    pub separator: String,
+    #[arg(long, value_name = "TIME", value_parser = parse_time, help = IF_UNMODIFIED_HELP)]
+    pub if_unmodified_since: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TaskCommand {
+    /// List the note's task checkboxes in document order
+    List {
+        #[arg(help = ID_HELP)]
+        id: String,
+    },
+    /// Tick or untick one task checkbox
+    Toggle {
+        #[arg(help = ID_HELP)]
+        id: String,
+        /// Task number, counted from 0 in document order (see `task list`)
+        index: usize,
+        #[arg(long, value_name = "TIME", value_parser = parse_time, help = IF_UNMODIFIED_HELP)]
+        if_unmodified_since: Option<DateTime<Utc>>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CategoryCommand {
+    /// List categories with their note counts
+    List,
+    /// Create an empty category
+    Create { name: String },
+    /// Rename a category, moving its notes along
+    Rename { old: String, new: String },
+    /// Delete a category; its notes become uncategorized
+    Delete { name: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TileCommand {
+    /// List the notes shown as desktop tiles
+    List,
+    /// Show the note as a desktop tile (in the running app, or at its next start)
+    Open {
+        #[arg(help = ID_HELP)]
+        id: String,
+        /// Where the tile sits among other windows
+        #[arg(long, value_enum)]
+        layer: Option<Layer>,
+    },
+    /// Close the note's desktop tile
+    Close {
+        #[arg(help = ID_HELP)]
+        id: String,
+    },
+}
+
+/// [`NoteColor`] as a command-line value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ColorArg {
+    Yellow,
+    Green,
+    Blue,
+    Pink,
+    Purple,
+    Gray,
+}
+
+impl From<ColorArg> for NoteColor {
+    fn from(color: ColorArg) -> Self {
+        match color {
+            ColorArg::Yellow => Self::Yellow,
+            ColorArg::Green => Self::Green,
+            ColorArg::Blue => Self::Blue,
+            ColorArg::Pink => Self::Pink,
+            ColorArg::Purple => Self::Purple,
+            ColorArg::Gray => Self::Gray,
+        }
+    }
+}
+
+/// Where a tile sits in the window stack, as the app's tile toolbar sets
+/// it: stored as two note fields, `kind` (desktop) and `always_on_top`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Layer {
+    /// An ordinary window
+    Normal,
+    /// Floats above other windows
+    #[value(alias = "always_on_top")]
+    AlwaysOnTop,
+    /// Pinned to the desktop, below other windows
+    Desktop,
+}
+
+impl Layer {
+    pub fn of(kind: NoteKind, always_on_top: bool) -> Self {
+        match (kind, always_on_top) {
+            (NoteKind::Tile, _) => Self::Desktop,
+            (NoteKind::Sticky, true) => Self::AlwaysOnTop,
+            (NoteKind::Sticky, false) => Self::Normal,
+        }
+    }
+
+    /// The note fields encoding this layer: `(kind, always_on_top)`.
+    pub const fn note_fields(self) -> (NoteKind, bool) {
+        match self {
+            Self::Normal => (NoteKind::Sticky, false),
+            Self::AlwaysOnTop => (NoteKind::Sticky, true),
+            Self::Desktop => (NoteKind::Tile, false),
+        }
+    }
+}
+
+fn parse_time(raw: &str) -> Result<DateTime<Utc>, String> {
+    DateTime::parse_from_rfc3339(raw.trim())
+        .map(|time| time.with_timezone(&Utc))
+        .map_err(|error| format!("expected an RFC 3339 time such as 2026-01-31T09:30:00Z: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::*;
+
+    #[test]
+    fn the_grammar_is_consistent() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn layers_round_trip_through_note_fields() {
+        for layer in [Layer::Normal, Layer::AlwaysOnTop, Layer::Desktop] {
+            let (kind, on_top) = layer.note_fields();
+            assert_eq!(Layer::of(kind, on_top), layer);
+        }
+        // A desktop tile never floats; the app treats the pair the same way.
+        assert_eq!(Layer::of(NoteKind::Tile, true), Layer::Desktop);
+    }
+
+    #[test]
+    fn colors_cover_the_palette() {
+        let mapped: Vec<NoteColor> = ColorArg::value_variants()
+            .iter()
+            .map(|color| NoteColor::from(*color))
+            .collect();
+        assert_eq!(mapped, NoteColor::ALL);
+    }
+
+    #[test]
+    fn times_parse_as_rfc3339_in_any_offset() {
+        let utc = parse_time("2026-01-31T09:30:00Z").expect("utc");
+        let offset = parse_time("2026-01-31T17:30:00+08:00").expect("offset");
+        assert_eq!(utc, offset);
+        assert!(parse_time("yesterday").is_err());
+    }
+
+    #[test]
+    fn global_options_may_follow_the_subcommand() {
+        let cli = Cli::try_parse_from(["floret-cli", "note", "list", "--json", "--no-notify"])
+            .expect("parses");
+        assert!(cli.json && cli.no_notify);
+    }
+
+    #[test]
+    fn markdown_lists_starting_with_hyphens_parse_as_values() {
+        let create = Cli::try_parse_from([
+            "floret-cli",
+            "note",
+            "create",
+            "--body",
+            "- [ ] buy milk\n- [x] call mom",
+        ])
+        .expect("create with markdown list");
+        assert!(matches!(
+            create.command,
+            Command::Note(NoteCommand::Create(args))
+                if args.body.body.as_deref() == Some("- [ ] buy milk\n- [x] call mom")
+        ));
+
+        let append = Cli::try_parse_from([
+            "floret-cli",
+            "note",
+            "append",
+            "0193abcd",
+            "- [ ] follow up",
+            "--separator",
+            "\n---\n",
+        ])
+        .expect("append markdown task");
+        assert!(matches!(
+            append.command,
+            Command::Note(NoteCommand::Append(args))
+                if args.text.as_deref() == Some("- [ ] follow up") && args.separator == "\n---\n"
+        ));
+
+        let append_stdin =
+            Cli::try_parse_from(["floret-cli", "note", "append", "0193abcd", "--stdin"])
+                .expect("append --stdin still works");
+        assert!(matches!(
+            append_stdin.command,
+            Command::Note(NoteCommand::Append(args)) if args.stdin && args.text.is_none()
+        ));
+    }
+}

@@ -29,6 +29,8 @@ floret/
 │   ├── floret-core/        lib: domain model, storage, config, i18n, Markdown helpers
 │   ├── floret-platform/    lib: tray, hotkeys, autostart, single instance, locale, window hints
 │   │   └── tests/          end-to-end single-instance tests over the real OS transport
+│   ├── floret-cli/         bin `floret-cli`: GUI-free CLI for scripts and AI agents
+│   │   └── tests/          end-to-end binary tests (JSON, exit codes, optimistic locks, IPC)
 │   └── floret-app/         bin `floret`: GPUI application
 └── docs/
     └── ARCHITECTURE.md     this file
@@ -39,12 +41,14 @@ floret/
 ```mermaid
 flowchart TD
     app["floret-app<br/>bin: floret"]
+    cli["floret-cli<br/>bin: floret-cli"]
     core["floret-core<br/>GUI-free domain, storage, i18n"]
     platform["floret-platform<br/>OS integration boundary"]
 
     kit["gpui-kit 1.0.0<br/>GPUI + gpui-component + Lucide assets"]
     md["markdown<br/>markdown-rs mdast parser"]
     appio["rfd · arboard · image"]
+    clap["clap"]
     persist["serde · serde_json · uuid · chrono<br/>tempfile · trash · dirs"]
     osapi["tray-icon (ksni on Linux) · global-hotkey<br/>raw-window-handle · windows-sys · objc2"]
 
@@ -53,6 +57,9 @@ flowchart TD
     app --> kit
     app --> md
     app --> appio
+    cli --> core
+    cli --> platform
+    cli --> clap
     core --> md
     core --> persist
     platform --> osapi
@@ -134,10 +141,13 @@ Around that primitive, `FsNoteStore` adds:
   hard size caps, enforced on the bytes actually read. A stray multi-gigabyte
   file or an endless device file fails with `CoreError::TooLarge` instead of
   exhausting memory.
-- **In-process serialization.** An `RwLock` serializes mutations, so
-  read-modify-write cycles (categories, image clean-up) cannot interleave. One
-  process owns a data directory at a time, which single-instance election
-  guarantees.
+- **In-process and cross-process serialization.** An in-process `RwLock`
+  layered with a cross-process advisory file lock on `<data dir>/.floret.lock`
+  (shared locks for reads, exclusive locks for writes) serializes mutations
+  across both threads and processes (`floret` and `floret-cli`), so
+  read-modify-write cycles (categories, optimistic concurrency updates, image
+  clean-up) cannot interleave. `.floret.lock` holds no data and is ignored by
+  migration.
 - **Conservative image clean-up.** `clean_unused_images` moves images that no
   note references to the OS trash, and never touches images written during the
   current session, because the note that references a just-pasted image may
@@ -146,7 +156,83 @@ Around that primitive, `FsNoteStore` adds:
   `categories.json` and `.seeded`, and verifies every file byte for byte. It
   refuses to copy into the source or one of its subdirectories, or into a
   folder that already holds Floret data. It rolls back on failure and never
-  modifies the source.
+  modifies the source (see [Cross-process concurrency](#cross-process-concurrency)
+  for how concurrent writers are fenced during a move).
+
+## Cross-process concurrency
+
+`floret` and any number of `floret-cli` processes may use one data folder at
+the same time. There is no server: each process opens its own `FsNoteStore`,
+and the rules below keep the files consistent.
+
+### Invariants
+
+1. **Two locks, one order.** Every store operation takes the store's
+   in-process `RwLock`, then the advisory lock on `<data dir>/.floret.lock`
+   (shared for reads, exclusive for writes), and releases them in reverse.
+   No operation takes either lock twice, and nothing runs under them except
+   the pure `change` / `check` closure of `FsNoteStore::update_note` and
+   `FsNoteStore::delete_if`, which must not call back into the store (the
+   `RwLock` is not reentrant). There is no lock-order cycle, so no deadlock
+   within or across processes.
+2. **Bounded waits.** A conflicting holder is waited for at most
+   `DATA_DIR_LOCK_TIMEOUT` (10 s); then the operation fails with
+   `CoreError::DataDirLocked` and changes nothing (`floret-cli` reports
+   `busy`, exit `5`, `retryable: true`). Locks are held for milliseconds, so
+   only a stopped or hung process triggers this.
+3. **Read-modify-write on disk, never on a cache.** `update_note`, `delete_if`,
+   category operations and image clean-up re-read the files after taking the
+   exclusive lock. The GUI's `NoteLibrary::modify` applies each field-level
+   change (color, pin, category, title, tile flag, layer, geometry, task
+   toggle, body) to the stored note, so a change another process made since
+   the last reload is kept and a note it deleted is never resurrected. A task
+   toggle is dropped if the stored body differs from the text that was
+   clicked, because its index may name another task there.
+4. **Atomic files.** `write_atomic` (temp file, fsync, rename; body before
+   sidecar) means readers in any process see a complete old or new version.
+5. **Notifications are hints; the disk is the truth.** After a successful
+   write, `floret-cli` sends a best-effort `InstanceMessage` (`reload`,
+   `open_tile`, `close_tile`, `focus_note`). `gui_notified: true` means
+   delivered, not processed. A GUI that misses a notification shows stale
+   data until its next reload, but invariant 3 keeps it from overwriting
+   newer data. Consecutive IPC notifications arriving in the same 50 ms pump
+   tick are coalesced into a single disk reload.
+6. **The CLI never joins the election.** `notify_running_primary` only
+   connects to the primary's socket or pipe: it returns `false` at once when
+   nothing listens and gives up after `DEFAULT_NOTIFY_TIMEOUT` (3 s).
+7. **A moving library refuses writers.** While the GUI copies the data
+   folder it is read-only in-process and holds a shared `WriterHold` lock on
+   the source, so writers elsewhere wait and then fail with `busy`. Once the
+   new folder is in use, the old one gets a `.floret-moved` marker naming the
+   new location, and every later operation on it fails with `DataDirMoved`
+   (mapped to `busy`, exit `5`, `retryable: true`).
+8. **Tile flags are edge-triggered.** A reload opens or closes tiles only
+   for notes whose `tile_open` changed since the previous snapshot, so tiles
+   hidden with "hide notes" stay hidden.
+
+### Known limitations
+
+- **Body edits are last-writer-wins against an editor with unsaved text.**
+  The editor's next save replaces a concurrent body change made elsewhere.
+  `--if-unmodified-since` only protects a CLI write from changes made before
+  it, not from a later GUI save.
+- **`updated_at` tracks content only.** Category, color, pin, tile and
+  geometry changes leave it unchanged, so `--if-unmodified-since` detects
+  body and title edits only; invariant 3 keeps concurrent metadata edits
+  from clobbering each other.
+- **Deleting a note elsewhere discards unsaved text in its open editor.**
+- **No file watching yet.** The GUI learns of external changes through IPC
+  notifications. Changes made with `--no-notify`, from a different session
+  or environment (another `$XDG_RUNTIME_DIR`, `$TMPDIR` or user name reaches
+  another endpoint), or by hand appear after the next reload or restart.
+- **Advisory locking only.** Other tools ignore `.floret.lock`. Where it
+  cannot be created or the filesystem cannot lock (some network mounts),
+  Floret logs one warning and runs without cross-process exclusion.
+- **Image clean-up protects only its own process's pastes** (`session_images`
+  is per process). It exists only in the GUI today; a clean-up in another
+  process would need a cross-process grace period.
+- **The UI thread can wait up to `DATA_DIR_LOCK_TIMEOUT`** behind a stopped
+  process that holds the lock.
 
 ## `floret-platform`: the OS integration boundary
 
@@ -174,12 +260,14 @@ Notes on the less obvious parts:
   non-blocking drains (`poll_menu_commands`, `poll_tray_clicks`,
   `poll_hotkey_events`), so nothing ever calls into GPUI from a foreign thread.
 - **Single-instance wire format.** Each message is one compact JSON
-  `InstanceMessage` per line: `activate`, `new_note` or `open_file`. The
-  serialized names are pinned by a test and may only be extended, because an
-  updated binary may talk to an older primary. The primary bounds every
-  connection in size and time, and both election primitives are released by
-  the kernel when a process dies, so a crash never leaves a stale "already
-  running" state behind.
+  `InstanceMessage` per line: `activate`, `new_note`, `open_file`, `reload`,
+  `open_tile`, `close_tile` or `focus_note`. The serialized names are pinned by
+  a test and may only be extended, because an updated binary may talk to an
+  older primary. Non-electing clients (`floret-cli`) use
+  `notify_running_primary` to deliver notifications without participating in
+  primary election. The primary bounds every connection in size and time, and
+  both election primitives are released by the kernel when a process dies, so a
+  crash never leaves a stale "already running" state behind.
 - **Window hints and GPUI re-entrancy.** On Windows, changing window styles
   makes the system send synchronous messages that GPUI handles by borrowing
   its app state, which fails during an update. The app therefore takes the
@@ -317,6 +405,7 @@ flowchart LR
 | --- | --- |
 | GPUI through `gpui-kit` instead of a WebView shell | Native text rendering, low memory, and no browser engine to ship or patch. The facade pins one coherent GPUI and `gpui-component` pair. |
 | Plain Markdown files and JSON sidecars instead of SQLite | Notes stay useful without Floret, diff cleanly and survive partial corruption one file at a time. |
+| Advisory lock file plus best-effort IPC instead of a daemon | Notes stay plain files usable without Floret running; correctness rests on locking and on-disk read-modify-write, and notifications only shorten how long the GUI shows stale data. |
 | UUIDv7 note ids | File listings sort by creation time with no index file. |
 | Compile-time translation tables | A missing translation is a build error, never a raw key in the UI. |
 | Polling OS channels from a GPUI timer | One threading model: everything that touches app state runs on the main thread. |

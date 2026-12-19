@@ -291,9 +291,7 @@ pub fn start_platform_event_pump(cx: &mut App) {
                 continue;
             }
             cx.update(|cx| {
-                for event in events {
-                    crate::commands::handle_platform_event(event, cx);
-                }
+                crate::commands::handle_platform_events(events, cx);
             });
         }
     })

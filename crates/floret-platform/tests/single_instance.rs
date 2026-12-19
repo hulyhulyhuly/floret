@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use floret_platform::PlatformError;
 use floret_platform::single_instance::{
     InstanceGuard, InstanceMessage, InstanceRole, NativeInstanceGuard,
+    notify_running_primary_with_key,
 };
 
 const RECEIVE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -164,6 +165,62 @@ fn concurrent_secondaries_are_all_delivered() {
         .collect();
     expected.sort_by_key(|message| format!("{message:?}"));
     assert_eq!(received, expected);
+}
+
+#[test]
+fn notifying_without_a_primary_returns_false_at_once() {
+    let key = unique_key();
+
+    let started = Instant::now();
+    let delivered =
+        notify_running_primary_with_key(&key, &InstanceMessage::Reload, RECEIVE_TIMEOUT)
+            .expect("an absent primary is not an error");
+    assert!(!delivered);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "an absent primary must not be waited for, took {:?}",
+        started.elapsed()
+    );
+
+    // Notifying never takes part in the election: the key is still free.
+    let (_primary, _receiver) = acquire_primary(&key);
+}
+
+#[test]
+fn notifying_a_running_primary_delivers_every_message_kind() {
+    let key = unique_key();
+    let (primary, receiver) = acquire_primary(&key);
+
+    let note = "0193a4b2-c3d4-7e5f-8a6b-1c2d3e4f5a6b".to_owned();
+    let messages = [
+        InstanceMessage::Activate,
+        InstanceMessage::NewNote,
+        InstanceMessage::OpenFile(PathBuf::from("test.md")),
+        InstanceMessage::Reload,
+        InstanceMessage::OpenTile(note.clone()),
+        InstanceMessage::CloseTile(note.clone()),
+        InstanceMessage::FocusNote(note),
+    ];
+    for message in &messages {
+        let delivered = notify_running_primary_with_key(&key, message, RECEIVE_TIMEOUT)
+            .expect("notify running primary");
+        assert!(delivered, "{message:?} must reach the primary");
+        assert_eq!(
+            receiver.recv_timeout(RECEIVE_TIMEOUT).expect("delivered"),
+            *message
+        );
+    }
+
+    // The notifier never became primary or blocked the election.
+    let _secondary = acquire_secondary(&key);
+
+    drop(primary);
+    let started = Instant::now();
+    let delivered =
+        notify_running_primary_with_key(&key, &InstanceMessage::Reload, RECEIVE_TIMEOUT)
+            .expect("a departed primary is not an error");
+    assert!(!delivered, "nobody is listening any more");
+    assert!(started.elapsed() < Duration::from_secs(2));
 }
 
 #[test]

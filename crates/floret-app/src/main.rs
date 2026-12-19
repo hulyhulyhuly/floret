@@ -40,9 +40,6 @@ use gpui_kit::{App, AppContext as _};
 use crate::state::{AppState, FloretAppGlobal};
 use crate::text::{AppText, format_template};
 
-/// Overrides the platform data folders; see [`app_dirs`].
-const HOME_ENV: &str = "FLORET_HOME";
-
 fn main() -> ExitCode {
     match cli::run(std::env::args_os().skip(1)) {
         cli::Invocation::Gui { open_file, hidden } => {
@@ -124,7 +121,9 @@ fn start(
     gpui_kit::init(cx);
     actions::register_keybindings(cx);
 
-    let dirs = app_dirs()?;
+    // `FLORET_HOME` relocates every folder (portable installs, smoke tests);
+    // `floret-cli` resolves the same way, so both see one library.
+    let dirs = AppDirs::resolve().context("locating the app folders")?;
     let (config, config_problem) = load_config(&dirs);
     let locale = state::resolve_locale(&config);
     let mut library = state::open_library(&config, &dirs).context("opening the notes folder")?;
@@ -179,16 +178,6 @@ fn start(
         cx.activate(true);
     }
     Ok(())
-}
-
-/// `FLORET_HOME` relocates every app folder (config, notes, images) under one
-/// root. It exists for portable installs and for smoke tests that must not
-/// touch the user's real library.
-fn app_dirs() -> anyhow::Result<AppDirs> {
-    match std::env::var_os(HOME_ENV) {
-        Some(root) if !root.is_empty() => Ok(AppDirs::rooted_at(PathBuf::from(root))),
-        _ => AppDirs::from_platform().context("locating the app folders"),
-    }
 }
 
 /// The saved settings, or the defaults and what went wrong; see

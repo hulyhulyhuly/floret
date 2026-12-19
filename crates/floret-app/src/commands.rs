@@ -2,6 +2,7 @@
 //! window lifecycle (close to tray / quit) and OS event dispatch.
 
 use floret_core::config::ZoomStep;
+use floret_core::model::NoteId;
 use floret_platform::hotkey::HotkeyAction;
 use floret_platform::single_instance::InstanceMessage;
 use floret_platform::tray::TrayCommand;
@@ -11,6 +12,7 @@ use crate::actions::{
     NewNote, OpenAbout, OpenSettings, OpenShortcutsReference, QuickNote, Quit, ZoomIn, ZoomOut,
     ZoomReset,
 };
+use crate::library::CategoryFilter;
 use crate::platform_runtime::{self, PlatformEvent};
 use crate::state::{AppEvent, AppState, FloretAppGlobal, WindowSlot};
 use crate::views;
@@ -138,13 +140,32 @@ pub fn new_note_in_main_window(cx: &mut App) {
     views::main_window::open_or_focus_main_window(cx);
 }
 
-pub fn handle_platform_event(event: PlatformEvent, cx: &mut App) {
+/// Handles a batch of OS events drained in one pump tick, coalescing
+/// consecutive reload-triggering IPC messages so a burst of CLI writes does
+/// only one disk scan per tick.
+pub fn handle_platform_events(events: Vec<PlatformEvent>, cx: &mut App) {
+    let mut reloaded = false;
+    for event in events {
+        handle_platform_event_with_reload(event, &mut reloaded, cx);
+    }
+}
+
+fn handle_platform_event_with_reload(event: PlatformEvent, reloaded: &mut bool, cx: &mut App) {
     tracing::debug!(?event, "platform event");
     match event {
-        PlatformEvent::Tray(command) => handle_tray_command(command, cx),
-        PlatformEvent::TrayActivated => views::main_window::open_or_focus_main_window(cx),
-        PlatformEvent::Hotkey(action) => handle_hotkey(action, cx),
-        PlatformEvent::Instance(message) => handle_instance_message(message, cx),
+        PlatformEvent::Tray(command) => {
+            *reloaded = false;
+            handle_tray_command(command, cx);
+        }
+        PlatformEvent::TrayActivated => {
+            *reloaded = false;
+            views::main_window::open_or_focus_main_window(cx);
+        }
+        PlatformEvent::Hotkey(action) => {
+            *reloaded = false;
+            handle_hotkey(action, cx);
+        }
+        PlatformEvent::Instance(message) => handle_instance_message(message, reloaded, cx),
     }
 }
 
@@ -167,12 +188,117 @@ fn handle_hotkey(action: HotkeyAction, cx: &mut App) {
     }
 }
 
-fn handle_instance_message(message: InstanceMessage, cx: &mut App) {
+fn handle_instance_message(message: InstanceMessage, reloaded: &mut bool, cx: &mut App) {
     match message {
-        InstanceMessage::Activate => views::main_window::open_or_focus_main_window(cx),
-        InstanceMessage::NewNote => views::notepad::open_quick_note_window(None, cx),
-        InstanceMessage::OpenFile(path) => open_file(&path, cx),
+        InstanceMessage::Activate => {
+            *reloaded = false;
+            views::main_window::open_or_focus_main_window(cx);
+        }
+        InstanceMessage::NewNote => {
+            *reloaded = false;
+            views::notepad::open_quick_note_window(None, cx);
+        }
+        InstanceMessage::OpenFile(path) => {
+            *reloaded = false;
+            open_file(&path, cx);
+        }
+        InstanceMessage::Reload => {
+            ensure_reloaded(reloaded, cx);
+        }
+        InstanceMessage::OpenTile(id) => {
+            if let Some(id) = parse_note_id(&id, "open_tile") {
+                open_tile_from_elsewhere(id, reloaded, cx);
+            }
+        }
+        InstanceMessage::CloseTile(id) => {
+            if let Some(id) = parse_note_id(&id, "close_tile") {
+                close_tile_from_elsewhere(id, reloaded, cx);
+            }
+        }
+        InstanceMessage::FocusNote(id) => {
+            if let Some(id) = parse_note_id(&id, "focus_note") {
+                focus_note_from_elsewhere(id, reloaded, cx);
+            }
+        }
     }
+}
+
+/// Reloads the library from disk at most once per consecutive run of external
+/// IPC notifications in the same pump tick.
+fn ensure_reloaded(reloaded: &mut bool, cx: &mut App) {
+    if !*reloaded {
+        reload_from_disk(cx);
+        *reloaded = true;
+    }
+}
+
+/// A note id sent by another process; malformed ones are logged and
+/// dropped, never trusted.
+fn parse_note_id(raw: &str, message: &str) -> Option<NoteId> {
+    match raw.parse() {
+        Ok(id) => Some(id),
+        Err(error) => {
+            tracing::warn!(message, id = raw, %error, "ignoring a message with a malformed note id");
+            None
+        }
+    }
+}
+
+/// Picks up what another process (e.g. `floret-cli`) changed on disk.
+fn reload_from_disk(cx: &mut App) -> bool {
+    let state = FloretAppGlobal::state(cx);
+    state.update(cx, |state, cx| state.reload_from_disk(cx))
+}
+
+/// Whether the (reloaded) library has `id`; logs the miss otherwise.
+fn note_exists(id: NoteId, message: &str, cx: &App) -> bool {
+    let exists = FloretAppGlobal::state(cx).read(cx).note(id).is_some();
+    if !exists {
+        tracing::warn!(message, %id, "ignoring a message for an unknown note");
+    }
+    exists
+}
+
+/// `OpenTile`: shows (and focuses) the note's tile, marking it open.
+fn open_tile_from_elsewhere(id: NoteId, reloaded: &mut bool, cx: &mut App) {
+    // Usually the sender marked the tile open, so the reload already asked
+    // for it; opening again focuses it (or is ignored while it opens).
+    ensure_reloaded(reloaded, cx);
+    if note_exists(id, "open_tile", cx) {
+        views::tile::open_tile_window(id, cx);
+    }
+}
+
+/// `CloseTile`: closes the note's tile and marks it closed.
+fn close_tile_from_elsewhere(id: NoteId, reloaded: &mut bool, cx: &mut App) {
+    // A sender that marked it closed has it closed by the reload already.
+    ensure_reloaded(reloaded, cx);
+    let still_shown = FloretAppGlobal::state(cx)
+        .read(cx)
+        .windows
+        .tile_windows
+        .contains_key(&id);
+    if still_shown {
+        views::tile::close_tile_window(id, cx);
+    }
+}
+
+/// `FocusNote`: selects the note in the main window and shows that window,
+/// clearing a search or category filter that would hide it.
+fn focus_note_from_elsewhere(id: NoteId, reloaded: &mut bool, cx: &mut App) {
+    ensure_reloaded(reloaded, cx);
+    if !note_exists(id, "focus_note", cx) {
+        return;
+    }
+    let state = FloretAppGlobal::state(cx);
+    state.update(cx, |state, cx| {
+        if !state.visible_notes().any(|note| note.id == id) {
+            state.set_search_query("", cx);
+            state.set_category_filter(CategoryFilter::All, cx);
+        }
+        state.set_active_note(Some(id), cx);
+    });
+    views::main_window::open_or_focus_main_window(cx);
 }
 
 /// Imports a Markdown file passed on the command line or forwarded by a
@@ -343,8 +469,6 @@ fn set_notes_hidden(hidden: bool, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use floret_core::model::NoteId;
-
     use super::*;
 
     #[test]

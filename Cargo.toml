@@ -4,6 +4,7 @@ members = [
     "crates/floret-core",
     "crates/floret-platform",
     "crates/floret-app",
+    "crates/floret-cli",
 ]
 default-members = ["crates/floret-app"]
 
@@ -46,6 +47,17 @@ tempfile = "3.27.0"
 # Same parser gpui-component uses for `TextView::markdown`, so derived titles
 # match what the renderer shows and the crate is compiled only once.
 markdown = "1.0.0"
+
+# CLI (`floret-cli`). No color support: the output is read by scripts and
+# agents as often as by people, and it keeps the dependency tree small.
+clap = { version = "4.6.10", default-features = false, features = [
+    "std",
+    "derive",
+    "help",
+    "usage",
+    "error-context",
+    "suggestions",
+] }
 
 # Platform / app integration
 # `ksni` replaces the default GTK/libappindicator backend on Linux: GPUI runs no

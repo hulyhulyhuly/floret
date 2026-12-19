@@ -4,12 +4,16 @@ use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use super::{
-    CATEGORIES_FILE_NAME, IMAGES_DIR_NAME, META_DIR_NAME, NOTES_DIR_NAME, SEEDED_MARKER_FILE_NAME,
-    is_temp_file_name,
+    CATEGORIES_FILE_NAME, IMAGES_DIR_NAME, META_DIR_NAME, MOVED_MARKER_FILE_NAME, NOTES_DIR_NAME,
+    SEEDED_MARKER_FILE_NAME, is_temp_file_name,
 };
 use crate::error::{CoreError, Result};
 
 const DATA_DIRS: [&str; 3] = [NOTES_DIR_NAME, META_DIR_NAME, IMAGES_DIR_NAME];
+/// Top-level files that are part of the library. The lock file
+/// ([`super::LOCK_FILE_NAME`]) is deliberately absent: it holds no data, a
+/// store creates its own on first use, and a target folder that has one
+/// (a store was opened there but never used) is still empty.
 const DATA_FILES: [&str; 2] = [CATEGORIES_FILE_NAME, SEEDED_MARKER_FILE_NAME];
 
 /// Copies Floret's data (`notes/`, `meta/`, `images/`, `categories.json` and
@@ -155,6 +159,14 @@ fn copy_data(source: &Path, target: &Path, log: &mut CopyLog) -> Result<()> {
             log.copy_file(&path, &target.join(name))?;
         }
     }
+    // Migrating back into a folder that was previously moved away from must
+    // clear its stale `.floret-moved` marker so the reopened store works.
+    let stale_moved = target.join(MOVED_MARKER_FILE_NAME);
+    match std::fs::remove_file(&stale_moved) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(CoreError::io(&stale_moved, e)),
+    }
     Ok(())
 }
 
@@ -225,7 +237,7 @@ impl CopyLog {
 mod tests {
     use super::*;
     use crate::model::Note;
-    use crate::storage::{FsNoteStore, NoteStore};
+    use crate::storage::{FsNoteStore, LOCK_FILE_NAME, NoteStore};
 
     fn populated_source(root: &Path) -> (PathBuf, FsNoteStore, Note) {
         let source = root.join("source");
@@ -249,6 +261,11 @@ mod tests {
         let target = dir.path().join("elsewhere").join("floret");
 
         migrate_data_dir(&source, &target).expect("migrate");
+        assert!(source.join(LOCK_FILE_NAME).is_file(), "the source was used");
+        assert!(
+            !target.join(LOCK_FILE_NAME).exists(),
+            "the lock file is not data and is not copied"
+        );
 
         let new_store = FsNoteStore::open(&target).expect("open target");
         assert_eq!(
@@ -347,9 +364,12 @@ mod tests {
             Err(CoreError::Migration(_))
         ));
 
-        // Empty data directories (a store that was opened but never used) are fine.
+        // Empty data directories and the lock file (a store that was opened
+        // and read, but never written) are fine.
         let fresh = dir.path().join("fresh");
-        FsNoteStore::open(&fresh).expect("open");
+        let fresh_store = FsNoteStore::open(&fresh).expect("open");
+        assert!(fresh_store.list().expect("list").is_empty());
+        assert!(fresh.join(LOCK_FILE_NAME).is_file());
         migrate_data_dir(&source, &fresh).expect("migrate into fresh store");
     }
 
@@ -396,5 +416,19 @@ mod tests {
             lexical_normalize(&base.join("a").join("..").join("b").join(".")),
             base.join("b")
         );
+    }
+
+    #[test]
+    fn migrating_into_a_formerly_moved_folder_clears_the_marker() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (source, _store, note) = populated_source(dir.path());
+        let target = dir.path().join("former");
+        std::fs::create_dir_all(&target).expect("mkdir");
+        std::fs::write(target.join(MOVED_MARKER_FILE_NAME), "/somewhere/else").expect("marker");
+
+        migrate_data_dir(&source, &target).expect("migrate");
+        assert!(!target.join(MOVED_MARKER_FILE_NAME).exists());
+        let reopened = FsNoteStore::open(&target).expect("open");
+        assert_eq!(reopened.load(note.id).expect("load"), note);
     }
 }

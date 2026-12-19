@@ -10,12 +10,20 @@
 //! images/<uuid>.<ext> pasted or imported images
 //! categories.json     category names, so empty categories persist
 //! .seeded             marker: the first-run welcome note was handled
+//! .floret.lock        cross-process advisory lock; never holds data
+//! .floret-moved       marker: the library moved elsewhere (see below)
 //! ```
+//!
+//! A folder holding [`MOVED_MARKER_FILE_NAME`] was left behind by
+//! [`migrate_data_dir`]: every [`FsNoteStore`] operation on it fails with
+//! [`CoreError::DataDirMoved`], so a process that opened the store before the
+//! move (e.g. `floret-cli`) can never write into the abandoned copy.
 
 mod fs_store;
 mod migrate;
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
@@ -23,7 +31,7 @@ use std::sync::RwLock;
 use crate::error::{CoreError, Result};
 use crate::model::{Note, NoteId};
 
-pub use fs_store::{FsNoteStore, is_safe_image_file_name, read_bounded};
+pub use fs_store::{FsNoteStore, WriterHold, is_safe_image_file_name, read_bounded};
 pub use migrate::migrate_data_dir;
 
 /// Directory of note bodies, relative to the data directory.
@@ -37,6 +45,18 @@ pub const IMAGES_DIR_NAME: &str = "images";
 pub const CATEGORIES_FILE_NAME: &str = "categories.json";
 /// First-run marker, relative to the data directory.
 pub const SEEDED_MARKER_FILE_NAME: &str = ".seeded";
+/// Cross-process advisory lock file, relative to the data directory. It is
+/// empty and never part of the library: migration neither copies it nor
+/// counts it as data.
+pub const LOCK_FILE_NAME: &str = ".floret.lock";
+/// Marker left in a data directory whose library moved elsewhere, relative
+/// to that directory; it holds the new location. Like the lock file it is
+/// never part of the library: migration neither copies it nor counts it as
+/// data, and removes it from a target that still has one.
+pub const MOVED_MARKER_FILE_NAME: &str = ".floret-moved";
+/// Environment variable that relocates every app folder (config, notes,
+/// images) under one root; see [`AppDirs::resolve`].
+pub const HOME_ENV: &str = "FLORET_HOME";
 /// Image file extensions accepted for storage (lowercase).
 pub const IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "webp", "gif", "svg"];
 /// Largest image Floret stores or previews, in bytes. Far above any real
@@ -59,6 +79,26 @@ pub struct AppDirs {
 }
 
 impl AppDirs {
+    /// The folders every Floret binary uses: everything under `$FLORET_HOME`
+    /// ([`HOME_ENV`]) when it is set and non-empty, else
+    /// [`Self::from_platform`].
+    ///
+    /// The GUI and `floret-cli` both resolve through here (and then through
+    /// [`crate::config::AppConfig::effective_data_dir`]), so they always
+    /// agree on where the library lives.
+    pub fn resolve() -> Result<Self> {
+        Self::resolve_with_home(std::env::var_os(HOME_ENV).as_deref())
+    }
+
+    /// [`Self::resolve`] with the value of `$FLORET_HOME` passed in, so the
+    /// rule is testable without touching the process environment.
+    pub fn resolve_with_home(home: Option<&OsStr>) -> Result<Self> {
+        match home {
+            Some(root) if !root.is_empty() => Ok(Self::rooted_at(root)),
+            _ => Self::from_platform(),
+        }
+    }
+
     /// Platform-conventional locations:
     /// - Windows: `%APPDATA%\floret` for both config and data
     /// - macOS: `~/Library/Application Support/floret` for both
@@ -323,10 +363,31 @@ mod tests {
     }
 
     #[test]
+    fn home_override_roots_every_folder() {
+        let root = std::env::temp_dir().join("floret-home-test");
+        assert_eq!(
+            AppDirs::resolve_with_home(Some(root.as_os_str())).expect("rooted"),
+            AppDirs::rooted_at(&root)
+        );
+        // Unset and empty both mean "use the platform folders"; where those
+        // are cannot be pinned here, only that the override is not used.
+        for home in [None, Some(OsStr::new(""))] {
+            if let Ok(dirs) = AppDirs::resolve_with_home(home) {
+                assert_ne!(dirs, AppDirs::rooted_at(""));
+                assert!(dirs.data_dir.ends_with(crate::APP_ID));
+            }
+        }
+    }
+
+    #[test]
     fn temp_file_names_are_recognized() {
         assert!(is_temp_file_name(".floret-abc123.tmp"));
         assert!(!is_temp_file_name("floret-abc.tmp"));
         assert!(!is_temp_file_name(".floret-abc.md"));
+        assert!(
+            !is_temp_file_name(LOCK_FILE_NAME),
+            "the lock file is never swept"
+        );
     }
 
     #[test]

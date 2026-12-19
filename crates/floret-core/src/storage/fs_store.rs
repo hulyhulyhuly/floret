@@ -3,9 +3,12 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ffi::OsStr;
+use std::fs::{File, TryLockError};
 use std::io::{ErrorKind, Read as _};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Mutex, PoisonError, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Utc};
@@ -13,9 +16,10 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-    CATEGORIES_FILE_NAME, DeleteMode, IMAGE_EXTENSIONS, IMAGES_DIR_NAME, MAX_IMAGE_BYTES,
-    MAX_IMPORT_BYTES, META_DIR_NAME, NOTES_DIR_NAME, NoteStore, SEEDED_MARKER_FILE_NAME,
-    is_temp_file_name, read_lock, remove_file, write_atomic, write_lock,
+    CATEGORIES_FILE_NAME, DeleteMode, IMAGE_EXTENSIONS, IMAGES_DIR_NAME, LOCK_FILE_NAME,
+    MAX_IMAGE_BYTES, MAX_IMPORT_BYTES, META_DIR_NAME, MOVED_MARKER_FILE_NAME, NOTES_DIR_NAME,
+    NoteStore, SEEDED_MARKER_FILE_NAME, is_temp_file_name, read_lock, remove_file, write_atomic,
+    write_lock,
 };
 use crate::error::{CoreError, Result};
 use crate::i18n::{Locale, TextKey};
@@ -28,6 +32,12 @@ const META_SCHEMA_VERSION: u32 = 1;
 const STALE_TEMP_FILE_AGE: Duration = Duration::from_secs(60 * 60);
 /// File extensions accepted by [`FsNoteStore::import_markdown_file`].
 const IMPORT_EXTENSIONS: [&str; 3] = ["md", "markdown", "txt"];
+/// How long an operation waits for another process to release the data
+/// folder lock before failing with [`CoreError::DataDirLocked`]. Operations
+/// hold it for milliseconds; only a stopped or hung process holds it longer,
+/// and the GUI (which calls the store on its main thread) must not freeze
+/// behind one.
+const DATA_DIR_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Contents of `meta/<uuid>.json`: everything about a note except its body.
 ///
@@ -88,10 +98,18 @@ impl NoteMeta {
 /// Production [`NoteStore`]: plain Markdown files plus JSON sidecars under a
 /// data directory (layout in the [module docs](super)).
 ///
-/// All mutations are atomic per file ([`write_atomic`]) and serialized by an
-/// in-process lock, so readers never see a body without its sidecar and
-/// read-modify-write cycles (categories, image clean-up) cannot interleave.
-/// One process should own a data directory at a time.
+/// All mutations are atomic per file ([`write_atomic`]) and serialized, so
+/// readers never see a body without its sidecar and read-modify-write cycles
+/// (categories, image clean-up, [`Self::update_note`]) cannot interleave:
+///
+/// - within the process by an `RwLock` (readers share, writers exclude);
+/// - across processes (the GUI and `floret-cli`, or two stores on one
+///   folder) by an advisory lock on `<data dir>/.floret.lock`: shared for
+///   reads, exclusive for writes, always taken *after* the `RwLock` and
+///   released before it. No operation takes it twice, so it cannot
+///   deadlock; a holder that never lets go makes operations fail with
+///   [`CoreError::DataDirLocked`] after [`DATA_DIR_LOCK_TIMEOUT`] instead
+///   of hanging.
 ///
 /// Reading is self-healing: a note file without a sidecar, or with an
 /// unreadable one, loads with metadata synthesized from file times, and
@@ -100,6 +118,7 @@ impl NoteMeta {
 pub struct FsNoteStore {
     root: PathBuf,
     lock: RwLock<()>,
+    dir_lock: DataDirLockFile,
     /// Lowercase names of images written through this instance. They are
     /// never garbage-collected by it, because the note that references a
     /// just-pasted image may not have been saved yet. Updated only while
@@ -112,8 +131,10 @@ impl FsNoteStore {
     /// Opens (creating if needed) the store rooted at `data_dir` and removes
     /// temp files left behind by crashed writes.
     pub fn open(data_dir: impl Into<PathBuf>) -> Result<Self> {
+        let root: PathBuf = data_dir.into();
         let store = Self {
-            root: data_dir.into(),
+            dir_lock: DataDirLockFile::new(root.join(LOCK_FILE_NAME)),
+            root,
             lock: RwLock::new(()),
             session_images: Mutex::default(),
         };
@@ -165,20 +186,122 @@ impl FsNoteStore {
         self.root.join(SEEDED_MARKER_FILE_NAME)
     }
 
+    fn moved_marker(&self) -> PathBuf {
+        self.root.join(MOVED_MARKER_FILE_NAME)
+    }
+
+    fn ensure_not_moved(&self) -> Result<()> {
+        let marker = self.moved_marker();
+        match std::fs::read_to_string(&marker) {
+            Ok(to) => Err(CoreError::DataDirMoved {
+                from: self.root.clone(),
+                to: PathBuf::from(to.trim_end()),
+            }),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(CoreError::io(&marker, e)),
+        }
+    }
+
+    /// Holds the shared cross-process lock on this data folder so readers can
+    /// still copy or inspect it while every writer in any other process waits
+    /// (and fails with [`CoreError::DataDirLocked`] after
+    /// [`DATA_DIR_LOCK_TIMEOUT`]) until the hold is dropped or marked moved.
+    pub fn hold_off_writers(&self) -> Result<WriterHold> {
+        let dir = self.dir_lock.acquire(LockMode::Shared)?;
+        self.ensure_not_moved()?;
+        Ok(WriterHold {
+            _dir: dir,
+            root: self.root.clone(),
+        })
+    }
+
+    /// Guards a read: the in-process read lock, then the shared
+    /// cross-process lock.
+    fn read_guard(&self) -> Result<StoreGuard<RwLockReadGuard<'_, ()>>> {
+        let local = read_lock(&self.lock);
+        let dir = self.dir_lock.acquire(LockMode::Shared)?;
+        self.ensure_not_moved()?;
+        Ok(StoreGuard {
+            _dir: dir,
+            _local: local,
+        })
+    }
+
+    /// Guards a mutation: the in-process write lock, then the exclusive
+    /// cross-process lock.
+    fn write_guard(&self) -> Result<StoreGuard<RwLockWriteGuard<'_, ()>>> {
+        let local = write_lock(&self.lock);
+        let dir = self.dir_lock.acquire(LockMode::Exclusive)?;
+        self.ensure_not_moved()?;
+        Ok(StoreGuard {
+            _dir: dir,
+            _local: local,
+        })
+    }
+
+    // ----- Atomic updates ----------------------------------------------
+
+    /// Loads note `id`, lets `change` edit it and saves the result, all
+    /// under one exclusive lock: no other thread or process can write in
+    /// between, so `change` may check a precondition (e.g. `updated_at` for
+    /// optimistic concurrency) and rely on it.
+    ///
+    /// `change` returns whether it changed anything; only then is the note
+    /// written (validated like [`NoteStore::save`]). An error from `change`
+    /// aborts without writing. Returns the note as now stored and whether it
+    /// was written.
+    ///
+    /// `change` must not call back into this store: its in-process `RwLock`
+    /// is not reentrant.
+    pub fn update_note<E: From<CoreError>>(
+        &self,
+        id: NoteId,
+        change: impl FnOnce(&mut Note) -> std::result::Result<bool, E>,
+    ) -> std::result::Result<(Note, bool), E> {
+        let _guard = self.write_guard()?;
+        let stored = self.load_unlocked(id)?;
+        let mut note = stored.clone();
+        if !change(&mut note)? {
+            return Ok((stored, false));
+        }
+        let category = normalize_category(&note.category)?;
+        self.write_note_unlocked(&note, category.as_ref())?;
+        // What a later `load` returns (trimmed category, sanitized geometry).
+        Ok((self.load_unlocked(id)?, true))
+    }
+
+    /// Loads note `id`, runs `check` on it and removes it under one exclusive
+    /// lock. If `check` returns an error, the note is left untouched.
+    ///
+    /// `check` must not call back into this store: its in-process `RwLock` is
+    /// not reentrant.
+    pub fn delete_if<E: From<CoreError>>(
+        &self,
+        id: NoteId,
+        mode: DeleteMode,
+        check: impl FnOnce(&Note) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        let _guard = self.write_guard()?;
+        let stored = self.load_unlocked(id)?;
+        check(&stored)?;
+        self.delete_unlocked(id, mode)?;
+        Ok(())
+    }
+
     // ----- Categories --------------------------------------------------
 
     /// Every category: the ones in `categories.json` (creation order) followed
     /// by any other category still used by a note (sorted), so a category
     /// never disappears while notes are filed under it.
     pub fn list_categories(&self) -> Result<Vec<CategoryName>> {
-        let _guard = read_lock(&self.lock);
+        let _guard = self.read_guard()?;
         self.categories_unlocked()
     }
 
     /// Creates an empty category and returns its normalized name.
     pub fn create_category(&self, name: &str) -> Result<CategoryName> {
         let name = CategoryName::new(name)?;
-        let _guard = write_lock(&self.lock);
+        let _guard = self.write_guard()?;
         if self.categories_unlocked()?.contains(&name) {
             return Err(CoreError::CategoryExists(name.into_string()));
         }
@@ -194,7 +317,7 @@ impl FsNoteStore {
     pub fn rename_category(&self, old: &str, new: &str) -> Result<usize> {
         let new = CategoryName::new(new)?;
         let old = old.trim();
-        let _guard = write_lock(&self.lock);
+        let _guard = self.write_guard()?;
         let all = self.categories_unlocked()?;
         if !all.iter().any(|name| name.as_str() == old) {
             return Err(CoreError::CategoryNotFound(old.to_owned()));
@@ -222,7 +345,7 @@ impl FsNoteStore {
     /// uncategorized. Returns how many notes moved.
     pub fn delete_category(&self, name: &str) -> Result<usize> {
         let name = name.trim();
-        let _guard = write_lock(&self.lock);
+        let _guard = self.write_guard()?;
         if !self
             .categories_unlocked()?
             .iter()
@@ -267,7 +390,7 @@ impl FsNoteStore {
                 .filter(|stem| !stem.is_empty());
         }
 
-        let _guard = write_lock(&self.lock);
+        let _guard = self.write_guard()?;
         self.write_note_unlocked(&note, category.as_ref())?;
         Ok(note)
     }
@@ -276,7 +399,7 @@ impl FsNoteStore {
     /// atomically.
     pub fn export_markdown_file(&self, id: NoteId, dest: &Path) -> Result<()> {
         let body = {
-            let _guard = read_lock(&self.lock);
+            let _guard = self.read_guard()?;
             self.read_body_unlocked(id)?
         };
         write_atomic(dest, body.as_bytes())
@@ -299,7 +422,7 @@ impl FsNoteStore {
         // the whole protect-then-write sequence: the clean-up either finishes
         // before this image exists, or starts after it is protected. Pastes
         // still run concurrently with each other and with readers.
-        let _guard = read_lock(&self.lock);
+        let _guard = self.read_guard()?;
         lock_mutex(&self.session_images).insert(file_name.to_lowercase());
         write_atomic(&self.images_dir().join(&file_name), bytes)?;
         Ok(format!("{IMAGES_DIR_NAME}/{file_name}"))
@@ -368,7 +491,7 @@ impl FsNoteStore {
     /// the run waits for it, so it can never be deleted between being
     /// written and being protected.
     pub fn clean_unused_images_with(&self, mode: DeleteMode) -> Result<usize> {
-        let _guard = write_lock(&self.lock);
+        let _guard = self.write_guard()?;
         let referenced = self.referenced_images_unlocked()?;
         let protected = lock_mutex(&self.session_images).clone();
 
@@ -409,7 +532,7 @@ impl FsNoteStore {
     /// written either way, so deleting every note later never brings the
     /// welcome note back.
     pub fn seed_welcome_note_if_empty(&self, locale: Locale) -> Result<Option<Note>> {
-        let _guard = write_lock(&self.lock);
+        let _guard = self.write_guard()?;
         let marker = self.seeded_marker();
         if marker.try_exists().map_err(|e| CoreError::io(&marker, e))? {
             return Ok(None);
@@ -428,7 +551,7 @@ impl FsNoteStore {
         Ok(seeded)
     }
 
-    // ----- Internals (callers hold `self.lock`) --------------------------
+    // ----- Internals (callers hold a `read_guard` or `write_guard`) ------
 
     /// Ids of well-formed note files, sorted. Anything else in the notes
     /// directory is skipped with a warning.
@@ -612,6 +735,25 @@ impl FsNoteStore {
         write_atomic(&path, &json)
     }
 
+    fn delete_unlocked(&self, id: NoteId, mode: DeleteMode) -> Result<()> {
+        let note_path = self.note_path(id);
+        let meta_path = self.meta_path(id);
+        let exists = note_path
+            .try_exists()
+            .map_err(|e| CoreError::io(&note_path, e))?;
+        if !exists {
+            if let Err(error) = remove_if_exists(&meta_path) {
+                tracing::warn!(path = %meta_path.display(), %error, "could not remove orphaned sidecar");
+            }
+            return Err(CoreError::NoteNotFound(id));
+        }
+        remove_file(&note_path, mode)?;
+        if let Err(error) = remove_if_exists(&meta_path) {
+            tracing::warn!(path = %meta_path.display(), %error, "note deleted but its sidecar could not be removed");
+        }
+        Ok(())
+    }
+
     /// Lowercase image file names referenced by any Markdown file in the
     /// notes directory (well-formed note or not), in raw and
     /// percent-decoded form.
@@ -646,7 +788,7 @@ impl NoteStore for FsNoteStore {
     /// All readable notes ordered by id. A note that fails to load is
     /// skipped with a warning so one damaged file cannot hide all others.
     fn list(&self) -> Result<Vec<Note>> {
-        let _guard = read_lock(&self.lock);
+        let _guard = self.read_guard()?;
         let ids = self.note_ids_unlocked()?;
         let mut notes = Vec::with_capacity(ids.len());
         for id in ids {
@@ -659,7 +801,7 @@ impl NoteStore for FsNoteStore {
     }
 
     fn load(&self, id: NoteId) -> Result<Note> {
-        let _guard = read_lock(&self.lock);
+        let _guard = self.read_guard()?;
         self.load_unlocked(id)
     }
 
@@ -668,30 +810,180 @@ impl NoteStore for FsNoteStore {
     /// list if new. Unchanged files are not rewritten.
     fn save(&self, note: &Note) -> Result<()> {
         let category = normalize_category(&note.category)?;
-        let _guard = write_lock(&self.lock);
+        let _guard = self.write_guard()?;
         self.write_note_unlocked(note, category.as_ref())
     }
 
     /// Removes the note file according to `mode` and its sidecar
     /// permanently (a note restored from the trash self-heals without it).
     fn delete(&self, id: NoteId, mode: DeleteMode) -> Result<()> {
-        let _guard = write_lock(&self.lock);
-        let note_path = self.note_path(id);
-        let meta_path = self.meta_path(id);
-        let exists = note_path
-            .try_exists()
-            .map_err(|e| CoreError::io(&note_path, e))?;
-        if !exists {
-            if let Err(error) = remove_if_exists(&meta_path) {
-                tracing::warn!(path = %meta_path.display(), %error, "could not remove orphaned sidecar");
+        let _guard = self.write_guard()?;
+        self.delete_unlocked(id, mode)
+    }
+}
+
+/// Shared cross-process hold acquired before copying a data folder elsewhere;
+/// see [`FsNoteStore::hold_off_writers`].
+#[derive(Debug)]
+pub struct WriterHold {
+    _dir: DataDirLock,
+    root: PathBuf,
+}
+
+impl WriterHold {
+    /// Marks the source folder as moved to `to` before releasing the hold.
+    /// Writers that were waiting on the hold then fail with
+    /// [`CoreError::DataDirMoved`] instead of writing where nobody reads.
+    pub fn mark_moved(self, to: &Path) -> Result<()> {
+        let marker = self.root.join(MOVED_MARKER_FILE_NAME);
+        write_atomic(&marker, to.display().to_string().as_bytes())
+    }
+}
+
+/// Both locks of one store operation. Fields drop in declaration order, so
+/// the cross-process lock is released before the in-process guard: the
+/// reverse of the order they were taken in.
+struct StoreGuard<G> {
+    _dir: DataDirLock,
+    _local: G,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockMode {
+    Shared,
+    Exclusive,
+}
+
+/// The data folder's cross-process lock file ([`LOCK_FILE_NAME`]).
+///
+/// Every operation opens its own handle. Advisory locks belong to an open
+/// file description (`flock`) or a handle (`LockFileEx`), and std leaves
+/// re-locking one handle unspecified: threads sharing a handle would release
+/// each other's shared locks. Exclusion between threads is the `RwLock`'s
+/// job; this lock only orders this process against others.
+#[derive(Debug)]
+struct DataDirLockFile {
+    path: PathBuf,
+    timeout: Duration,
+    /// Whether the "running without a cross-process lock" warning was
+    /// logged, so a filesystem without lock support does not flood the log.
+    degraded_warned: AtomicBool,
+}
+
+impl DataDirLockFile {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            timeout: DATA_DIR_LOCK_TIMEOUT,
+            degraded_warned: AtomicBool::new(false),
+        }
+    }
+
+    /// Takes the lock in `mode`, waiting at most `self.timeout` for another
+    /// process to release a conflicting one.
+    ///
+    /// The uncontended case is a single non-blocking attempt. Otherwise a
+    /// helper thread makes the blocking call, so the wait is queued and
+    /// woken by the kernel (polling would starve behind a process running
+    /// operations back to back) yet still bounded: on timeout the caller
+    /// gets [`CoreError::DataDirLocked`] and the helper releases the lock
+    /// as soon as it gets it.
+    ///
+    /// Where the lock file cannot be opened or the filesystem cannot lock
+    /// (some network mounts), the operation runs unlocked after one warning:
+    /// that is how every operation ran before this lock existed, and a
+    /// library must stay usable there.
+    fn acquire(&self, mode: LockMode) -> Result<DataDirLock> {
+        let Some(file) = self.open() else {
+            return Ok(DataDirLock(None));
+        };
+        let attempt = match mode {
+            LockMode::Shared => file.try_lock_shared(),
+            LockMode::Exclusive => file.try_lock(),
+        };
+        match attempt {
+            Ok(()) => return Ok(DataDirLock(Some(file))),
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(error)) => {
+                self.warn_degraded(&error);
+                return Ok(DataDirLock(None));
             }
-            return Err(CoreError::NoteNotFound(id));
         }
-        remove_file(&note_path, mode)?;
-        if let Err(error) = remove_if_exists(&meta_path) {
-            tracing::warn!(path = %meta_path.display(), %error, "note deleted but its sidecar could not be removed");
+
+        let (sender, receiver) = mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("floret-data-lock".to_owned())
+            .spawn(move || {
+                let locked = match mode {
+                    LockMode::Shared => file.lock_shared(),
+                    LockMode::Exclusive => file.lock(),
+                };
+                // Wrapped first, so a lock nobody receives any more (the
+                // caller timed out) is unlocked when the message is dropped,
+                // here or in the channel.
+                let _ = sender.send(locked.map(|()| DataDirLock(Some(file))));
+            })
+            .map_err(|e| CoreError::io(&self.path, e))?;
+        match receiver.recv_timeout(self.timeout) {
+            Ok(Ok(lock)) => Ok(lock),
+            Ok(Err(error)) => {
+                self.warn_degraded(&error);
+                Ok(DataDirLock(None))
+            }
+            Err(RecvTimeoutError::Timeout) => Err(CoreError::DataDirLocked(
+                self.path.parent().unwrap_or(&self.path).to_owned(),
+            )),
+            Err(RecvTimeoutError::Disconnected) => Err(CoreError::io(
+                &self.path,
+                std::io::Error::other("the data folder lock helper thread failed"),
+            )),
         }
-        Ok(())
+    }
+
+    /// A fresh handle on the lock file, created if missing. A read-only
+    /// library (no permission to create or write it) falls back to a
+    /// read-only handle, which locks just as well.
+    fn open(&self) -> Option<File> {
+        let writable = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&self.path);
+        match writable.or_else(|_| File::open(&self.path)) {
+            Ok(file) => Some(file),
+            Err(error) => {
+                self.warn_degraded(&error);
+                None
+            }
+        }
+    }
+
+    fn warn_degraded(&self, error: &std::io::Error) {
+        if !self.degraded_warned.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                path = %self.path.display(),
+                %error,
+                "cannot lock the data folder; other Floret processes are not kept out"
+            );
+        }
+    }
+}
+
+/// A held cross-process lock (or `None` when running unlocked; see
+/// [`DataDirLockFile::acquire`]).
+#[derive(Debug)]
+struct DataDirLock(Option<File>);
+
+impl Drop for DataDirLock {
+    fn drop(&mut self) {
+        // Closing the handle releases the lock too, but Windows may do that
+        // lazily; unlocking explicitly lets a waiting process in at once.
+        if let Some(file) = &self.0
+            && let Err(error) = file.unlock()
+        {
+            tracing::debug!(%error, "could not release the data folder lock");
+        }
     }
 }
 
@@ -905,6 +1197,7 @@ fn percent_decode(input: &str) -> Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::time::Instant;
 
     use chrono::TimeZone;
     use tempfile::TempDir;
@@ -1874,6 +2167,207 @@ mod tests {
         assert_eq!(store.list_categories().expect("categories").len(), 4);
     }
 
+    /// Two stores on one folder share no in-process lock, exactly like the
+    /// GUI and `floret-cli`: only the lock file keeps them apart. Without
+    /// it, `categories.json` and the shared note lose updates, and readers
+    /// catch a body whose sidecar is not written yet.
+    #[test]
+    fn two_stores_on_one_folder_never_lose_updates() {
+        const THREADS_PER_STORE: usize = 2;
+        // Every write is fsynced; a few rounds already interleave plenty.
+        const ROUNDS: usize = 8;
+
+        let (dir, first) = store();
+        let second = FsNoteStore::open(dir.path().join("data")).expect("second store");
+        let shared = Note::new("shared");
+        first.save(&shared).expect("save shared");
+        let stores = [Arc::new(first), Arc::new(second)];
+
+        let workers: Vec<_> = stores
+            .iter()
+            .enumerate()
+            .flat_map(|(s, store)| (0..THREADS_PER_STORE).map(move |t| (s, t, Arc::clone(store))))
+            .map(|(s, t, store)| {
+                std::thread::spawn(move || {
+                    for i in 0..ROUNDS {
+                        let tag = format!("S{s}T{t}R{i}");
+                        store.create_category(&tag).expect("create category");
+                        store
+                            .update_note(shared.id, |note| {
+                                note.set_body(format!("{}\n{tag}", note.body));
+                                Ok::<_, CoreError>(true)
+                            })
+                            .expect("append to shared note");
+                        // Body and category agree, so a reader that saw one
+                        // without the other is caught below.
+                        store.save(&note_in(&tag, &tag)).expect("save note");
+                        for note in store.list().expect("list while writing") {
+                            if note.id != shared.id {
+                                assert_eq!(note.body, note.category, "torn note seen");
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().expect("join worker");
+        }
+
+        let tags: Vec<String> = (0..stores.len())
+            .flat_map(|s| {
+                (0..THREADS_PER_STORE)
+                    .flat_map(move |t| (0..ROUNDS).map(move |i| format!("S{s}T{t}R{i}")))
+            })
+            .collect();
+        let reopened = FsNoteStore::open(dir.path().join("data")).expect("reopen");
+        let mut categories = category_names(&reopened);
+        categories.sort();
+        let mut expected = tags.clone();
+        expected.sort();
+        assert_eq!(categories, expected, "no category creation was lost");
+
+        let body = reopened.load(shared.id).expect("shared").body;
+        for tag in &tags {
+            assert_eq!(
+                body.lines().filter(|line| line == tag).count(),
+                1,
+                "{tag} appended exactly once"
+            );
+        }
+        assert_eq!(reopened.list().expect("list").len(), tags.len() + 1);
+    }
+
+    #[test]
+    fn a_lock_held_by_another_process_is_waited_for_then_reported() {
+        let (_dir, mut store) = store();
+        store.dir_lock.timeout = Duration::from_millis(50);
+        let note = Note::new("before");
+        store.save(&note).expect("save");
+        let lock_path = store.data_dir().join(LOCK_FILE_NAME);
+        assert!(lock_path.is_file(), "created on first use");
+        // A separate handle behaves like another process's.
+        let other = File::options()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .expect("open lock file");
+
+        other.lock_shared().expect("shared lock elsewhere");
+        assert_eq!(store.load(note.id).expect("readers share"), note);
+        let mut edited = note.clone();
+        edited.set_body("after");
+        assert!(matches!(
+            store.save(&edited),
+            Err(CoreError::DataDirLocked(dir)) if dir == store.data_dir()
+        ));
+        other.unlock().expect("unlock");
+
+        other.lock().expect("exclusive lock elsewhere");
+        assert!(matches!(store.list(), Err(CoreError::DataDirLocked(_))));
+        assert!(matches!(
+            store.create_category("Blocked"),
+            Err(CoreError::DataDirLocked(_))
+        ));
+        other.unlock().expect("unlock");
+
+        assert_eq!(store.load(note.id).expect("load").body, "before");
+        assert!(category_names(&store).is_empty(), "nothing was written");
+        store.save(&edited).expect("save once released");
+        assert_eq!(store.load(note.id).expect("load").body, "after");
+    }
+
+    #[test]
+    fn a_waiting_writer_proceeds_as_soon_as_the_lock_is_released() {
+        let (_dir, store) = store();
+        let lock_path = store.data_dir().join(LOCK_FILE_NAME);
+        let other = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .expect("open lock file");
+        other.lock().expect("exclusive lock elsewhere");
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            other.unlock().expect("unlock");
+        });
+        let started = Instant::now();
+        store.create_category("Waited").expect("waits, then writes");
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        releaser.join().expect("join");
+        assert_eq!(category_names(&store), vec!["Waited"]);
+    }
+
+    #[derive(Debug)]
+    enum UpdateError {
+        Core(CoreError),
+        Precondition,
+    }
+
+    impl From<CoreError> for UpdateError {
+        fn from(error: CoreError) -> Self {
+            Self::Core(error)
+        }
+    }
+
+    #[test]
+    fn update_note_writes_only_accepted_valid_changes() {
+        let (_dir, store) = store();
+        let note = note_in("# Body", "Work");
+        store.save(&note).expect("save");
+        let path = store.note_path(note.id);
+        let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        set_mtime(&path, old);
+
+        let refused = store.update_note(note.id, |note| {
+            note.set_body("refused");
+            Err::<bool, _>(UpdateError::Precondition)
+        });
+        assert!(matches!(refused, Err(UpdateError::Precondition)));
+        let (unchanged, written) = store
+            .update_note(note.id, |note| {
+                note.set_body("discarded");
+                Ok::<_, CoreError>(false)
+            })
+            .expect("no-op");
+        assert!(!written);
+        assert_eq!(unchanged.body, "# Body", "the stored note is returned");
+        assert_eq!(
+            std::fs::metadata(&path)
+                .expect("meta")
+                .modified()
+                .expect("mtime"),
+            old,
+            "nothing was rewritten"
+        );
+
+        let invalid = store.update_note(note.id, |note| {
+            note.category = "a/b".into();
+            Ok::<_, CoreError>(true)
+        });
+        assert!(matches!(invalid, Err(CoreError::InvalidCategory(_))));
+
+        let (updated, written) = store
+            .update_note(note.id, |note| {
+                note.set_body("# Edited");
+                note.category = "  Home ".into();
+                Ok::<_, CoreError>(true)
+            })
+            .expect("update");
+        assert!(written);
+        assert_eq!(updated.category, "Home", "returned as stored");
+        assert_eq!(store.load(note.id).expect("load"), updated);
+        assert_eq!(category_names(&store), vec!["Work", "Home"]);
+
+        let missing = NoteId::new();
+        assert!(matches!(
+            store.update_note(missing, |_| Ok::<_, UpdateError>(true)),
+            Err(UpdateError::Core(CoreError::NoteNotFound(id))) if id == missing
+        ));
+    }
+
     #[test]
     fn helper_edge_cases() {
         assert_eq!(percent_decode("a%20b"), "a b");
@@ -1902,5 +2396,62 @@ mod tests {
             note_id_from_file_name(OsStr::new(&format!("{}.md", id.as_uuid().simple()))),
             None
         );
+    }
+
+    #[test]
+    fn hold_off_writers_blocks_other_stores_then_mark_moved_redirects() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("source");
+        let target = dir.path().join("target");
+        let store_a = FsNoteStore::open(&source).expect("open a");
+        let mut store_b = FsNoteStore::open(&source).expect("open b");
+        store_b.dir_lock.timeout = Duration::from_millis(80);
+
+        let note = Note::new("# Original");
+        store_a.save(&note).expect("save");
+
+        let hold = store_a.hold_off_writers().expect("hold");
+        // Readers continue while writers are blocked.
+        assert_eq!(store_b.load(note.id).expect("read").body, "# Original");
+        assert!(matches!(
+            store_b.save(&Note::new("# Blocked")),
+            Err(CoreError::DataDirLocked(_))
+        ));
+
+        hold.mark_moved(&target).expect("mark moved");
+        assert!(matches!(
+            store_b.load(note.id),
+            Err(CoreError::DataDirMoved { ref from, ref to })
+                if from == &source && to == &target
+        ));
+        assert!(matches!(
+            store_b.save(&Note::new("# After move")),
+            Err(CoreError::DataDirMoved { ref from, ref to })
+                if from == &source && to == &target
+        ));
+    }
+
+    #[test]
+    fn delete_if_checks_precondition_under_lock() {
+        let (_dir, store) = store();
+        let note = Note::new("# Keep me");
+        store.save(&note).expect("save");
+
+        let refused = store.delete_if(note.id, DeleteMode::Permanent, |_| {
+            Err::<(), _>(UpdateError::Precondition)
+        });
+        assert!(matches!(refused, Err(UpdateError::Precondition)));
+        assert_eq!(store.load(note.id).expect("still exists").body, "# Keep me");
+
+        store
+            .delete_if::<UpdateError>(note.id, DeleteMode::Permanent, |loaded| {
+                assert_eq!(loaded.body, "# Keep me");
+                Ok(())
+            })
+            .expect("delete");
+        assert!(matches!(
+            store.load(note.id),
+            Err(CoreError::NoteNotFound(id)) if id == note.id
+        ));
     }
 }

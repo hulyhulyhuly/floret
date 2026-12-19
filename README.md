@@ -258,6 +258,47 @@ FLORET_HOME="$PWD/.floret" cargo run
 $env:FLORET_HOME = "$PWD\.floret"; cargo run
 ```
 
+### CLI for scripts and AI agents (`floret-cli`)
+
+Floret ships an optional, GUI-free command-line companion (`floret-cli`) that
+operates directly on the same Markdown library and automatically notifies a
+running Floret GUI instance over local IPC so changes appear immediately.
+
+```sh
+cargo build --release -p floret-cli --bin floret-cli
+
+floret-cli info --json
+floret-cli note list --pinned --json
+floret-cli note create --title "Release checklist" --category Work --stdin --json <<'EOF'
+- [ ] Run cross-platform CI
+- [ ] Tag release
+EOF
+floret-cli task list <id-or-prefix> --json
+floret-cli task toggle <id-or-prefix> 0 --if-unmodified-since <updated_at> --json
+floret-cli tile open <id-or-prefix> --layer always-on-top --json
+```
+
+Key properties for agents and automation:
+
+- **Works online or offline**: reads and writes the plain-file store under a
+  cross-process advisory lock (`.floret.lock`). When the GUI is running,
+  mutations send a best-effort reload or tile notification over the existing
+  single-instance IPC channel (`gui_notified: true` reports delivery, not that
+  the UI has already processed it). The app merges field-level changes made
+  elsewhere, while an open editor with unsaved text still wins over a
+  concurrent CLI body edit (see [Cross-process concurrency](docs/ARCHITECTURE.md#cross-process-concurrency)).
+- **Structured JSON & stable exit codes**: pass `--json` for machine-readable
+  stdout and structured error JSON on stderr (`error.code`, `error.message`,
+  `error.retryable`). Exit codes: `0` success, `1` I/O or internal error, `2`
+  usage / validation error, `3` not found / ambiguous id, `4`
+  `--if-unmodified-since` conflict, `5` busy (data folder locked or moved;
+  retryable), `6` Floret app is not running.
+- **Full IDs, prefixes & optimistic locking**: commands accept full UUIDs or
+  unique prefixes (≥ 4 hex digits; `--permanent` deletion requires a full UUID,
+  and agents should persist `id` rather than `short_id`). Write commands that
+  take `--if-unmodified-since` (`note update`, `note append`, `note delete`,
+  `task toggle`) refuse to apply on top of a newer content edit (exit `4`).
+
 ### Keyboard shortcuts
 
 `Ctrl` on Windows and Linux, `Cmd` on macOS. Press `Ctrl/Cmd+/` at any time to
@@ -334,13 +375,15 @@ the sidecars carry a `schema_version` for future migrations.
 
 ## Architecture
 
-Floret is a three-crate Cargo workspace with strictly one-directional
+Floret is a four-crate Cargo workspace with strictly one-directional
 dependencies:
 
 ```text
-floret-app  (bin: floret)   GPUI + gpui-kit UI, app state, windows, commands
-├── floret-core             GUI-free domain model, storage, config, i18n, Markdown helpers
-└── floret-platform         OS integration: tray, hotkeys, autostart, single instance, locale, window hints
+floret-app  (bin: floret)       GPUI + gpui-kit UI, app state, windows, commands
+├── floret-core                 GUI-free domain model, storage, config, i18n, Markdown helpers
+└── floret-platform             OS integration: tray, hotkeys, autostart, single instance, locale, window hints
+
+floret-cli  (bin: floret-cli)   GUI-free CLI for scripts and AI agents (depends on floret-core & floret-platform)
 ```
 
 `floret-core` and `floret-platform` do not depend on each other, and neither

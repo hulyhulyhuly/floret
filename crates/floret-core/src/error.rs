@@ -74,6 +74,19 @@ pub enum CoreError {
     /// they are refused until the move finishes.
     #[error("the data folder is being moved; try again when the move has finished")]
     DataDirBusy,
+
+    /// Another process kept the data folder's lock file (`.floret.lock`)
+    /// locked longer than [`crate::storage::FsNoteStore`] waits; nothing was
+    /// read or written.
+    #[error("the data folder {0} is locked by another Floret process; try again")]
+    DataDirLocked(PathBuf),
+
+    /// The library was moved out of `from` (it holds a
+    /// [`crate::storage::MOVED_MARKER_FILE_NAME`] marker): what is left there
+    /// is a stale copy, so nothing is read from or written to it. Resolving
+    /// the data folder again (from the settings) finds `to`.
+    #[error("the library in {from} moved to {to}; run the command again")]
+    DataDirMoved { from: PathBuf, to: PathBuf },
 }
 
 impl CoreError {
