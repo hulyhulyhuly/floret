@@ -23,43 +23,63 @@ use gpui_kit::base::{Root, SelectableText};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{
-    Selectable as _, Sizable as _, StyledExt as _, TITLE_BAR_HEIGHT, TitleBar, h_flex, v_flex,
+    ActiveTheme as _, Selectable as _, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Bounds, Context, Entity, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    ParentElement as _, Pixels, Render, StatefulInteractiveElement as _, Styled as _, Subscription,
-    Task, Window, WindowBackgroundAppearance, WindowBounds, WindowOptions, div, point, px, size,
+    ParentElement as _, Pixels, Render, Size, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, Window, WindowBackgroundAppearance, WindowBounds, WindowOptions, div,
+    point, px, size,
 };
 
 use crate::assets::Lucide;
 use crate::markdown_plugins::{PreparedMarkdown, TaskToggleHandler};
 use crate::state::{AppEvent, AppState, FloretAppGlobal, TileLayer, WindowSlot};
 use crate::text::{AppText, tr, tr_app};
-use crate::theme::{NotePalette, note_palette_for};
+use crate::theme::{NotePalette, note_palette_for, note_text_size, scaled_px, ui_rems};
 use crate::views::editor::NoteEditorPane;
-use crate::views::open_in_slot_with;
 use crate::views::widgets::{
-    color_dot, color_swatches, empty_state, show_window_toast, title_bar_controls,
+    color_dot, color_swatches, empty_state, show_window_toast, title_bar, title_bar_controls,
 };
+use crate::views::{TITLE_BAR_HEIGHT_AT_100, open_in_slot_with, title_bar_window_options};
 
 /// Geometry is written this long after the last move or resize.
 const GEOMETRY_SAVE_DELAY: Duration = Duration::from_millis(600);
+/// The smallest tile at 100 % UI scale.
 const TILE_MIN_WIDTH: f32 = 200.;
 const TILE_MIN_HEIGHT: f32 = 120.;
 /// The header's own close button. macOS tiles close with the traffic
 /// lights (the title bar keeps them), so a second close button would only
 /// duplicate the red one.
 const SHOW_CLOSE_BUTTON: bool = !cfg!(target_os = "macos");
-/// Below this width the color dots fold into a menu so the title keeps some
-/// room. macOS reserves space for the traffic lights on the left but has no
-/// close button on the right (see [`SHOW_CLOSE_BUTTON`]).
-const COMPACT_HEADER_WIDTH: f32 = if cfg!(target_os = "macos") {
-    346.
+/// gpui-component's title bar start padding, which does not scale: on macOS
+/// it is the room the native traffic lights take.
+const HEADER_START_PADDING: f32 = if cfg!(target_os = "macos") { 80. } else { 12. };
+/// The width the header's title and controls want at 100 % UI scale before
+/// the color dots fold into a menu. macOS has no close button on the right
+/// (see [`SHOW_CLOSE_BUTTON`]).
+const COMPACT_HEADER_CONTENT_WIDTH: f32 = if cfg!(target_os = "macos") {
+    266.
 } else {
-    300.
+    288.
 };
+
+/// Below this tile width the color dots fold into a menu so the title keeps
+/// some room. The controls grow with the UI scale (`rem`), the start padding
+/// does not.
+fn compact_header_width(rem: Pixels) -> Pixels {
+    px(HEADER_START_PADDING) + ui_rems(COMPACT_HEADER_CONTENT_WIDTH).to_pixels(rem)
+}
+
+/// The smallest tile at `scale`, so the header controls stay reachable.
+fn tile_min_size(scale: f32) -> Size<Pixels> {
+    size(
+        scaled_px(TILE_MIN_WIDTH, scale),
+        scaled_px(TILE_MIN_HEIGHT, scale),
+    )
+}
 /// Opacities at or above this count as opaque (slider rounding).
 const OPAQUE_THRESHOLD: f32 = 0.995;
 /// Windows raises a window when it is activated, so a tile pinned to the
@@ -80,21 +100,25 @@ pub fn restore_tile_window(note_id: NoteId, cx: &mut App) {
 
 fn open_tile(note_id: NoteId, activate: bool, cx: &mut App) {
     let state = FloretAppGlobal::state(cx);
-    let (note, opacity) = {
+    let (note, opacity, scale) = {
         let state = state.read(cx);
         let Some(note) = state.note(note_id) else {
             return;
         };
-        (note.clone(), state.config().tile_opacity)
+        let config = state.config();
+        (note.clone(), config.tile_opacity, config.ui_scale)
     };
+    let min_size = tile_min_size(scale);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(tile_bounds(
             note.geometry.sanitized(),
+            min_size,
+            scaled_px(TITLE_BAR_HEIGHT_AT_100, scale),
             cx,
         ))),
-        window_min_size: Some(size(px(TILE_MIN_WIDTH), px(TILE_MIN_HEIGHT))),
+        window_min_size: Some(min_size),
         window_background: background_appearance(opacity),
-        ..TitleBar::window_options()
+        ..title_bar_window_options(scale)
     };
     if !note.tile_open {
         state.update(cx, |state, cx| state.set_note_tile_open(note_id, true, cx));
@@ -147,11 +171,22 @@ pub fn hide_tile_windows(cx: &mut App) {
 
 /// The saved bounds, or the same size centered on the primary display when
 /// the saved spot is on no display any more (a monitor was unplugged): the
-/// header must be reachable to drag the tile.
-fn tile_bounds(geometry: NoteGeometry, cx: &App) -> Bounds<Pixels> {
-    let tile_size = size(px(geometry.width), px(geometry.height));
+/// header (`header_height` tall) must be reachable to drag the tile.
+///
+/// The saved size is kept as the user left it, but never below `min_size`:
+/// a tile saved at a smaller UI scale grows to fit its scaled header.
+fn tile_bounds(
+    geometry: NoteGeometry,
+    min_size: Size<Pixels>,
+    header_height: Pixels,
+    cx: &App,
+) -> Bounds<Pixels> {
+    let tile_size = size(
+        px(geometry.width).max(min_size.width),
+        px(geometry.height).max(min_size.height),
+    );
     let saved = Bounds::new(point(px(geometry.x), px(geometry.y)), tile_size);
-    let header = Bounds::new(saved.origin, size(tile_size.width, TITLE_BAR_HEIGHT));
+    let header = Bounds::new(saved.origin, size(tile_size.width, header_height));
     let displays = cx.displays();
     let reachable = displays.is_empty()
         || displays
@@ -380,6 +415,7 @@ impl TileView {
         match event {
             AppEvent::ConfigChanged => {
                 self.sync_opacity(window, cx);
+                self.fit_min_size(window, cx);
                 // Locale changes rename "Untitled".
                 self.window_title.clear();
                 self.sync_window(window, cx);
@@ -389,6 +425,21 @@ impl TileView {
                 show_window_toast(message.clone(), *is_error, window, cx);
             }
             _ => {}
+        }
+    }
+
+    /// Grows the tile to the minimum size of the current UI scale. The OS
+    /// minimum is fixed when the window opens, so after zooming in a small
+    /// tile could otherwise leave its header controls out of reach.
+    fn fit_min_size(&self, window: &mut Window, cx: &App) {
+        let min = tile_min_size(self.app.read(cx).config().ui_scale);
+        let viewport = window.viewport_size();
+        let fitted = size(
+            viewport.width.max(min.width),
+            viewport.height.max(min.height),
+        );
+        if fitted != viewport {
+            window.resize(fitted);
         }
     }
 
@@ -548,7 +599,7 @@ impl TileView {
         let current_color = note.color;
         let layer = TileLayer::of(note);
         let editing = self.editor.is_some();
-        let compact = window.viewport_size().width < px(COMPACT_HEADER_WIDTH);
+        let compact = window.viewport_size().width < compact_header_width(cx.theme().font_size);
         let title = note.display_title(tr(cx, TextKey::Untitled));
         let set_color = move |color: NoteColor, cx: &mut App| {
             let state = FloretAppGlobal::state(cx);
@@ -559,7 +610,7 @@ impl TileView {
             Button::new("tile-color")
                 .ghost()
                 .xsmall()
-                .child(color_dot(current_color, px(10.), cx))
+                .child(color_dot(current_color, ui_rems(10.), cx))
                 .tooltip(tr(cx, TextKey::ColorLabel))
                 .dropdown_menu(move |menu, _, cx| {
                     NoteColor::ALL.into_iter().fold(menu, |menu, color| {
@@ -572,7 +623,7 @@ impl TileView {
                 })
                 .into_any_element()
         } else {
-            color_swatches(current_color, px(9.), cx, move |color, _, cx| {
+            color_swatches(current_color, ui_rems(9.), cx, move |color, _, cx| {
                 set_color(color, cx);
             })
             .into_any_element()
@@ -584,13 +635,13 @@ impl TileView {
         let separator = div()
             .flex_none()
             .w(px(1.))
-            .h(px(14.))
+            .h(ui_rems(14.))
             .mx_0p5()
             .bg(palette.border);
 
         // A touch more opaque than the paper so the header reads as a band.
         let header_bg = palette.header_bg.opacity((opacity + 0.15).min(1.0));
-        TitleBar::new()
+        title_bar()
             .window_controls(false)
             .bg(header_bg)
             .border_color(palette.border)
@@ -703,7 +754,7 @@ impl TileView {
             return empty_state(tr_app(cx, AppText::EmptyNote), cx).into_any_element();
         }
         let config = self.app.read(cx).config();
-        let font_size = px(f32::from(config.font_size));
+        let font_size = note_text_size(config);
         if config.tile_render_markdown {
             let note_id = self.note_id;
             // The text the clicked checkbox belongs to; see
@@ -795,5 +846,28 @@ mod tests {
             background_appearance(0.6),
             WindowBackgroundAppearance::Transparent
         );
+    }
+
+    #[test]
+    fn compact_header_threshold_scales_all_but_the_start_padding() {
+        // The thresholds the header was tuned with at 100 %.
+        let at_100 = if cfg!(target_os = "macos") {
+            346.
+        } else {
+            300.
+        };
+        assert_eq!(compact_header_width(px(16.)), px(at_100));
+        // At 150 % the controls need half as much room again; the traffic
+        // light padding stays.
+        let at_150 = HEADER_START_PADDING + COMPACT_HEADER_CONTENT_WIDTH * 1.5;
+        assert_eq!(compact_header_width(px(24.)), px(at_150));
+        assert!(compact_header_width(px(12.)) < px(at_100));
+    }
+
+    #[test]
+    fn tile_minimum_follows_the_ui_scale() {
+        assert_eq!(tile_min_size(1.0), size(px(200.), px(120.)));
+        assert_eq!(tile_min_size(1.5), size(px(300.), px(180.)));
+        assert_eq!(tile_min_size(f32::NAN), tile_min_size(1.0));
     }
 }

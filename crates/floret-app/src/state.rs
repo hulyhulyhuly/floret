@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use floret_core::config::AppConfig;
+use floret_core::config::{AppConfig, ZoomStep, ui_scale_percent};
 use floret_core::i18n::Locale;
 use floret_core::model::{CategoryName, Note, NoteColor, NoteGeometry, NoteId, NoteKind, ViewMode};
 use floret_core::storage::{AppDirs, DeleteMode, FsNoteStore};
@@ -744,8 +744,12 @@ impl AppState {
             crate::platform_runtime::relocalize_tray(locale, cx);
         }
 
-        if old.theme != self.config.theme {
-            crate::theme::sync_theme(self.config.theme, Some(cx.window_appearance()), cx);
+        if old.theme != self.config.theme
+            || old.ui_scale != self.config.ui_scale
+            || old.ui_font_family != self.config.ui_font_family
+            || old.editor_font_family != self.config.editor_font_family
+        {
+            crate::theme::sync_theme(&self.config, Some(cx.window_appearance()), cx);
         }
 
         if old.hotkeys != self.config.hotkeys {
@@ -768,6 +772,20 @@ impl AppState {
         cx.emit(AppEvent::ConfigChanged);
         cx.notify();
         true
+    }
+
+    /// Zooms the whole interface one step (keyboard zoom): saves the new UI
+    /// scale and toasts it. The toast also shows at the limits, so a key
+    /// press there never looks ignored.
+    pub fn zoom(&mut self, step: ZoomStep, cx: &mut Context<Self>) {
+        let mut config = self.config.clone();
+        config.ui_scale = step.apply(config.ui_scale);
+        if !self.save_config(&config, cx) {
+            return; // Already toasted.
+        }
+        let percent = ui_scale_percent(self.config.ui_scale);
+        let message = self.text_fmt(AppText::UiScaleChanged, &[("percent", &percent)]);
+        self.toast(message, false, cx);
     }
 
     // ----- Data folder ---------------------------------------------------

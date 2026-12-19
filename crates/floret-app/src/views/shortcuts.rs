@@ -15,7 +15,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, Context, FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyDownEvent,
     Modifiers, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window, div, px,
+    Styled as _, Subscription, Window, div,
 };
 
 use crate::assets::Lucide;
@@ -24,6 +24,7 @@ use crate::platform_runtime::{
 };
 use crate::state::FloretAppGlobal;
 use crate::text::{AppText, tr, tr_app, tr_app_fmt};
+use crate::theme::ui_rems;
 
 /// Why a pressed combination cannot become a global shortcut.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -312,7 +313,7 @@ impl Render for ShortcutEditor {
             div()
                 .flex_none()
                 .px_1p5()
-                .rounded(px(4.))
+                .rounded(ui_rems(4.))
                 .border_1()
                 .border_color(theme.border)
                 .bg(theme.secondary)
@@ -351,8 +352,8 @@ impl Render for ShortcutEditor {
                             .id(("shortcut-recorder", self.action as usize))
                             .track_focus(&self.focus_handle)
                             .capture_key_down(cx.listener(Self::on_key_down))
-                            .min_w(px(160.))
-                            .h(px(26.))
+                            .min_w(ui_rems(160.))
+                            .h(ui_rems(26.))
                             .px_2()
                             .gap_1()
                             .items_center()
@@ -402,7 +403,7 @@ impl Render for ShortcutEditor {
             .when_some(self.error.clone(), |this, error| {
                 this.child(
                     div()
-                        .max_w(px(300.))
+                        .max_w(ui_rems(300.))
                         .text_xs()
                         .text_color(theme.danger)
                         .child(error),

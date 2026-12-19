@@ -41,6 +41,12 @@ gpui_kit::actions!(
         OpenAbout,
         /// Focus the sidebar search field.
         FocusSearch,
+        /// Make the whole interface larger by one step (10 %).
+        ZoomIn,
+        /// Make the whole interface smaller by one step (10 %).
+        ZoomOut,
+        /// Return the interface to 100 %.
+        ZoomReset,
         Quit,
     ]
 );
@@ -77,6 +83,12 @@ pub fn binding_specs() -> Vec<BindingSpec> {
         spec("secondary-,", OpenSettings, None),
         spec("secondary-q", Quit, None),
         spec("f1", OpenAbout, None),
+        // `=` shares its key with `+`, so both zoom in, with or without
+        // Shift (as in browsers and Zed).
+        spec("secondary-=", ZoomIn, None),
+        spec("secondary-+", ZoomIn, None),
+        spec("secondary--", ZoomOut, None),
+        spec("secondary-0", ZoomReset, None),
         // Editor panes, wherever they are hosted.
         spec("secondary-s", SaveNote, editor),
         spec("secondary-shift-v", PasteImage, editor),
@@ -164,6 +176,20 @@ mod tests {
                 spec.context
             );
         }
+    }
+
+    #[test]
+    fn zoom_works_from_every_window() {
+        let app_wide = |name: &str| {
+            binding_specs()
+                .into_iter()
+                .filter(|spec| spec.context.is_none() && spec.action.name() == name)
+                .map(|spec| spec.keys)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(app_wide("floret::ZoomIn"), ["secondary-=", "secondary-+"]);
+        assert_eq!(app_wide("floret::ZoomOut"), ["secondary--"]);
+        assert_eq!(app_wide("floret::ZoomReset"), ["secondary-0"]);
     }
 
     #[test]

@@ -138,7 +138,7 @@ fn start(
     }
 
     gpui_kit::component::set_locale(locale.tag());
-    theme::sync_theme(config.theme, Some(cx.window_appearance()), cx);
+    theme::sync_theme(&config, Some(cx.window_appearance()), cx);
     if config.launch_at_login
         && let Err(error) = platform_runtime::sync_autostart(true)
     {

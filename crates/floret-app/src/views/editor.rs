@@ -29,6 +29,7 @@ use crate::actions::{EDITOR_CONTEXT, PasteImage, SaveNote};
 use crate::assets::Lucide;
 use crate::state::{AppEvent, AppState, FloretAppGlobal};
 use crate::text::{AppText, tr, tr_app, tr_app_fmt};
+use crate::theme::{note_text_size, ui_rems};
 use crate::views::widgets::image_open_dialog;
 
 /// Whether the pane's text is on disk.
@@ -488,7 +489,7 @@ impl NoteEditorPane {
             div()
                 .flex_none()
                 .w(px(1.))
-                .h(px(16.))
+                .h(ui_rems(16.))
                 .mx_1()
                 .bg(cx.theme().border)
         };
@@ -610,7 +611,7 @@ impl NoteEditorPane {
 
 impl Render for NoteEditorPane {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let font_size = f32::from(self.app.read(cx).config().font_size);
+        let font_size = note_text_size(self.app.read(cx).config());
         let has_note = self.note_id.is_some();
         let pane = cx.entity().downgrade();
         v_flex()
@@ -628,7 +629,7 @@ impl Render for NoteEditorPane {
                         .appearance(false)
                         .bordered(false)
                         .h_full()
-                        .text_size(px(font_size))
+                        .text_size(font_size)
                         .disabled(!has_note)
                         .on_paste(move |item, window, cx| {
                             pane.update(cx, |pane, cx| pane.handle_paste(item, window, cx))

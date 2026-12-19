@@ -1,12 +1,15 @@
 //! App-wide commands: global action handlers, routing of window requests,
 //! window lifecycle (close to tray / quit) and OS event dispatch.
 
+use floret_core::config::ZoomStep;
 use floret_platform::hotkey::HotkeyAction;
 use floret_platform::single_instance::InstanceMessage;
 use floret_platform::tray::TrayCommand;
 use gpui_kit::{AnyWindowHandle, App, Entity, WindowId};
 
-use crate::actions::{NewNote, OpenAbout, OpenSettings, QuickNote, Quit};
+use crate::actions::{
+    NewNote, OpenAbout, OpenSettings, QuickNote, Quit, ZoomIn, ZoomOut, ZoomReset,
+};
 use crate::platform_runtime::{self, PlatformEvent};
 use crate::state::{AppEvent, AppState, FloretAppGlobal, WindowSlot};
 use crate::views;
@@ -37,7 +40,16 @@ fn register_global_actions(cx: &mut App) {
     cx.on_action(|_: &QuickNote, cx| views::notepad::open_quick_note_window(None, cx));
     cx.on_action(|_: &OpenSettings, cx| views::settings::open_settings_window(cx));
     cx.on_action(|_: &OpenAbout, cx| views::about::open_about_window(cx));
+    cx.on_action(|_: &ZoomIn, cx| zoom(ZoomStep::In, cx));
+    cx.on_action(|_: &ZoomOut, cx| zoom(ZoomStep::Out, cx));
+    cx.on_action(|_: &ZoomReset, cx| zoom(ZoomStep::Reset, cx));
     cx.on_action(|_: &Quit, cx| quit(cx));
+}
+
+/// Keyboard zoom from any window; see [`AppState::zoom`].
+fn zoom(step: ZoomStep, cx: &mut App) {
+    let state = FloretAppGlobal::state(cx);
+    state.update(cx, |state, cx| state.zoom(step, cx));
 }
 
 /// Views ask for windows through [`AppEvent`]s so they never depend on one

@@ -123,6 +123,9 @@ browser engine anywhere in the stack.
   Settings. Every UI string is checked at compile time to exist in all three
   languages.
 - **Light, dark or follow-the-system** theme.
+- **Interface scaling (75 %–200 %)** and **custom interface / editor fonts** in
+  *Settings → Appearance*, with live `Ctrl/Cmd+=`, `-` and `0` zoom shortcuts
+  for high-DPI and 4K displays.
 
 ## Scope and non-goals
 
@@ -265,6 +268,7 @@ $env:FLORET_HOME = "$PWD\.floret"; cargo run
 | `Ctrl/Cmd+Shift+N` | New quick note | Anywhere |
 | `Ctrl/Cmd+,` | Settings | Anywhere |
 | `F1` | About | Anywhere |
+| `Ctrl/Cmd+=` / `-` / `0` | Zoom interface in / out / reset to 100 % | Anywhere |
 | `Ctrl/Cmd+Q` | Quit | Anywhere |
 | `Ctrl/Cmd+S` | Save now | Editor, main window |
 | `Ctrl/Cmd+Shift+V` | Paste image from clipboard | Editor |

@@ -6,10 +6,11 @@
 //! shortcuts, data folder). Pages offer "reset" for options with a default.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use floret_core::config::{
-    AUTO_SAVE_DELAY_MS_RANGE, AppConfig, FONT_SIZE_RANGE, TAB_INDENT_SIZE_RANGE,
-    TILE_OPACITY_RANGE, ThemePreference,
+    AUTO_SAVE_DELAY_MS_RANGE, AppConfig, DEFAULT_UI_SCALE, FONT_SIZE_RANGE, TAB_INDENT_SIZE_RANGE,
+    TILE_OPACITY_RANGE, ThemePreference, UI_SCALE_RANGE, ui_scale_percent,
 };
 use floret_core::i18n::{Locale, TextKey};
 use floret_core::model::ViewMode;
@@ -22,19 +23,24 @@ use gpui_kit::component::setting::{
 };
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, TitleBar,
-    WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _, h_flex,
+    v_flex,
 };
 use gpui_kit::{
-    App, AppContext as _, Axis, Context, Entity, IntoElement, ParentElement as _, Render,
-    SharedString, Styled as _, Subscription, WeakEntity, Window, div, px, size,
+    App, AppContext as _, Axis, Context, Div, Entity, IntoElement, ParentElement as _, Render,
+    SharedString, Styled as _, Subscription, WeakEntity, Window, div, size,
 };
 
 use crate::assets::Lucide;
 use crate::state::{AppEvent, AppState, FloretAppGlobal, WindowSlot};
 use crate::text::{AppText, tr, tr_app, tr_app_fmt, tr_fmt};
+use crate::theme::ui_rems;
+use crate::views::font_picker::{
+    FontSelect, FontSlot, font_field, load_installed_fonts, new_font_select, sync_font_select,
+    update_font,
+};
 use crate::views::shortcuts::{ShortcutEditor, action_label};
-use crate::views::widgets::{blossom_badge, color_swatches, show_window_toast};
+use crate::views::widgets::{blossom_badge, color_swatches, show_window_toast, title_bar};
 use crate::views::{centered_window_options, open_in_slot};
 
 /// Opens the settings window, or focuses it.
@@ -54,6 +60,13 @@ pub struct SettingsView {
     shortcuts: Vec<(HotkeyAction, Entity<ShortcutEditor>)>,
     /// Tile opacity in percent.
     opacity: Entity<SliderState>,
+    /// UI scale in percent.
+    ui_scale: Entity<SliderState>,
+    ui_font: FontSelect,
+    editor_font: FontSelect,
+    /// The installed font families, once listed (see
+    /// [`load_installed_fonts`]).
+    installed_fonts: Option<Arc<[String]>>,
     cleaning_images: bool,
     _subscriptions: Vec<Subscription>,
 }
@@ -73,6 +86,18 @@ impl SettingsView {
                 .step(5.)
                 .default_value(percent)
         });
+        let scale_percent = f32::from(ui_scale_percent(app.read(cx).config().ui_scale));
+        let ui_scale = cx.new(|_| {
+            SliderState::new()
+                .min(f32::from(ui_scale_percent(*UI_SCALE_RANGE.start())))
+                .max(f32::from(ui_scale_percent(*UI_SCALE_RANGE.end())))
+                .step(5.)
+                .default_value(scale_percent)
+        });
+        let (ui_font, ui_font_subscription) =
+            new_font_select(FontSlot::Interface, None, window, cx);
+        let (editor_font, editor_font_subscription) =
+            new_font_select(FontSlot::Editor, None, window, cx);
         let subscriptions = vec![
             cx.observe(&app, |_, _, cx| cx.notify()),
             cx.subscribe_in(&app, window, Self::on_app_event),
@@ -84,14 +109,50 @@ impl SettingsView {
                 }
                 SliderEvent::Change(_) => cx.notify(),
             }),
+            // The same for the UI scale: rescaling every window while the
+            // thumb moves would pull the slider away from the pointer.
+            cx.subscribe(&ui_scale, |_, _, event: &SliderEvent, cx| match event {
+                SliderEvent::Release(value) => {
+                    let scale = value.end() / 100.;
+                    update_config(cx, |config| config.ui_scale = scale);
+                }
+                SliderEvent::Change(_) => cx.notify(),
+            }),
+            ui_font_subscription,
+            editor_font_subscription,
         ];
+
+        let load_fonts = load_installed_fonts(cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let fonts = load_fonts.await;
+            this.update_in(cx, |this, window, cx| {
+                this.installed_fonts = Some(fonts);
+                this.sync_font_selects(window, cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+
         Self {
             app,
             shortcuts,
             opacity,
+            ui_scale,
+            ui_font,
+            editor_font,
+            installed_fonts: None,
             cleaning_images: false,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// Shows the configured fonts (and the current locale's labels) in the
+    /// font pickers.
+    fn sync_font_selects(&self, window: &mut Window, cx: &mut App) {
+        let installed = self.installed_fonts.as_deref();
+        sync_font_select(&self.ui_font, FontSlot::Interface, installed, window, cx);
+        sync_font_select(&self.editor_font, FontSlot::Editor, installed, window, cx);
     }
 
     fn on_app_event(
@@ -104,12 +165,14 @@ impl SettingsView {
         match event {
             AppEvent::ConfigChanged => {
                 window.set_window_title(tr(cx, TextKey::Settings));
-                // A page reset can change the opacity behind the slider.
-                let percent = opacity_percent(self.app.read(cx).config().tile_opacity);
-                if (self.opacity.read(cx).value().end() - percent).abs() > f32::EPSILON {
-                    self.opacity
-                        .update(cx, |slider, cx| slider.set_value(percent, window, cx));
-                }
+                // A page reset can change the opacity behind the slider, and
+                // keyboard zoom the UI scale.
+                let config = self.app.read(cx).config();
+                let opacity = opacity_percent(config.tile_opacity);
+                let scale = f32::from(ui_scale_percent(config.ui_scale));
+                sync_slider(&self.opacity, opacity, window, cx);
+                sync_slider(&self.ui_scale, scale, window, cx);
+                self.sync_font_selects(window, cx);
             }
             AppEvent::Toast { message, is_error } if window.is_window_active() => {
                 show_window_toast(message.clone(), *is_error, window, cx);
@@ -248,10 +311,40 @@ impl SettingsView {
             .into_iter()
             .map(|theme| (theme_value(theme).into(), tr(cx, theme.into()).into()))
             .collect();
+        let ui_scale = self.ui_scale.clone();
+        let fonts_loading = self.installed_fonts.is_none();
         SettingPage::new(tr(cx, TextKey::SettingsAppearance))
             .icon(Icon::new(Lucide::Palette))
             .group(
                 SettingGroup::new()
+                    .item(
+                        SettingItem::new(
+                            tr_app(cx, AppText::UiScale),
+                            SettingField::render(move |_, _, cx| percent_slider(&ui_scale, cx))
+                                .on_reset(
+                                    |cx| {
+                                        read_config(cx, |c| {
+                                            ui_scale_percent(c.ui_scale)
+                                                != ui_scale_percent(DEFAULT_UI_SCALE)
+                                        })
+                                    },
+                                    |_, cx| update_config(cx, |c| c.ui_scale = DEFAULT_UI_SCALE),
+                                ),
+                        )
+                        .description(tr_app(cx, AppText::UiScaleHint)),
+                    )
+                    .item(font_item(
+                        FontSlot::Interface,
+                        &self.ui_font,
+                        fonts_loading,
+                        cx,
+                    ))
+                    .item(font_item(
+                        FontSlot::Editor,
+                        &self.editor_font,
+                        fonts_loading,
+                        cx,
+                    ))
                     .item(SettingItem::new(
                         tr(cx, TextKey::Theme),
                         SettingField::dropdown(
@@ -283,7 +376,7 @@ impl SettingsView {
                         tr(cx, TextKey::DefaultNoteColor),
                         SettingField::render(|_, _, cx| {
                             let current = read_config(cx, |c| c.default_note_color);
-                            color_swatches(current, px(14.), cx, |color, _, cx| {
+                            color_swatches(current, ui_rems(14.), cx, |color, _, cx| {
                                 update_config(cx, |c| c.default_note_color = color);
                             })
                         }),
@@ -378,21 +471,7 @@ impl SettingsView {
             .item(
                 SettingItem::new(
                     tr(cx, TextKey::TileOpacity),
-                    SettingField::render(move |_, _, cx| {
-                        let percent = slider.read(cx).value().end().round();
-                        h_flex()
-                            .w(px(240.))
-                            .gap_3()
-                            .items_center()
-                            .child(div().flex_1().child(Slider::new(&slider)))
-                            .child(
-                                div()
-                                    .w(px(44.))
-                                    .text_sm()
-                                    .text_right()
-                                    .child(format!("{percent}%")),
-                            )
-                    }),
+                    SettingField::render(move |_, _, cx| percent_slider(&slider, cx)),
                 )
                 .description(tr_app(cx, AppText::TileOpacityHint)),
             );
@@ -536,7 +615,7 @@ impl Render for SettingsView {
             .bg(theme.background)
             .text_color(theme.foreground)
             .child(
-                TitleBar::new().child(
+                title_bar().child(
                     h_flex()
                         .gap_2()
                         .items_center()
@@ -548,7 +627,7 @@ impl Render for SettingsView {
                 div().flex_1().min_h_0().child(
                     Settings::new("floret-settings")
                         .searchable(false)
-                        .sidebar_width(px(210.))
+                        .sidebar_width(ui_rems(210.).to_pixels(theme.font_size))
                         .pages(pages),
                 ),
             )
@@ -625,6 +704,23 @@ fn switch_item(
     )
 }
 
+/// A font picker row; resetting the page goes back to the system default.
+fn font_item(slot: FontSlot, select: &FontSelect, loading: bool, cx: &App) -> SettingItem {
+    let (title, hint) = match slot {
+        FontSlot::Interface => (AppText::UiFont, AppText::UiFontHint),
+        FontSlot::Editor => (AppText::EditorFont, AppText::EditorFontHint),
+    };
+    let select = select.clone();
+    SettingItem::new(
+        tr_app(cx, title),
+        SettingField::render(move |_, _, cx| font_field(&select, slot, loading, cx)).on_reset(
+            move |cx| read_config(cx, |c| slot.get(c).is_some()),
+            move |_, cx| update_font(slot, None, cx),
+        ),
+    )
+    .description(tr_app(cx, hint))
+}
+
 /// A number field; the setter receives values already clamped to `options`.
 fn number_item(
     title: &'static str,
@@ -646,6 +742,31 @@ fn number_item(
 
 fn opacity_percent(opacity: f32) -> f32 {
     (opacity * 100.).round()
+}
+
+/// Moves `slider` to `value` when a change made elsewhere (a page reset,
+/// keyboard zoom) left it behind.
+fn sync_slider(slider: &Entity<SliderState>, value: f32, window: &mut Window, cx: &mut App) {
+    if (slider.read(cx).value().end() - value).abs() > f32::EPSILON {
+        slider.update(cx, |slider, cx| slider.set_value(value, window, cx));
+    }
+}
+
+/// A slider with its value in percent beside it.
+fn percent_slider(slider: &Entity<SliderState>, cx: &App) -> Div {
+    let percent = slider.read(cx).value().end().round();
+    h_flex()
+        .w(ui_rems(240.))
+        .gap_3()
+        .items_center()
+        .child(div().flex_1().child(Slider::new(slider)))
+        .child(
+            div()
+                .w(ui_rems(44.))
+                .text_sm()
+                .text_right()
+                .child(format!("{percent}%")),
+        )
 }
 
 const fn theme_value(theme: ThemePreference) -> &'static str {

@@ -12,13 +12,13 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
-    StyledExt as _, TitleBar, h_flex, h_resizable, resizable_panel, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, ResizableState, Selectable as _,
+    Sizable as _, StyledExt as _, h_flex, h_resizable, resizable_panel, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, px, size,
 };
 
@@ -30,18 +30,34 @@ use crate::assets::Lucide;
 use crate::library::CategoryFilter;
 use crate::state::{AppEvent, AppState, FloretAppGlobal, WindowSlot};
 use crate::text::{AppText, tr, tr_app, tr_fmt};
-use crate::theme::note_palette_for;
+use crate::theme::{note_palette_for, ui_rems};
 use crate::views::editor::{NoteEditorEvent, NoteEditorPane, SaveStatus};
 use crate::views::note_actions;
 use crate::views::preview::{MarkdownPreviewPane, PreviewEvent};
 use crate::views::widgets::{
-    blossom_badge, color_dot, color_swatches, empty_state, relative_time, title_bar_controls,
+    blossom_badge, color_dot, color_swatches, empty_state, relative_time, title_bar,
+    title_bar_controls,
 };
 use crate::views::{centered_window_options, open_in_slot};
 
 /// How long a toast stays in the status bar.
 const TOAST_DURATION: Duration = Duration::from_millis(3500);
 const EXCERPT_CHARS: usize = 90;
+
+/// Sidebar width and its drag range at 100 % UI scale.
+const SIDEBAR_WIDTH: f32 = 280.;
+const SIDEBAR_MIN_WIDTH: f32 = 200.;
+const SIDEBAR_MAX_WIDTH: f32 = 440.;
+
+/// `length`, laid out for a rem of `from_rem`, at a rem of `to_rem`: a
+/// width the user dragged keeps its proportion to the text when the UI
+/// scale changes.
+fn rescale_length(length: Pixels, from_rem: Pixels, to_rem: Pixels) -> Pixels {
+    if from_rem <= px(0.) {
+        return length;
+    }
+    length * (to_rem / from_rem)
+}
 
 /// Opens the main window, or focuses it if it is already open.
 pub fn open_or_focus_main_window(cx: &mut App) {
@@ -88,6 +104,11 @@ pub struct MainWindow {
     row_text: HashMap<NoteId, RowText>,
     toast: Option<Toast>,
     toast_task: Option<Task<()>>,
+    /// Panel sizes of the sidebar/workspace split.
+    layout: Entity<ResizableState>,
+    /// The rem size the sidebar width was last laid out at; when the UI
+    /// scale changes the rem, the width is rescaled with it.
+    layout_rem: Pixels,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -118,8 +139,8 @@ impl MainWindow {
             cx.observe(&app, |_, _, cx| cx.notify()),
             // "System" theme follows the OS while the main window is open.
             cx.observe_window_appearance(window, |this, window, cx| {
-                let preference = this.app.read(cx).config().theme;
-                crate::theme::sync_theme(preference, Some(window.appearance()), cx);
+                let config = this.app.read(cx).config().clone();
+                crate::theme::sync_theme(&config, Some(window.appearance()), cx);
             }),
             cx.subscribe_in(&app, window, Self::on_app_event),
             cx.subscribe_in(&search, window, |this, input, event, _, cx| {
@@ -177,6 +198,8 @@ impl MainWindow {
             row_text: HashMap::new(),
             toast: None,
             toast_task: None,
+            layout: cx.new(|_| ResizableState::default()),
+            layout_rem: cx.theme().font_size,
             focus_handle: cx.focus_handle(),
             _subscriptions: subscriptions,
         };
@@ -405,7 +428,7 @@ impl MainWindow {
                 .tooltip(tooltip.to_owned())
         };
 
-        TitleBar::new().child(
+        title_bar().child(
             h_flex()
                 .w_full()
                 .min_w_0()
@@ -434,7 +457,7 @@ impl MainWindow {
                     title_bar_controls()
                         .gap_1()
                         .child(mode_group)
-                        .child(div().w(px(6.)))
+                        .child(div().w(ui_rems(6.)))
                         .child(
                             tool("tb-new", Lucide::SquarePen, tr(cx, TextKey::NewNote)).on_click(
                                 |_, window, cx| window.dispatch_action(Box::new(NewNote), cx),
@@ -645,14 +668,18 @@ impl MainWindow {
                     }
                 });
 
-        v_flex().flex_none().max_h(px(220.)).child(header).child(
-            v_flex()
-                .id("category-list")
-                .pb_2()
-                .gap_0p5()
-                .overflow_y_scrollbar()
-                .children(list),
-        )
+        v_flex()
+            .flex_none()
+            .max_h(ui_rems(220.))
+            .child(header)
+            .child(
+                v_flex()
+                    .id("category-list")
+                    .pb_2()
+                    .gap_0p5()
+                    .overflow_y_scrollbar()
+                    .children(list),
+            )
     }
 
     fn render_note_list(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -718,7 +745,11 @@ impl MainWindow {
                     })
                     .when(is_active, |this| this.bg(theme.list_active))
                     .hover(|this| this.bg(theme.list_hover))
-                    .child(div().pt(px(5.)).child(color_dot(note.color, px(9.), cx)))
+                    .child(
+                        div()
+                            .pt(ui_rems(5.))
+                            .child(color_dot(note.color, ui_rems(9.), cx)),
+                    )
                     .child(
                         v_flex()
                             .flex_1()
@@ -748,7 +779,7 @@ impl MainWindow {
                                         this.child(
                                             div()
                                                 .px_1()
-                                                .rounded(px(4.))
+                                                .rounded(ui_rems(4.))
                                                 .text_xs()
                                                 .bg(palette.header_bg)
                                                 .text_color(palette.accent)
@@ -862,7 +893,7 @@ impl MainWindow {
             note.category.clone().into()
         };
         let current_category = note.category.clone();
-        let colors = color_swatches(note.color, px(12.), cx, move |color, _, cx| {
+        let colors = color_swatches(note.color, ui_rems(12.), cx, move |color, _, cx| {
             let state = FloretAppGlobal::state(cx);
             state.update(cx, |state, cx| state.set_note_color(id, color, cx));
         });
@@ -968,7 +999,7 @@ impl MainWindow {
 
         h_flex()
             .flex_none()
-            .h(px(28.))
+            .h(ui_rems(28.))
             .px_3()
             .gap_3()
             .items_center()
@@ -1033,9 +1064,33 @@ impl MainWindow {
     }
 }
 
+impl MainWindow {
+    /// Keeps the sidebar width in proportion when the UI scale changes the
+    /// rem. The panel group only clamps a dragged width into its (scaled)
+    /// range, so it is resized here, after this frame has laid out and
+    /// recorded the new range.
+    fn rescale_layout(&mut self, rem: Pixels, window: &mut Window, cx: &mut Context<Self>) {
+        if rem == self.layout_rem {
+            return;
+        }
+        let from_rem = std::mem::replace(&mut self.layout_rem, rem);
+        let Some(&width) = self.layout.read(cx).sizes().first() else {
+            return;
+        };
+        let width = rescale_length(width, from_rem, rem);
+        let layout = self.layout.clone();
+        window.defer(cx, move |window, cx| {
+            layout.update(cx, |layout, cx| layout.resize_panel(0, width, window, cx));
+        });
+    }
+}
+
 impl Render for MainWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let rem = theme.font_size;
+        self.rescale_layout(rem, window, cx);
+        let sidebar_px = |px_at_100: f32| ui_rems(px_at_100).to_pixels(rem);
         let title_bar = self.render_title_bar(cx);
         let sidebar = self.render_sidebar(cx);
         let workspace = self.render_workspace(window, cx);
@@ -1066,10 +1121,13 @@ impl Render for MainWindow {
             .child(
                 div().flex_1().min_h_0().child(
                     h_resizable("main-layout")
+                        .with_state(&self.layout)
                         .child(
                             resizable_panel()
-                                .size(px(280.))
-                                .size_range(px(200.)..px(440.))
+                                .size(sidebar_px(SIDEBAR_WIDTH))
+                                .size_range(
+                                    sidebar_px(SIDEBAR_MIN_WIDTH)..sidebar_px(SIDEBAR_MAX_WIDTH),
+                                )
                                 .child(
                                     div()
                                         .size_full()
@@ -1087,7 +1145,17 @@ impl Render for MainWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::row_excerpt;
+    use super::{px, rescale_length, row_excerpt};
+
+    #[test]
+    fn sidebar_width_keeps_its_proportion_across_ui_scales() {
+        // 280 px at 100 % (rem 16) is 420 px at 150 % (rem 24) and back.
+        assert_eq!(rescale_length(px(280.), px(16.), px(24.)), px(420.));
+        assert_eq!(rescale_length(px(420.), px(24.), px(16.)), px(280.));
+        assert_eq!(rescale_length(px(300.), px(16.), px(16.)), px(300.));
+        // A rem that was never laid out leaves the width alone.
+        assert_eq!(rescale_length(px(300.), px(0.), px(16.)), px(300.));
+    }
 
     #[test]
     fn row_excerpt_drops_a_repeated_title_at_a_word_boundary() {

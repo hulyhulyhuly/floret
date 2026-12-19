@@ -8,18 +8,26 @@ use floret_core::model::NoteColor;
 use floret_core::storage::IMAGE_EXTENSIONS;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, WindowExt as _, h_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, TitleBar, WindowExt as _, h_flex};
 use gpui_kit::{
-    App, Div, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    App, Div, InteractiveElement as _, IntoElement, ParentElement as _, Rems, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 
 use crate::assets::Lucide;
 use crate::text::{AppText, tr, tr_app, tr_app_fmt};
-use crate::theme::{blossom_heart, blossom_petal, note_palette_for};
+use crate::theme::{blossom_heart, blossom_petal, note_palette_for, ui_rems};
+use crate::views::TITLE_BAR_HEIGHT_AT_100;
 
-/// A round swatch of a note color.
-pub(crate) fn color_dot(color: NoteColor, diameter: Pixels, cx: &App) -> Div {
+/// gpui-component's `TitleBar`, its height following the UI scale like the
+/// text in it. Every Floret window uses this rather than `TitleBar::new()`.
+pub(crate) fn title_bar() -> TitleBar {
+    TitleBar::new().h(ui_rems(TITLE_BAR_HEIGHT_AT_100))
+}
+
+/// A round swatch of a note color. `diameter` is usually a [`ui_rems`]
+/// length, so the dot grows with the UI scale.
+pub(crate) fn color_dot(color: NoteColor, diameter: Rems, cx: &App) -> Div {
     let palette = note_palette_for(color, cx);
     div()
         .flex_none()
@@ -46,7 +54,7 @@ pub(crate) fn title_bar_controls() -> Div {
 /// title bar when placed inside [`title_bar_controls`].
 pub(crate) fn color_swatches(
     current: NoteColor,
-    diameter: Pixels,
+    diameter: Rems,
     cx: &App,
     on_pick: impl Fn(NoteColor, &mut Window, &mut App) + 'static,
 ) -> Div {
@@ -62,7 +70,7 @@ pub(crate) fn color_swatches(
             div()
                 .id(("note-color", color as usize))
                 .flex_none()
-                .p(px(2.))
+                .p(ui_rems(2.))
                 .rounded_full()
                 .border_1()
                 .border_color(if color == current {
@@ -98,7 +106,7 @@ pub(crate) fn show_window_toast(
 pub(crate) fn blossom_badge() -> impl IntoElement {
     div()
         .flex_none()
-        .size(px(22.))
+        .size(ui_rems(22.))
         .rounded_full()
         .flex()
         .items_center()

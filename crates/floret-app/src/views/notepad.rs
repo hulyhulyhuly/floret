@@ -11,19 +11,19 @@ use floret_core::i18n::TextKey;
 use floret_core::model::NoteId;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::DropdownMenu as _;
-use gpui_kit::component::{Icon, Sizable as _, StyledExt as _, TitleBar, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, SharedString,
-    Styled as _, Subscription, WeakEntity, Window, div, px, size,
+    Styled as _, Subscription, WeakEntity, Window, div, size,
 };
 
 use crate::assets::Lucide;
 use crate::state::{AppEvent, AppState, FloretAppGlobal, WindowSlot};
 use crate::text::{AppText, tr, tr_app};
-use crate::theme::note_palette_for;
+use crate::theme::{note_palette_for, ui_rems};
 use crate::views::editor::NoteEditorPane;
 use crate::views::note_actions;
-use crate::views::widgets::{color_swatches, show_window_toast, title_bar_controls};
+use crate::views::widgets::{color_swatches, show_window_toast, title_bar, title_bar_controls};
 use crate::views::{centered_window_options, open_in_slot};
 
 /// Opens a quick-note window for `note_id`, or for a new note when `None`.
@@ -173,7 +173,7 @@ impl Render for QuickNoteView {
             Button::new(id).icon(icon).ghost().xsmall().tooltip(tooltip)
         };
 
-        let header = TitleBar::new()
+        let header = title_bar()
             .window_controls(false)
             .bg(palette.header_bg)
             .border_color(palette.border)
@@ -246,7 +246,7 @@ impl Render for QuickNoteView {
             .border_color(palette.border)
             .child(color_swatches(
                 note.color,
-                px(11.),
+                ui_rems(11.),
                 cx,
                 move |color, _, cx| {
                     let state = FloretAppGlobal::state(cx);

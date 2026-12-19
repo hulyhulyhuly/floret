@@ -106,6 +106,21 @@ app_text_catalog! {
     MigrateDataHint => "Copies everything into an empty folder and switches to it. The old folder is kept.", "將所有資料複製到空的資料夾並切換過去，舊資料夾會保留。", "将所有数据复制到空文件夹并切换过去，旧文件夹会保留。";
     CleanUnusedImagesHint => "Moves images that no note uses to the trash.", "將沒有任何筆記使用的圖片移至垃圾桶。", "将没有任何笔记使用的图片移至回收站。";
 
+    // Appearance: UI scale and fonts.
+    UiScale => "Interface Scale", "介面縮放", "界面缩放";
+    UiScaleHint => "Sizes text, controls and windows together. Ctrl/Cmd with =, - or 0 also works in any window.", "一併調整文字、控制項與視窗的大小。在任何視窗按 Ctrl/Cmd 搭配 =、- 或 0 也可調整。", "同时调整文字、控件和窗口的大小。在任何窗口按 Ctrl/Cmd 加 =、- 或 0 也可调整。";
+    UiScaleChanged => "Interface scale: {percent}%", "介面縮放：{percent}%", "界面缩放：{percent}%";
+    UiFont => "Interface Font", "介面字型", "界面字体";
+    UiFontHint => "Menus, labels and the text of rendered notes.", "選單、標籤與筆記預覽的內文。", "菜单、标签和笔记预览的正文。";
+    EditorFont => "Editor Font", "編輯器字型", "编辑器字体";
+    EditorFontHint => "The note editor and code in rendered notes.", "筆記編輯器與筆記預覽中的程式碼。", "笔记编辑器和笔记预览中的代码。";
+    FontSystemDefault => "System Default", "系統預設", "系统默认";
+    FontNotInstalled => "{font} (not installed)", "{font}（未安裝）", "{font}（未安装）";
+    FontsLoading => "Loading fonts…", "正在載入字型…", "正在加载字体…";
+    SearchFonts => "Search fonts…", "搜尋字型…", "搜索字体…";
+    NoMatchingFonts => "No matching fonts", "找不到符合的字型", "没有匹配的字体";
+    UseSystemFont => "Use the system default", "改用系統預設", "改用系统默认";
+
     // About.
     AboutTagline => "Lightweight local-first Markdown notes & desktop tiles", "輕巧、本機優先的 Markdown 筆記與桌面磁貼", "轻巧、本地优先的 Markdown 笔记与桌面磁贴";
     AboutAcknowledgements => "Acknowledgements", "致謝", "致谢";

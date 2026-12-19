@@ -12,7 +12,7 @@ use std::sync::Arc;
 use floret_core::model::NoteId;
 use gpui_kit::{
     App, Context, Entity, EventEmitter, IntoElement, ParentElement as _, Render, Styled as _,
-    Subscription, Window, div, px,
+    Subscription, Window, div,
 };
 
 use crate::markdown_plugins::{PreparedMarkdown, TaskToggleHandler};
@@ -94,7 +94,7 @@ impl Render for MarkdownPreviewPane {
         };
         let config = self.app.read(cx).config();
         let raw_html = config.render_raw_html;
-        let font_size = f32::from(config.font_size);
+        let font_size = crate::theme::note_text_size(config);
         let pane = cx.entity().downgrade();
         let on_toggle: TaskToggleHandler = Arc::new(move |task_index, _, cx| {
             pane.update(cx, |_, cx| {
@@ -112,7 +112,7 @@ impl Render for MarkdownPreviewPane {
                 .size_full()
                 .px_5()
                 .py_4()
-                .text_size(px(font_size)),
+                .text_size(font_size),
         )
     }
 }
