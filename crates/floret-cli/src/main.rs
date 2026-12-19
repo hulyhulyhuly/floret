@@ -9,36 +9,53 @@ mod output;
 
 use std::ffi::OsString;
 use std::io::{self, IsTerminal as _, Read};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser as _;
+use floret_mcp::{ChangeEvent, McpService, ServiceError, ServiceOptions};
+use floret_platform::single_instance::InstanceMessage;
 
 use crate::args::{Cli, Command, NoteCommand};
 use crate::commands::CommandOutput;
 use crate::context::Context;
-use crate::error::CliError;
+use crate::error::{CliError, ErrorKind};
 
 fn main() -> ExitCode {
+    let args: Vec<OsString> = std::env::args_os().collect();
+    let cli = match parse_cli(&args) {
+        Ok(cli) => cli,
+        Err(code) => return code,
+    };
+
+    // Handle `floret-cli mcp` before locking stdin or formatting reports so
+    // stdout remains strictly pure JSON-RPC 2.0 and `run_process_stdio` owns
+    // the sole stdin/stdout locks.
+    if let Command::Mcp { read_only } = cli.command {
+        return run_mcp(
+            cli.home,
+            cli.data_dir,
+            cli.no_notify,
+            cli.instance_key,
+            read_only,
+            cli.json,
+        );
+    }
+
     let stdin = io::stdin();
     let is_tty = stdin.is_terminal();
     let mut stdin = stdin.lock();
-    run_process(std::env::args_os(), &mut stdin, is_tty)
+    run_parsed(cli, &mut stdin, is_tty)
 }
 
-fn run_process(
-    args: impl IntoIterator<Item = OsString>,
-    stdin: &mut impl Read,
-    stdin_is_tty: bool,
-) -> ExitCode {
-    let args: Vec<OsString> = args.into_iter().collect();
-    let wants_json = has_json_flag(&args);
-
-    let cli = match Cli::try_parse_from(&args) {
-        Ok(cli) => cli,
+fn parse_cli(args: &[OsString]) -> Result<Cli, ExitCode> {
+    let wants_json = has_json_flag(args);
+    match Cli::try_parse_from(args) {
+        Ok(cli) => Ok(cli),
         Err(error) => {
             if !error.use_stderr() {
                 output::stdout(&error.render().to_string());
-                return ExitCode::SUCCESS;
+                return Err(ExitCode::SUCCESS);
             }
             if wants_json {
                 let err = CliError::usage(error.to_string().trim().to_owned());
@@ -46,10 +63,12 @@ fn run_process(
             } else {
                 output::stderr(&error.render().to_string());
             }
-            return ExitCode::from(2);
+            Err(ExitCode::from(2))
         }
-    };
+    }
+}
 
+fn run_parsed(cli: Cli, stdin: &mut impl Read, stdin_is_tty: bool) -> ExitCode {
     let json_mode = cli.json;
     if stdin_is_tty && command_reads_stdin(&cli.command) {
         let error = CliError::usage(
@@ -81,6 +100,72 @@ fn run_process(
         }
         Err(error) => report_error(&error, json_mode),
     }
+}
+
+fn run_mcp(
+    home: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    no_notify: bool,
+    instance_key: Option<String>,
+    read_only: bool,
+    json_mode: bool,
+) -> ExitCode {
+    let ctx = match Context::open(
+        home.as_deref(),
+        data_dir.as_deref(),
+        no_notify,
+        instance_key,
+    ) {
+        Ok(ctx) => ctx,
+        Err(error) => return report_error(&error, json_mode),
+    };
+
+    let options = ServiceOptions {
+        home,
+        data_dir,
+        read_only,
+    };
+    let service = match McpService::open(&options) {
+        Ok(service) => service,
+        Err(error) => return report_error(&service_error_to_cli(error), json_mode),
+    }
+    .with_notifier(move |event: &ChangeEvent| match event {
+        ChangeEvent::Reload => ctx.notify_best_effort(&InstanceMessage::Reload),
+        ChangeEvent::OpenTile(id) => {
+            ctx.notify_best_effort(&InstanceMessage::OpenTile(id.to_string()))
+        }
+        ChangeEvent::CloseTile(id) => {
+            ctx.notify_best_effort(&InstanceMessage::CloseTile(id.to_string()))
+        }
+        ChangeEvent::OpenMain(Some(id)) => ctx
+            .notify(&InstanceMessage::FocusNote(id.to_string()))
+            .unwrap_or(false),
+        ChangeEvent::OpenMain(None) => ctx.notify(&InstanceMessage::Activate).unwrap_or(false),
+    });
+
+    if let Err(error) = floret_mcp::run_process_stdio(&service) {
+        let cli_err = CliError::new(
+            ErrorKind::Io,
+            format!("MCP stdio transport failed: {error}"),
+        );
+        return report_error(&cli_err, json_mode);
+    }
+    ExitCode::SUCCESS
+}
+
+fn service_error_to_cli(error: ServiceError) -> CliError {
+    let kind = match error.kind {
+        floret_mcp::ErrorKind::InvalidInput | floret_mcp::ErrorKind::ReadOnly => {
+            ErrorKind::InvalidInput
+        }
+        floret_mcp::ErrorKind::NotFound => ErrorKind::NotFound,
+        floret_mcp::ErrorKind::Ambiguous => ErrorKind::Ambiguous,
+        floret_mcp::ErrorKind::Conflict => ErrorKind::Conflict,
+        floret_mcp::ErrorKind::Busy => ErrorKind::Busy,
+        floret_mcp::ErrorKind::AppNotRunning => ErrorKind::AppNotRunning,
+        floret_mcp::ErrorKind::Io => ErrorKind::Io,
+    };
+    CliError::new(kind, error.message)
 }
 
 fn report_error(error: &CliError, json_mode: bool) -> ExitCode {
@@ -124,6 +209,19 @@ fn has_json_flag(args: &[OsString]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn run_process(
+        args: impl IntoIterator<Item = OsString>,
+        stdin: &mut impl Read,
+        stdin_is_tty: bool,
+    ) -> ExitCode {
+        let args: Vec<OsString> = args.into_iter().collect();
+        let cli = match parse_cli(&args) {
+            Ok(cli) => cli,
+            Err(code) => return code,
+        };
+        run_parsed(cli, stdin, stdin_is_tty)
+    }
 
     #[test]
     fn json_flag_detection_stops_at_double_dash() {

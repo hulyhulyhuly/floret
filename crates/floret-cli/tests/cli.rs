@@ -8,7 +8,7 @@ use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 use floret_platform::single_instance::{InstanceMessage, NativeInstanceGuard};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_floret-cli")
@@ -588,4 +588,213 @@ fn clap_usage_error_respects_json_flag() {
     assert_eq!(out.status.code(), Some(2));
     let err: Value = serde_json::from_slice(&out.stderr).expect("json stderr");
     assert_eq!(err["error"]["code"], "usage");
+}
+
+#[test]
+fn mcp_subcommand_speaks_stdio_jsonrpc_and_persists_notes() {
+    let data = tempfile::tempdir().expect("data");
+    let data_str = data.path().to_str().expect("utf8 path");
+
+    let requests = [
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-06-18", "capabilities": {} }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list"
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "create_note",
+                "arguments": {
+                    "body": "# From CLI MCP\n\n- [ ] verify disk persistence\n",
+                    "category": "Agents"
+                }
+            }
+        }),
+    ];
+    let mut stdin_payload = String::new();
+    for req in &requests {
+        stdin_payload.push_str(&req.to_string());
+        stdin_payload.push('\n');
+    }
+
+    let out = run_cli(
+        &["--data-dir", data_str, "--no-notify", "mcp"],
+        Some(&stdin_payload),
+    );
+    assert!(
+        out.status.success(),
+        "expected exit 0, got {:?}; stderr: {}",
+        out.status.code(),
+        stderr_str(&out)
+    );
+
+    let stdout = stdout_str(&out);
+    let lines: Vec<Value> = stdout
+        .lines()
+        .map(|line| {
+            serde_json::from_str(line).unwrap_or_else(|error| {
+                panic!("non-JSON-RPC line leaked onto stdout: {line:?} ({error})")
+            })
+        })
+        .collect();
+    assert_eq!(lines.len(), 3, "3 requests + 1 notification -> 3 responses");
+    assert_eq!(lines[0]["result"]["protocolVersion"], "2025-06-18");
+
+    let tools = lines[1]["result"]["tools"].as_array().expect("tools");
+    assert_eq!(tools.len(), 12);
+
+    assert!(lines[2]["result"].get("isError").is_none());
+    let created: Value = serde_json::from_str(
+        lines[2]["result"]["content"][0]["text"]
+            .as_str()
+            .expect("created text"),
+    )
+    .expect("created payload");
+    assert_eq!(created["gui_notified"], false);
+    let note_id = created["note"]["id"].as_str().expect("id");
+    let note_file = data.path().join("notes").join(format!("{note_id}.md"));
+    assert_eq!(
+        std::fs::read_to_string(&note_file).expect("read note from disk"),
+        "# From CLI MCP\n\n- [ ] verify disk persistence\n"
+    );
+
+    // Read-only mode exposes only the 5 read-only tools.
+    let ro_req = format!(
+        "{}\n",
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    );
+    let ro_out = run_cli(
+        &["--data-dir", data_str, "--no-notify", "mcp", "--read-only"],
+        Some(&ro_req),
+    );
+    assert!(ro_out.status.success());
+    let ro_resp: Value = serde_json::from_slice(&ro_out.stdout).expect("ro json");
+    assert_eq!(
+        ro_resp["result"]["tools"]
+            .as_array()
+            .expect("ro tools")
+            .len(),
+        5
+    );
+}
+
+#[test]
+fn mcp_subcommand_forwards_live_ipc_and_reports_app_not_running() {
+    let data = tempfile::tempdir().expect("data");
+    let data_str = data.path().to_str().expect("utf8 path");
+    let key = format!(
+        "floret-cli-mcp-{}",
+        &uuid::Uuid::now_v7().simple().to_string()[..12]
+    );
+
+    // 1. Offline: create_note writes with gui_notified=false; open_note returns app_not_running.
+    let create_req = format!(
+        "{}\n",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "create_note", "arguments": { "body": "IPC via cli mcp" } }
+        })
+    );
+    let created_out = run_cli(
+        &["--data-dir", data_str, "--instance-key", &key, "mcp"],
+        Some(&create_req),
+    );
+    assert!(created_out.status.success());
+    let created_resp: Value = serde_json::from_slice(&created_out.stdout).expect("created resp");
+    let created: Value = serde_json::from_str(
+        created_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text"),
+    )
+    .expect("created json");
+    assert_eq!(created["gui_notified"], false);
+    let note_id = created["note"]["id"].as_str().expect("id").to_owned();
+
+    let open_offline_req = format!(
+        "{}\n",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "open_note", "arguments": { "id": note_id } }
+        })
+    );
+    let offline_out = run_cli(
+        &["--data-dir", data_str, "--instance-key", &key, "mcp"],
+        Some(&open_offline_req),
+    );
+    assert!(offline_out.status.success());
+    let offline_resp: Value = serde_json::from_slice(&offline_out.stdout).expect("offline resp");
+    assert_eq!(offline_resp["result"]["isError"], true);
+    let offline_err: Value = serde_json::from_str(
+        offline_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text"),
+    )
+    .expect("offline err");
+    assert_eq!(offline_err["error"]["code"], "app_not_running");
+
+    // 2. Online: live IPC messages arrive at the test primary.
+    let (_guard, rx) = NativeInstanceGuard::acquire_with_key(&key).expect("acquire primary");
+    let rx = rx.expect("primary receiver");
+
+    let mut online_reqs = String::new();
+    for (id, name) in [(1, "open_tile"), (2, "open_note"), (3, "close_tile")] {
+        online_reqs.push_str(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": { "id": note_id } }
+            })
+            .to_string(),
+        );
+        online_reqs.push('\n');
+    }
+
+    let online_out = run_cli(
+        &["--data-dir", data_str, "--instance-key", &key, "mcp"],
+        Some(&online_reqs),
+    );
+    assert!(online_out.status.success());
+    let lines: Vec<Value> = stdout_str(&online_out)
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("json line"))
+        .collect();
+    assert_eq!(lines.len(), 3);
+    for line in &lines {
+        assert!(line["result"].get("isError").is_none());
+        let payload: Value =
+            serde_json::from_str(line["result"]["content"][0]["text"].as_str().expect("text"))
+                .expect("payload");
+        assert_eq!(payload["gui_notified"], true);
+    }
+
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(2)).expect("open_tile"),
+        InstanceMessage::OpenTile(note_id.clone())
+    );
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(2)).expect("focus_note"),
+        InstanceMessage::FocusNote(note_id.clone())
+    );
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(2)).expect("close_tile"),
+        InstanceMessage::CloseTile(note_id)
+    );
 }

@@ -1,0 +1,36 @@
+[package]
+name = "floret-mcp"
+description = "Model Context Protocol server for a Floret library: stdio JSON-RPC, GUI-free, for AI agents."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "floret-mcp"
+path = "src/main.rs"
+
+# Deliberately small: no async runtime and no GPUI.
+# The stdio transport is synchronous line-delimited JSON-RPC; `floret-platform`
+# supplies non-electing single-instance IPC notifications for the standalone
+# binary, while library callers can inject any `NoteNotifier`.
+[dependencies]
+floret-core.workspace = true
+floret-platform.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+# Only the binary installs a subscriber (stderr, never stdout); the library
+# just emits events, like floret-core does.
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

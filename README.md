@@ -258,14 +258,16 @@ FLORET_HOME="$PWD/.floret" cargo run
 $env:FLORET_HOME = "$PWD\.floret"; cargo run
 ```
 
-### CLI for scripts and AI agents (`floret-cli`)
+### CLI and MCP server for scripts and AI agents (`floret-cli` & `floret-mcp`)
 
-Floret ships an optional, GUI-free command-line companion (`floret-cli`) that
-operates directly on the same Markdown library and automatically notifies a
-running Floret GUI instance over local IPC so changes appear immediately.
+Floret ships GUI-free companions for automation and AI agents — `floret-cli`
+(scriptable CLI + built-in `floret-cli mcp [--read-only]` stdio server) and the
+standalone `floret-mcp` Model Context Protocol binary — operating directly on
+the same Markdown library and automatically notifying a running Floret GUI
+instance over local IPC so changes appear immediately.
 
 ```sh
-cargo build --release -p floret-cli --bin floret-cli
+cargo build --release -p floret-cli --bin floret-cli -p floret-mcp --bin floret-mcp
 
 floret-cli info --json
 floret-cli note list --pinned --json
@@ -276,7 +278,16 @@ EOF
 floret-cli task list <id-or-prefix> --json
 floret-cli task toggle <id-or-prefix> 0 --if-unmodified-since <updated_at> --json
 floret-cli tile open <id-or-prefix> --layer always-on-top --json
+
+# Run as a stdio MCP server (either via `floret-cli mcp` or standalone `floret-mcp`)
+floret-cli mcp [--read-only]
+floret-mcp [--read-only]
 ```
+
+See **[docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md)** for Claude Desktop, Claude
+Code, and Codex setup, concurrency rules, and the CLI vs MCP capability matrix,
+and **[skills/floret-notes/SKILL.md](skills/floret-notes/SKILL.md)** for a
+ready-to-use Agent Skill.
 
 Key properties for agents and automation:
 
@@ -375,7 +386,7 @@ the sidecars carry a `schema_version` for future migrations.
 
 ## Architecture
 
-Floret is a four-crate Cargo workspace with strictly one-directional
+Floret is a five-crate Cargo workspace with strictly one-directional
 dependencies:
 
 ```text
@@ -383,7 +394,8 @@ floret-app  (bin: floret)       GPUI + gpui-kit UI, app state, windows, commands
 ├── floret-core                 GUI-free domain model, storage, config, i18n, Markdown helpers
 └── floret-platform             OS integration: tray, hotkeys, autostart, single instance, locale, window hints
 
-floret-cli  (bin: floret-cli)   GUI-free CLI for scripts and AI agents (depends on floret-core & floret-platform)
+floret-mcp  (bin: floret-mcp)   GUI-free stdio MCP server for AI agents (depends on floret-core & floret-platform)
+floret-cli  (bin: floret-cli)   GUI-free CLI + `floret-cli mcp` (depends on floret-core, floret-platform & floret-mcp)
 ```
 
 `floret-core` and `floret-platform` do not depend on each other, and neither
@@ -401,7 +413,8 @@ cargo test --workspace
 ```
 
 [GitHub Actions](.github/workflows/ci.yml) runs `rustfmt`, then Clippy (with
-warnings denied), the full test suite and a release build of `floret` on
+warnings denied), the full test suite and release builds of `floret`,
+`floret-cli`, and `floret-mcp` on
 Windows, macOS and Linux for every push and pull request to `main`. No test
 needs a display, so Linux CI runs headless without `xvfb`.
 

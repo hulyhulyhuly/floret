@@ -35,6 +35,7 @@ pub fn run(command: Command, ctx: &Context, stdin: &mut impl Read) -> CliResult<
         Command::Task(cmd) => cmd_task(cmd, ctx).map(CommandOutput::Report),
         Command::Category(cmd) => cmd_category(cmd, ctx).map(CommandOutput::Report),
         Command::Tile(cmd) => cmd_tile(cmd, ctx).map(CommandOutput::Report),
+        Command::Mcp { .. } => unreachable!("Command::Mcp is handled directly in main"),
     }
 }
 

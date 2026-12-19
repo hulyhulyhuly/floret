@@ -65,6 +65,12 @@ pub enum Command {
     /// Show or close notes as desktop tiles
     #[command(subcommand)]
     Tile(TileCommand),
+    /// Run the Model Context Protocol (MCP) stdio server for AI agents
+    Mcp {
+        /// Refuse every write and expose only read-only tools
+        #[arg(long)]
+        read_only: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -426,5 +432,19 @@ mod tests {
             append_stdin.command,
             Command::Note(NoteCommand::Append(args)) if args.stdin && args.text.is_none()
         ));
+    }
+
+    #[test]
+    fn mcp_subcommand_parses_read_only_and_global_flags() {
+        let rw = Cli::try_parse_from(["floret-cli", "--data-dir", "/tmp/d", "--no-notify", "mcp"])
+            .expect("mcp rw");
+        assert!(rw.no_notify);
+        assert_eq!(rw.data_dir, Some(PathBuf::from("/tmp/d")));
+        assert!(matches!(rw.command, Command::Mcp { read_only: false }));
+
+        let ro = Cli::try_parse_from(["floret-cli", "mcp", "--read-only", "--no-notify"])
+            .expect("mcp ro");
+        assert!(ro.no_notify);
+        assert!(matches!(ro.command, Command::Mcp { read_only: true }));
     }
 }

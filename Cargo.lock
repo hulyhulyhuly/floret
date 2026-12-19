@@ -1771,6 +1771,7 @@ dependencies = [
  "chrono",
  "clap",
  "floret-core",
+ "floret-mcp",
  "floret-platform",
  "serde",
  "serde_json",
@@ -1791,6 +1792,22 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "trash",
+ "uuid",
+]
+
+[[package]]
+name = "floret-mcp"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "floret-core",
+ "floret-platform",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 
