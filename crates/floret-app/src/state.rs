@@ -942,8 +942,14 @@ impl AppState {
             .filter(|note| note.tile_open)
             .map(|note| note.id)
             .collect();
-        if let Err(error) = self.library.reload() {
-            self.toast_error(AppText::ActionFailed, &error, cx);
+        let changed = match self.library.reload() {
+            Ok(changed) => changed,
+            Err(error) => {
+                self.toast_error(AppText::ActionFailed, &error, cx);
+                return false;
+            }
+        };
+        if !changed {
             return false;
         }
         let changes = TileChanges::between(

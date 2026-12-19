@@ -1,6 +1,6 @@
 [package]
 name = "floret-platform"
-description = "Floret OS integration: tray, global hotkeys, autostart, single-instance and native window hints."
+description = "Floret OS integration: tray, global hotkeys, autostart, single-instance, filesystem watcher and native window hints."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -17,6 +17,7 @@ global-hotkey.workspace = true
 image.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+notify.workspace = true
 # Same version GPUI uses, so `gpui::Window` handles flow in without conversion.
 raw-window-handle = { version = "0.6.2", features = ["std"] }
 

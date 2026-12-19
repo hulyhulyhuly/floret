@@ -78,14 +78,16 @@ impl NoteLibrary {
         self.read_only = read_only;
     }
 
-    /// Re-reads everything from disk, e.g. after an external change.
-    pub fn reload(&mut self) -> Result<()> {
+    /// Re-reads everything from disk, e.g. after an external change, and
+    /// reports whether anything in the library changed.
+    pub fn reload(&mut self) -> Result<bool> {
         let mut notes = self.store.list()?;
         notes.sort_by(display_order);
         let categories = self.store.list_categories()?;
+        let changed = notes != self.notes || categories != self.categories;
         self.notes = notes;
         self.categories = categories;
-        Ok(())
+        Ok(changed)
     }
 
     /// Shared handle to the store, e.g. for background work.
@@ -826,6 +828,39 @@ mod tests {
         assert_eq!(
             (stored.kind, stored.always_on_top),
             (NoteKind::Sticky, true)
+        );
+    }
+
+    #[test]
+    fn reload_reports_whether_anything_changed_on_disk() {
+        let (_dir, mut library) = library();
+        let note = library
+            .create_note("# Local", "", NoteColor::Yellow)
+            .expect("create");
+        assert!(
+            !library.reload().expect("reload after self-write"),
+            "self-writes leave disk identical to cache"
+        );
+
+        let other = FsNoteStore::open(library.store().data_dir()).expect("open other");
+        other
+            .update_note::<CoreError>(note.id, |stored| {
+                stored.set_body("# Edited externally");
+                Ok(true)
+            })
+            .expect("external edit");
+
+        assert!(
+            library.reload().expect("reload after external edit"),
+            "external change is detected"
+        );
+        assert_eq!(
+            library.note(note.id).expect("note").body,
+            "# Edited externally"
+        );
+        assert!(
+            !library.reload().expect("second reload"),
+            "subsequent reload with no further changes is a no-op"
         );
     }
 }

@@ -131,7 +131,9 @@ fn start(
     // are (`data_dir_override`): an empty one is no sign of a first launch.
     if config_problem.is_none() {
         match library.store().seed_welcome_note_if_empty(locale) {
-            Ok(Some(_)) => library.reload().context("loading the welcome note")?,
+            Ok(Some(_)) => {
+                library.reload().context("loading the welcome note")?;
+            }
             Ok(None) => {}
             Err(error) => tracing::warn!(%error, "could not create the welcome note"),
         }
@@ -157,8 +159,9 @@ fn start(
     cx.set_global(FloretAppGlobal {
         state: state.clone(),
     });
+    let data_dir = state.read(cx).store().data_dir().to_path_buf();
     commands::install(&state, cx);
-    platform_runtime::install(guard, instance_messages, locale, &hotkeys, cx);
+    platform_runtime::install(guard, instance_messages, locale, &hotkeys, &data_dir, cx);
     platform_runtime::start_platform_event_pump(cx);
 
     let restored_tiles = commands::restore_tiles(cx);

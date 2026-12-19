@@ -67,8 +67,15 @@ fn route_window_requests(state: &Entity<AppState>, cx: &mut App) {
         AppEvent::RequestOpenSettings => views::settings::open_settings_window(cx),
         AppEvent::RequestOpenAbout => views::about::open_about_window(cx),
         AppEvent::RequestOpenMain => views::main_window::open_or_focus_main_window(cx),
-        // The old folder's tiles are closing; open the new folder's.
+        // The old folder's tiles are closing; re-target the file watcher and
+        // open the new folder's tiles.
         AppEvent::LibraryReplaced => {
+            let new_dir = FloretAppGlobal::state(cx)
+                .read(cx)
+                .store()
+                .data_dir()
+                .to_path_buf();
+            platform_runtime::watch_data_dir(&new_dir, cx);
             restore_tiles(cx);
         }
         AppEvent::NotesChanged
@@ -166,6 +173,7 @@ fn handle_platform_event_with_reload(event: PlatformEvent, reloaded: &mut bool, 
             handle_hotkey(action, cx);
         }
         PlatformEvent::Instance(message) => handle_instance_message(message, reloaded, cx),
+        PlatformEvent::DataDirChanged => ensure_reloaded(reloaded, cx),
     }
 }
 

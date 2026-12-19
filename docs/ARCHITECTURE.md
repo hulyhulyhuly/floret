@@ -221,10 +221,15 @@ and the rules below keep the files consistent.
   body and title edits only; invariant 3 keeps concurrent metadata edits
   from clobbering each other.
 - **Deleting a note elsewhere discards unsaved text in its open editor.**
-- **No file watching yet.** The GUI learns of external changes through IPC
-  notifications. Changes made with `--no-notify`, from a different session
-  or environment (another `$XDG_RUNTIME_DIR`, `$TMPDIR` or user name reaches
-  another endpoint), or by hand appear after the next reload or restart.
+- **Best-effort file watching.** `floret-platform::watcher::DataDirWatcher`
+  watches `notes/*.md`, `meta/*.json` and `categories.json` (debounced at
+  250 ms) so edits made by external editors, Git, Syncthing, or
+  `floret-cli --no-notify` appear automatically without disrupting dirty
+  editors (`NoteLibrary::reload` skips UI notifications when the disk state
+  matches the cache, suppressing churn from Floret's own writes). On
+  filesystems or environments where OS file watching is unavailable (such as
+  some network mounts), IPC notifications and restarts still serve as
+  fallback.
 - **Advisory locking only.** Other tools ignore `.floret.lock`. Where it
   cannot be created or the filesystem cannot lock (some network mounts),
   Floret logs one warning and runs without cross-process exclusion.
@@ -247,6 +252,7 @@ implementation.
 | `locale` | `GetUserPreferredUILanguages`, then `GetUserDefaultLocaleName`, then POSIX variables | POSIX variables if a terminal set them, else `NSLocale.preferredLanguages` | `LC_ALL` → `LC_MESSAGES` → `LANG`, then the `LANGUAGE` list |
 | `single_instance` | Session-local named mutex (`Local\<key>`) elects the primary; messages travel over a named pipe whose name carries the session id | `flock` on `<dir>/<key>.lock` elects the primary; messages travel over a Unix socket `<dir>/<key>.sock` | Same as macOS, with `<dir>` = `$XDG_RUNTIME_DIR` or the temp dir |
 | `tray` | Notification-area icon | Menu-bar status item | StatusNotifierItem over D-Bus through tray-icon's `ksni` backend (pure Rust, no GTK main loop needed) |
+| `watcher` | `notify` (`ReadDirectoryChangesW`), 250 ms debounce over `notes/*.md`, `meta/*.json` and `categories.json` | `notify` (`macos_fsevent` via pure-Rust `objc2`), same filter & debounce | `notify` (`inotify`, `EventKindMask::CORE`), same filter & debounce |
 | `window_ext` | `SetWindowPos` with `HWND_TOPMOST` / `HWND_NOTOPMOST` / `HWND_BOTTOM`, `WS_EX_TOOLWINDOW` to skip the taskbar, `WS_EX_TRANSPARENT \| WS_EX_LAYERED` for click-through | Window level (normal, floating, or just above Finder's desktop icons so tiles stay clickable), `ignoresMouseEvents`, and collection behavior (desktop tiles join all Spaces and stay put in Mission Control) | Only the default hints are accepted. Every other hint returns `PlatformError::Unsupported`. |
 
 Notes on the less obvious parts:

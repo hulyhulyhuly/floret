@@ -18,6 +18,7 @@ pub mod hotkey;
 pub mod locale;
 pub mod single_instance;
 pub mod tray;
+pub mod watcher;
 pub mod window_ext;
 
 #[cfg(target_os = "windows")]
@@ -98,6 +99,9 @@ pub enum PlatformError {
 
     #[error("invalid window handle: {0}")]
     InvalidWindowHandle(&'static str),
+
+    #[error("filesystem watcher error: {0}")]
+    Watcher(#[from] notify::Error),
 
     #[error(transparent)]
     Io(#[from] std::io::Error),

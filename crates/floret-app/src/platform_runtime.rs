@@ -7,6 +7,7 @@
 //! main thread drains them ([`start_platform_event_pump`]) and hands each one
 //! to [`crate::commands`].
 
+use std::path::Path;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 
@@ -20,6 +21,7 @@ use floret_platform::tray::{
     TrayCommand, TrayHandle, TrayMenuEntry, TraySpec, default_floret_icon, poll_menu_commands,
     poll_tray_clicks,
 };
+use floret_platform::watcher::DataDirWatcher;
 use gpui_kit::{App, BorrowAppContext as _, Global};
 
 /// How often OS event channels are drained. Short enough that tray clicks
@@ -36,6 +38,9 @@ pub struct PlatformRuntime {
     instance_messages: Option<Receiver<InstanceMessage>>,
     /// Holding the guard keeps this process the primary instance.
     _instance_guard: Option<NativeInstanceGuard>,
+    /// Watches the active data folder for external edits (editors, Git, sync,
+    /// `floret-cli --no-notify`).
+    data_watcher: Option<DataDirWatcher>,
 }
 
 impl Global for PlatformRuntime {}
@@ -47,6 +52,7 @@ pub enum PlatformEvent {
     TrayActivated,
     Hotkey(HotkeyAction),
     Instance(InstanceMessage),
+    DataDirChanged,
 }
 
 /// A global shortcut the OS or another action refused.
@@ -66,6 +72,7 @@ pub fn install(
     instance_messages: Option<Receiver<InstanceMessage>>,
     locale: Locale,
     hotkey_config: &HotkeyConfig,
+    data_dir: &Path,
     cx: &mut App,
 ) {
     let tray = build_tray(locale);
@@ -76,6 +83,7 @@ pub fn install(
         .as_ref()
         .map(HotkeyRegistry::action_map)
         .unwrap_or_default();
+    let data_watcher = start_data_watcher(data_dir);
     cx.set_global(PlatformRuntime {
         tray,
         hotkeys,
@@ -83,6 +91,7 @@ pub fn install(
         hotkeys_suspended: 0,
         instance_messages,
         _instance_guard: instance_guard,
+        data_watcher,
     });
     for failure in apply_hotkeys(hotkey_config, cx) {
         tracing::warn!(
@@ -91,6 +100,27 @@ pub fn install(
             "global shortcut not registered"
         );
     }
+}
+
+/// Replaces the active data folder watcher (e.g. after switching or migrating
+/// the data directory).
+pub fn watch_data_dir(dir: &Path, cx: &mut App) {
+    if !cx.has_global::<PlatformRuntime>() {
+        return;
+    }
+    cx.update_global::<PlatformRuntime, _>(|runtime, _| {
+        // Release the old directory's OS handles before opening the new watch.
+        runtime.data_watcher = None;
+        runtime.data_watcher = start_data_watcher(dir);
+    });
+}
+
+fn start_data_watcher(dir: &Path) -> Option<DataDirWatcher> {
+    DataDirWatcher::watch(dir)
+        .inspect_err(|error| {
+            tracing::warn!(dir = %dir.display(), %error, "data folder watcher unavailable");
+        })
+        .ok()
 }
 
 /// Whether a tray icon exists, i.e. whether the app stays reachable with
@@ -329,6 +359,13 @@ fn drain_events(cx: &mut App) -> Vec<PlatformEvent> {
                     }
                 }
             }
+        }
+        if runtime
+            .data_watcher
+            .as_ref()
+            .is_some_and(DataDirWatcher::drain)
+        {
+            events.push(PlatformEvent::DataDirChanged);
         }
     });
     events
