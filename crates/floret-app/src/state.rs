@@ -368,6 +368,10 @@ impl AppState {
         self.library.categories()
     }
 
+    pub fn tags(&self) -> Vec<(String, usize)> {
+        self.library.tags()
+    }
+
     pub fn note(&self, id: NoteId) -> Option<&Note> {
         self.library.note(id)
     }

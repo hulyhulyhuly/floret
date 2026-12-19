@@ -12,10 +12,12 @@ use floret_core::config::ThemePreference;
 use floret_core::i18n::TextKey;
 use floret_core::markdown::TaskProgress;
 use floret_core::model::{Note, NoteId, ViewMode};
+use floret_core::search::{SearchQuery, toggle_tag_in_query};
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, ResizableState, Selectable as _,
     Sizable as _, StyledExt as _, h_flex, h_resizable, resizable_panel, v_flex,
@@ -37,7 +39,7 @@ use crate::actions::{
 use crate::assets::Lucide;
 use crate::library::CategoryFilter;
 use crate::state::{AppEvent, AppState, FloretAppGlobal, WindowSlot};
-use crate::text::{AppText, tr, tr_app, tr_fmt};
+use crate::text::{AppText, tr, tr_app, tr_app_fmt, tr_fmt};
 use crate::theme::{note_palette_for, ui_rems};
 use crate::views::command_palette::{CommandPalette, CommandPaletteEvent, PaletteCommand};
 use crate::views::editor::{NoteEditorEvent, NoteEditorPane, SaveStatus};
@@ -646,6 +648,15 @@ impl MainWindow {
         note_actions::copy_markdown(&text, cx);
     }
 
+    fn toggle_tag_filter(&mut self, tag: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.app.read(cx).search_query().to_owned();
+        let next = toggle_tag_in_query(&current, tag);
+        self.search
+            .update(cx, |input, cx| input.set_value(next.clone(), window, cx));
+        self.app
+            .update(cx, |state, cx| state.set_search_query(&next, cx));
+    }
+
     // ----- Rendering -----------------------------------------------------
 
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -842,6 +853,7 @@ impl MainWindow {
                 ),
             )
             .child(self.render_categories(cx))
+            .when_some(self.render_tags(cx), |this, tags| this.child(tags))
             .child(div().flex_none().h(px(1.)).mx_2().bg(theme.sidebar_border))
             .child(self.render_note_list(cx))
     }
@@ -980,6 +992,106 @@ impl MainWindow {
                     .overflow_y_scrollbar()
                     .children(list),
             )
+    }
+
+    fn render_tags(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (tags, parsed_query) = {
+            let state = self.app.read(cx);
+            let tags = state.tags();
+            if tags.is_empty() {
+                return None;
+            }
+            let parsed = SearchQuery::parse(state.search_query());
+            (tags, parsed)
+        };
+        let theme = cx.theme().clone();
+
+        let header = h_flex().px_3().pt_2().pb_1().items_center().child(
+            div()
+                .text_xs()
+                .font_semibold()
+                .text_color(theme.muted_foreground)
+                .child(tr_app(cx, AppText::Tags)),
+        );
+
+        let pills: Vec<_> = tags
+            .into_iter()
+            .enumerate()
+            .map(|(ix, (tag, count))| {
+                let active = parsed_query.has_tag_filter(&tag);
+                let label = SharedString::from(format!("#{tag}"));
+                let count_label = SharedString::from(count.to_string());
+                let tip: SharedString = tr_app_fmt(
+                    cx,
+                    if active {
+                        AppText::ClearTagFilter
+                    } else {
+                        AppText::FilterByTag
+                    },
+                    &[("tag", &tag)],
+                )
+                .into();
+                h_flex()
+                    .id(("tag", ix))
+                    .max_w_full()
+                    .px(ui_rems(7.))
+                    .py(ui_rems(2.))
+                    .gap_1()
+                    .items_center()
+                    .rounded_full()
+                    .border_1()
+                    .cursor_pointer()
+                    .text_xs()
+                    .when(active, |this| {
+                        this.bg(theme.sidebar_accent)
+                            .border_color(theme.sidebar_accent_foreground.opacity(0.35))
+                            .text_color(theme.sidebar_accent_foreground)
+                            .font_medium()
+                            .hover(|this| this.bg(theme.sidebar_accent.opacity(0.85)))
+                    })
+                    .when(!active, |this| {
+                        this.bg(theme.secondary)
+                            .border_color(theme.border)
+                            .text_color(theme.secondary_foreground)
+                            .hover(|this| this.bg(theme.list_hover))
+                    })
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .child(div().min_w_0().truncate().child(label))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(if active {
+                                theme.sidebar_accent_foreground.opacity(0.75)
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .child(count_label),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.toggle_tag_filter(&tag, window, cx);
+                    }))
+            })
+            .collect();
+
+        Some(
+            v_flex()
+                .flex_none()
+                .max_h(ui_rems(136.))
+                .child(div().flex_none().h(px(1.)).mx_2().bg(theme.sidebar_border))
+                .child(header)
+                .child(
+                    v_flex().id("tag-list").overflow_y_scrollbar().child(
+                        h_flex()
+                            .w_full()
+                            .px_2()
+                            .pb_2()
+                            .gap_1()
+                            .flex_wrap()
+                            .children(pills),
+                    ),
+                )
+                .into_any_element(),
+        )
     }
 
     fn render_note_list(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {

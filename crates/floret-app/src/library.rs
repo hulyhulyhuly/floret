@@ -9,8 +9,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use floret_core::model::{
-    CategoryName, Note, NoteColor, NoteGeometry, NoteId, NoteKind, display_order, search_notes,
+    CategoryName, Note, NoteColor, NoteGeometry, NoteId, NoteKind, display_order,
 };
+use floret_core::search::{SearchQuery, collect_tags};
 use floret_core::storage::{DeleteMode, FsNoteStore, NoteStore as _};
 use floret_core::{CoreError, Result};
 
@@ -53,6 +54,9 @@ pub struct NoteLibrary {
     /// Always sorted by [`display_order`].
     notes: Vec<Note>,
     categories: Vec<CategoryName>,
+    /// Cached `(tag, count)` pairs across every note, sorted by count
+    /// descending and then tag name ascending.
+    tags: Vec<(String, usize)>,
     /// Set while the data folder is copied elsewhere: a write now would land
     /// in the folder being left behind, so every mutation fails with
     /// [`CoreError::DataDirBusy`] instead (editors keep such text unsaved and
@@ -67,6 +71,7 @@ impl NoteLibrary {
             store: Arc::new(store),
             notes: Vec::new(),
             categories: Vec::new(),
+            tags: Vec::new(),
             read_only: false,
         };
         library.reload()?;
@@ -87,6 +92,9 @@ impl NoteLibrary {
         let changed = notes != self.notes || categories != self.categories;
         self.notes = notes;
         self.categories = categories;
+        if changed {
+            self.refresh_tags();
+        }
         Ok(changed)
     }
 
@@ -104,14 +112,22 @@ impl NoteLibrary {
         &self.categories
     }
 
+    /// Tags used across every note with their note counts, sorted by count
+    /// descending and then tag name ascending.
+    pub fn tags(&self) -> Vec<(String, usize)> {
+        self.tags.clone()
+    }
+
     pub fn note(&self, id: NoteId) -> Option<&Note> {
         self.notes.iter().find(|note| note.id == id)
     }
 
     /// Ids of the notes matching `query` in `filter`, in sidebar order.
     pub fn search_ids(&self, query: &str, filter: &CategoryFilter) -> Vec<NoteId> {
-        search_notes(self.notes.iter().cloned(), query, filter.as_query())
-            .into_iter()
+        let parsed = SearchQuery::parse(query);
+        self.notes
+            .iter()
+            .filter(|note| filter.matches(note) && parsed.matches(note))
             .map(|note| note.id)
             .collect()
     }
@@ -137,6 +153,7 @@ impl NoteLibrary {
             self.refresh_categories()?;
         }
         self.insert_sorted(note.clone());
+        self.refresh_tags();
         Ok(note)
     }
 
@@ -237,6 +254,7 @@ impl NoteLibrary {
         self.ensure_writable()?;
         self.store.delete(id, mode)?;
         self.notes.retain(|note| note.id != id);
+        self.refresh_tags();
         Ok(())
     }
 
@@ -279,6 +297,7 @@ impl NoteLibrary {
             self.refresh_categories()?;
         }
         self.insert_sorted(note.clone());
+        self.refresh_tags();
         Ok(note)
     }
 
@@ -332,13 +351,18 @@ impl NoteLibrary {
         {
             Ok((stored, written)) => {
                 let changed = written || stored != self.notes[index];
+                let body_changed = self.notes[index].body != stored.body;
                 self.notes.remove(index);
                 self.insert_sorted(stored);
+                if body_changed {
+                    self.refresh_tags();
+                }
                 Ok(changed)
             }
             Err(CoreError::NoteNotFound(id)) => {
                 // Deleted elsewhere since the last reload: never resurrect it.
                 self.notes.remove(index);
+                self.refresh_tags();
                 Err(CoreError::NoteNotFound(id))
             }
             Err(error) => Err(error),
@@ -363,6 +387,10 @@ impl NoteLibrary {
     fn refresh_categories(&mut self) -> Result<()> {
         self.categories = self.store.list_categories()?;
         Ok(())
+    }
+
+    fn refresh_tags(&mut self) {
+        self.tags = collect_tags(&self.notes);
     }
 }
 
@@ -732,6 +760,64 @@ mod tests {
             "Work"
         );
         assert_eq!(CategoryFilter::Uncategorized.category_for_new_note(), "");
+    }
+
+    #[test]
+    fn structured_search_and_tag_counts_track_mutations() {
+        let (_dir, mut library) = library();
+        let rust_open = library
+            .create_note(
+                "# Sprint #rust #work\n\n- [ ] finish parser",
+                "Work",
+                NoteColor::Blue,
+            )
+            .expect("create");
+        let rust_done = library
+            .create_note(
+                "---\ntags: [Rust, alpha]\n---\n\n- [x] shipped",
+                "",
+                NoteColor::Gray,
+            )
+            .expect("create");
+        library.set_pinned(rust_open.id, true).expect("pin");
+
+        assert_eq!(
+            library.tags(),
+            vec![
+                ("rust".to_owned(), 2),
+                ("alpha".to_owned(), 1),
+                ("work".to_owned(), 1),
+            ]
+        );
+        assert_eq!(
+            library.search_ids("#rust -color:gray", &CategoryFilter::All),
+            vec![rust_open.id]
+        );
+        assert_eq!(
+            library.search_ids("is:pinned has:open", &CategoryFilter::All),
+            vec![rust_open.id]
+        );
+        assert_eq!(
+            library.search_ids("has:done -#work", &CategoryFilter::All),
+            vec![rust_done.id]
+        );
+
+        library
+            .update_body(rust_done.id, "updated #beta")
+            .expect("update");
+        assert_eq!(
+            library.tags(),
+            vec![
+                ("beta".to_owned(), 1),
+                ("rust".to_owned(), 1),
+                ("work".to_owned(), 1),
+            ]
+        );
+
+        library
+            .delete_note(rust_open.id, DeleteMode::Permanent)
+            .expect("delete");
+        assert_eq!(library.tags(), vec![("beta".to_owned(), 1)]);
     }
 
     #[test]

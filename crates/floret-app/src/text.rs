@@ -49,6 +49,11 @@ app_text_catalog! {
     TitlePlaceholderHint => "Title (optional)", "標題（選填）", "标题（可选）";
     EditorPlaceholder => "Start writing in Markdown…", "開始用 Markdown 書寫…", "开始用 Markdown 书写…";
 
+    // Sidebar tags. Placeholders: `{tag}`.
+    Tags => "Tags", "標籤", "标签";
+    FilterByTag => "Filter by #{tag}", "依 #{tag} 篩選", "按 #{tag} 筛选";
+    ClearTagFilter => "Remove #{tag} filter", "移除 #{tag} 篩選", "移除 #{tag} 筛选";
+
     // Relative times. Placeholders: `{count}`.
     JustNow => "Just now", "剛剛", "刚刚";
     MinutesAgo => "{count} min ago", "{count} 分鐘前", "{count} 分钟前";

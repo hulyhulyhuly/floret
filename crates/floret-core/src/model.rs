@@ -421,6 +421,11 @@ impl Note {
         crate::markdown::task_progress(&self.body)
     }
 
+    /// See [`crate::search::extract_tags`].
+    pub fn tags(&self) -> Vec<String> {
+        crate::search::extract_tags(&self.body)
+    }
+
     /// The geometry to store for this note's tile while its window has the
     /// bounds `window`. A shaded tile's window is only its header bar, so
     /// the stored height, the one rolling the tile down restores, is kept;
@@ -447,24 +452,12 @@ impl Note {
         category.is_none_or(|category| self.category == category)
     }
 
-    /// Case-insensitive search. The query is split on whitespace and every
-    /// term must occur somewhere in the display title, body or category, so
-    /// word order does not matter. A blank query matches every note.
+    /// Structured and full-text search; see [`crate::search::SearchQuery`].
+    ///
+    /// Plain terms match case-insensitively across the display title, body and
+    /// category in any order, and a blank query matches every note.
     pub fn matches_query(&self, query: &str) -> bool {
-        let terms: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
-        if terms.is_empty() {
-            return true;
-        }
-        // Fields are joined with a newline; terms never contain whitespace,
-        // so no term can match across a field boundary.
-        let haystack = format!(
-            "{}\n{}\n{}",
-            self.display_title(""),
-            self.body,
-            self.category
-        )
-        .to_lowercase();
-        terms.iter().all(|term| haystack.contains(term.as_str()))
+        crate::search::SearchQuery::parse(query).matches(self)
     }
 
     /// Replaces the body and bumps `updated_at`.
@@ -497,9 +490,10 @@ pub fn search_notes(
     query: &str,
     category: Option<&str>,
 ) -> Vec<Note> {
+    let parsed = crate::search::SearchQuery::parse(query);
     let mut found: Vec<Note> = notes
         .into_iter()
-        .filter(|note| note.in_category(category) && note.matches_query(query))
+        .filter(|note| note.in_category(category) && parsed.matches(note))
         .collect();
     found.sort_by(display_order);
     found

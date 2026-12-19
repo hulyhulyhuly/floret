@@ -10,6 +10,7 @@ pub mod fuzzy;
 pub mod i18n;
 pub mod markdown;
 pub mod model;
+pub mod search;
 pub mod storage;
 
 pub use error::{CoreError, Result};
