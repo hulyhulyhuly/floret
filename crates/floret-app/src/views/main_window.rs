@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use floret_core::config::ThemePreference;
 use floret_core::i18n::TextKey;
 use floret_core::model::{Note, NoteId, ViewMode};
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
@@ -28,20 +29,21 @@ use gpui_kit::{
 
 use crate::actions::{
     CloseWindow, CopyMarkdown, DeleteActiveNote, ExportMarkdown, FocusSearch, FocusTitle,
-    ImportMarkdown, MAIN_CONTEXT, NewNote, OpenAsTile, SaveNote, SelectNextNote,
-    SelectPreviousNote, SetEditMode, SetNoteColor, SetPreviewMode, SetSplitMode, ShortcutId,
-    TogglePinNote, ToggleSidebar,
+    ImportMarkdown, MAIN_CONTEXT, NewNote, OpenAsTile, OpenCommandPalette, OpenShortcutsReference,
+    SaveNote, SelectNextNote, SelectPreviousNote, SetEditMode, SetNoteColor, SetPreviewMode,
+    SetSplitMode, ShortcutId, TogglePinNote, ToggleSidebar,
 };
 use crate::assets::Lucide;
 use crate::library::CategoryFilter;
 use crate::state::{AppEvent, AppState, FloretAppGlobal, WindowSlot};
 use crate::text::{AppText, tr, tr_app, tr_fmt};
 use crate::theme::{note_palette_for, ui_rems};
+use crate::views::command_palette::{CommandPalette, CommandPaletteEvent, PaletteCommand};
 use crate::views::editor::{NoteEditorEvent, NoteEditorPane, SaveStatus};
 use crate::views::note_actions;
 use crate::views::preview::{MarkdownPreviewPane, PreviewEvent};
 use crate::views::widgets::{
-    blossom_badge, color_dot, color_swatches, empty_state, relative_time, title_bar,
+    blossom_badge, color_dot, color_swatches, empty_state, relative_time, row_excerpt, title_bar,
     title_bar_controls,
 };
 use crate::views::{centered_window_options, open_in_slot};
@@ -71,18 +73,6 @@ pub fn open_or_focus_main_window(cx: &mut App) {
     open_in_slot(WindowSlot::Main, options, cx, |window, cx| {
         cx.new(|cx| MainWindow::new(window, cx))
     });
-}
-
-/// The sidebar excerpt without the leading text the row already shows as its
-/// title (a derived title is the note's first line, so the excerpt would
-/// otherwise repeat it). Only strips at a word boundary.
-fn row_excerpt(excerpt: &str, title: &str) -> String {
-    match excerpt.strip_prefix(title) {
-        Some(rest) if !title.is_empty() && (rest.is_empty() || rest.starts_with(' ')) => {
-            rest.trim_start().to_owned()
-        }
-        _ => excerpt.to_owned(),
-    }
 }
 
 /// Title and excerpt of a sidebar row, recomputed only when the note changes
@@ -140,6 +130,12 @@ pub struct MainWindow {
     sidebar_visible: bool,
     /// Scrolls the note list to a row selected from the keyboard.
     note_list_scroll: ScrollHandle,
+    /// Floating command palette overlay, while open.
+    palette: Option<Entity<CommandPalette>>,
+    /// Focus restored when the command palette closes.
+    palette_return_focus: Option<FocusHandle>,
+    /// Subscription to the active command palette's events.
+    palette_subscription: Option<Subscription>,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -253,6 +249,9 @@ impl MainWindow {
             layout_rem: cx.theme().font_size,
             sidebar_visible: true,
             note_list_scroll: ScrollHandle::new(),
+            palette: None,
+            palette_return_focus: None,
+            palette_subscription: None,
             focus_handle,
             _subscriptions: subscriptions,
         };
@@ -498,6 +497,143 @@ impl MainWindow {
         }
     }
 
+    fn on_open_palette(
+        &mut self,
+        _: &OpenCommandPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.palette.is_some() {
+            self.close_palette(true, window, cx);
+            return;
+        }
+        // Flush pending edits so the palette searches the latest note text.
+        self.commit_title(cx);
+        self.editor.update(cx, |editor, cx| editor.flush(cx));
+        self.palette_return_focus = window.focused(cx);
+        let palette = cx.new(|cx| CommandPalette::new(window, cx));
+        let subscription = cx.subscribe_in(&palette, window, Self::on_palette_event);
+        self.palette = Some(palette);
+        self.palette_subscription = Some(subscription);
+        cx.notify();
+    }
+
+    fn close_palette(&mut self, restore_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette = None;
+        self.palette_subscription = None;
+        let return_focus = self.palette_return_focus.take();
+        if restore_focus {
+            let target = return_focus.unwrap_or_else(|| self.focus_handle.clone());
+            window.focus(&target, cx);
+        }
+        cx.notify();
+    }
+
+    fn on_palette_event(
+        &mut self,
+        _: &Entity<CommandPalette>,
+        event: &CommandPaletteEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match *event {
+            CommandPaletteEvent::Dismiss => {
+                self.close_palette(true, window, cx);
+            }
+            CommandPaletteEvent::SelectNote(id) => {
+                self.close_palette(false, window, cx);
+                self.app
+                    .update(cx, |state, cx| state.set_active_note(Some(id), cx));
+                if let Some(ix) = self
+                    .app
+                    .read(cx)
+                    .visible_notes()
+                    .position(|note| note.id == id)
+                {
+                    self.note_list_scroll.scroll_to_item(ix);
+                }
+                if self.app.read(cx).view_mode() == ViewMode::Preview {
+                    window.focus(&self.focus_handle, cx);
+                } else {
+                    self.editor
+                        .update(cx, |editor, cx| editor.focus(window, cx));
+                }
+            }
+            CommandPaletteEvent::RunCommand(command) => {
+                self.close_palette(true, window, cx);
+                self.run_palette_command(command, window, cx);
+            }
+        }
+    }
+
+    fn run_palette_command(
+        &mut self,
+        command: PaletteCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match command {
+            PaletteCommand::NewNote => {
+                self.app
+                    .update(cx, |state, cx| state.create_and_select_note(cx));
+                if self.app.read(cx).view_mode() != ViewMode::Preview {
+                    self.editor
+                        .update(cx, |editor, cx| editor.focus(window, cx));
+                }
+            }
+            PaletteCommand::QuickNote => {
+                self.request(AppEvent::RequestOpenQuickNote, cx);
+            }
+            PaletteCommand::ToggleTile => {
+                self.on_open_as_tile(&OpenAsTile, window, cx);
+            }
+            PaletteCommand::TogglePin => {
+                self.on_toggle_pin(&TogglePinNote, window, cx);
+            }
+            PaletteCommand::CopyMarkdown => {
+                self.on_copy(&CopyMarkdown, window, cx);
+            }
+            PaletteCommand::ImportMarkdown => {
+                self.on_import(&ImportMarkdown, window, cx);
+            }
+            PaletteCommand::ExportMarkdown => {
+                self.on_export(&ExportMarkdown, window, cx);
+            }
+            PaletteCommand::SetViewMode(mode) => {
+                self.set_mode(mode, cx);
+                if mode == ViewMode::Preview {
+                    window.focus(&self.focus_handle, cx);
+                }
+            }
+            PaletteCommand::ToggleSidebar => {
+                self.on_toggle_sidebar(&ToggleSidebar, window, cx);
+            }
+            PaletteCommand::OpenSettings => {
+                self.request(AppEvent::RequestOpenSettings, cx);
+            }
+            PaletteCommand::OpenShortcuts => {
+                window.dispatch_action(Box::new(OpenShortcutsReference), cx);
+            }
+            PaletteCommand::OpenAbout => {
+                self.request(AppEvent::RequestOpenAbout, cx);
+            }
+            PaletteCommand::Zoom(step) => {
+                self.app.update(cx, |state, cx| state.zoom(step, cx));
+            }
+            PaletteCommand::SetTheme(preference) => {
+                let mut config = self.app.read(cx).config().clone();
+                config.theme = preference;
+                if self
+                    .app
+                    .update(cx, |state, cx| state.save_config(&config, cx))
+                    && preference == ThemePreference::System
+                {
+                    crate::theme::sync_theme(&config, Some(window.appearance()), cx);
+                }
+            }
+        }
+    }
+
     /// Asks for another window; [`crate::commands`] opens it.
     fn request(&self, event: AppEvent, cx: &mut Context<Self>) {
         self.app.update(cx, |state, cx| state.request(event, cx));
@@ -519,6 +655,7 @@ impl MainWindow {
         let tile_open = state
             .active_note_id()
             .is_some_and(|id| state.windows.tile_windows.contains_key(&id));
+        let palette_open = self.palette.is_some();
 
         let mode_group = ButtonGroup::new("view-mode")
             .small()
@@ -589,6 +726,20 @@ impl MainWindow {
                         .gap_1()
                         .child(mode_group)
                         .child(div().w(ui_rems(6.)))
+                        .child(
+                            tool(
+                                "tb-palette",
+                                Lucide::Command,
+                                ShortcutId::MainCommandPalette
+                                    .hint(tr_app(cx, AppText::CommandPalette), cx),
+                            )
+                            .selected(palette_open)
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.on_open_palette(&OpenCommandPalette, window, cx);
+                                },
+                            )),
+                        )
                         .child(
                             tool(
                                 "tb-new",
@@ -1262,6 +1413,7 @@ impl Render for MainWindow {
         let workspace = self.render_workspace(window, cx);
         let status_bar = self.render_status_bar(cx);
         v_flex()
+            .relative()
             .key_context(MAIN_CONTEXT)
             .track_focus(&self.focus_handle)
             .size_full()
@@ -1290,6 +1442,7 @@ impl Render for MainWindow {
             .on_action(cx.listener(Self::on_select_next))
             .on_action(cx.listener(Self::on_focus_title))
             .on_action(cx.listener(Self::on_set_color))
+            .on_action(cx.listener(Self::on_open_palette))
             .child(title_bar)
             .child(
                 div().flex_1().min_h_0().child(
@@ -1314,6 +1467,9 @@ impl Render for MainWindow {
                 ),
             )
             .child(status_bar)
+            .when_some(self.palette.clone(), |this, palette| {
+                this.child(div().absolute().inset_0().child(palette))
+            })
     }
 }
 

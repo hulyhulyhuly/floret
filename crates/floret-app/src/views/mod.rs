@@ -5,6 +5,7 @@
 //! [`open_in_slot`]).
 
 pub mod about;
+pub mod command_palette;
 pub mod editor;
 pub(crate) mod font_picker;
 pub mod main_window;

@@ -87,6 +87,20 @@ app_text_catalog! {
     TileMarkdownOff => "Tiles now show the Markdown source", "磁貼現在顯示 Markdown 原始碼", "磁贴现在显示 Markdown 源码";
 
     // In-app keyboard shortcuts (cheat sheet rows and groups).
+    CommandPalette => "Command Palette", "命令面板", "命令面板";
+    CommandPalettePlaceholder => "Search notes or type > for commands…", "搜尋筆記，或輸入 > 執行命令…", "搜索笔记，或输入 > 执行命令…";
+    CommandPaletteNoResults => "No matching notes or commands", "找不到符合的筆記或命令", "没有匹配的笔记或命令";
+    PaletteNewQuickNote => "New Quick Note", "新增快速筆記", "新建快速笔记";
+    PaletteModeEdit => "View: Edit", "檢視：編輯", "视图：编辑";
+    PaletteModeSplit => "View: Split", "檢視：分割", "视图：分栏";
+    PaletteModePreview => "View: Preview", "檢視：預覽", "视图：预览";
+    PaletteThemeSystem => "Theme: System", "主題：跟隨系統", "主题：跟随系统";
+    PaletteThemeLight => "Theme: Light", "主題：淺色", "主题：浅色";
+    PaletteThemeDark => "Theme: Dark", "主題：深色", "主题：深色";
+    PaletteKindCommand => "Command", "命令", "命令";
+    PaletteHintNavigate => "Navigate", "移動", "移动";
+    PaletteHintSelect => "Select", "選擇", "选择";
+    PaletteHintCommands => "Commands", "僅命令", "仅命令";
     KeyboardShortcuts => "Keyboard Shortcuts", "鍵盤快捷鍵", "键盘快捷键";
     ZoomIn => "Zoom In", "放大介面", "放大界面";
     ZoomOut => "Zoom Out", "縮小介面", "缩小界面";

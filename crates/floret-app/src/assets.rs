@@ -23,6 +23,7 @@ gpui_kit::assets::icon_assets!(
         ClipboardPaste,
         Code,
         Columns2,
+        Command,
         Download,
         Eraser,
         FilePlus,
@@ -40,6 +41,7 @@ gpui_kit::assets::icon_assets!(
         ListOrdered,
         ListTodo,
         MessageSquareWarning,
+        Monitor,
         NotebookPen,
         OctagonAlert,
         Pencil,
@@ -59,6 +61,8 @@ gpui_kit::assets::icon_assets!(
         Tag,
         Trash,
         Upload,
+        ZoomIn,
+        ZoomOut,
     ]
 );
 
@@ -104,13 +108,22 @@ mod tests {
             Lucide::RotateCcw,
             Lucide::Scale,
             Lucide::PencilLine,
+            Lucide::Command,
+            Lucide::Monitor,
+            Lucide::ZoomIn,
+            Lucide::ZoomOut,
             // Component icons Floret relies on through the fallback.
             Lucide::Close,
             Lucide::Check,
             Lucide::FolderOpen,
             Lucide::HardDrive,
+            Lucide::Info,
+            Lucide::Moon,
             Lucide::Palette,
+            Lucide::PanelLeft,
+            Lucide::Settings,
             Lucide::Settings2,
+            Lucide::Sun,
             Lucide::Github,
             Lucide::Heart,
         ] {

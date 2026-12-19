@@ -207,6 +207,18 @@ pub(crate) fn image_open_dialog(window: &Window, cx: &App) -> rfd::AsyncFileDial
         .add_filter(tr_app(cx, AppText::ImageFiles), &IMAGE_EXTENSIONS)
 }
 
+/// An excerpt without the leading text a row already shows as its title
+/// (a derived title is the note's first line, so the excerpt would otherwise
+/// repeat it). Only strips at a word boundary.
+pub(crate) fn row_excerpt(excerpt: &str, title: &str) -> String {
+    match excerpt.strip_prefix(title) {
+        Some(rest) if !title.is_empty() && (rest.is_empty() || rest.starts_with(' ')) => {
+            rest.trim_start().to_owned()
+        }
+        _ => excerpt.to_owned(),
+    }
+}
+
 /// A file name for exporting a note titled `title`: path separators and
 /// characters Windows forbids are replaced, and `.md` is appended.
 pub(crate) fn export_file_name(title: &str) -> String {

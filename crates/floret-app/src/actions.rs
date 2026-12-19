@@ -98,6 +98,8 @@ gpui_kit::actions!(
         SelectNextNote,
         /// Focus the main window's title field.
         FocusTitle,
+        /// Open (or close) the command palette / quick switcher.
+        OpenCommandPalette,
     ]
 );
 
@@ -324,6 +326,7 @@ shortcut_table! {
 
     // Main window.
     MainSave => Shortcut::new(Scope::Main, Local(AppText::Save), &["secondary-s"], unit::<SaveNote>).unlisted(),
+    MainCommandPalette => Shortcut::new(Scope::Main, Local(AppText::CommandPalette), &["secondary-j"], unit::<OpenCommandPalette>),
     MainEditMode => Shortcut::new(Scope::Main, Core(TextKey::ModeEdit), &["secondary-1"], unit::<SetEditMode>),
     MainSplitMode => Shortcut::new(Scope::Main, Core(TextKey::ModeSplit), &["secondary-2"], unit::<SetSplitMode>),
     MainPreviewMode => Shortcut::new(Scope::Main, Core(TextKey::ModePreview), &["secondary-3"], unit::<SetPreviewMode>),

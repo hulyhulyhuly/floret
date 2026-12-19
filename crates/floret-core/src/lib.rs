@@ -6,12 +6,14 @@
 
 pub mod config;
 pub mod error;
+pub mod fuzzy;
 pub mod i18n;
 pub mod markdown;
 pub mod model;
 pub mod storage;
 
 pub use error::{CoreError, Result};
+pub use fuzzy::fuzzy_score;
 
 /// Stable application identifier used for data directories, autostart entries
 /// and single-instance keys. Changing it orphans existing user data.
