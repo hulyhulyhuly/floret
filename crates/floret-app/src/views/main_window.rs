@@ -1,5 +1,8 @@
 //! The main window: note list sidebar, editor/preview workspace and status
 //! bar under a custom title bar.
+//!
+//! Keyboard: the root carries [`MAIN_CONTEXT`]; see [`crate::actions`] for
+//! the bindings and the tooltips that show them.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -18,13 +21,16 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, px, size,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, ScrollHandle,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
+    px, size,
 };
 
 use crate::actions::{
-    DeleteActiveNote, ExportMarkdown, FocusSearch, ImportMarkdown, MAIN_CONTEXT, NewNote,
-    OpenAsTile, SaveNote, SetEditMode, SetPreviewMode, SetSplitMode, TogglePinNote,
+    CloseWindow, CopyMarkdown, DeleteActiveNote, ExportMarkdown, FocusSearch, FocusTitle,
+    ImportMarkdown, MAIN_CONTEXT, NewNote, OpenAsTile, SaveNote, SelectNextNote,
+    SelectPreviousNote, SetEditMode, SetNoteColor, SetPreviewMode, SetSplitMode, ShortcutId,
+    TogglePinNote, ToggleSidebar,
 };
 use crate::assets::Lucide;
 use crate::library::CategoryFilter;
@@ -92,6 +98,28 @@ struct Toast {
     is_error: bool,
 }
 
+/// A move through the sidebar's note list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Previous,
+    Next,
+}
+
+/// The index one `step` away from `current` in `items`, stopping at either
+/// end. Without a current item, or with one the list does not show (e.g.
+/// filtered out by a search), the move enters the list from the near end.
+/// `None` for an empty list.
+fn adjacent_index<T: PartialEq>(items: &[T], current: Option<&T>, step: Step) -> Option<usize> {
+    let last = items.len().checked_sub(1)?;
+    let position = current.and_then(|current| items.iter().position(|item| item == current));
+    Some(match (position, step) {
+        (None, Step::Next) => 0,
+        (None, Step::Previous) => last,
+        (Some(ix), Step::Next) => (ix + 1).min(last),
+        (Some(ix), Step::Previous) => ix.saturating_sub(1),
+    })
+}
+
 pub struct MainWindow {
     app: Entity<AppState>,
     editor: Entity<NoteEditorPane>,
@@ -109,6 +137,9 @@ pub struct MainWindow {
     /// The rem size the sidebar width was last laid out at; when the UI
     /// scale changes the rem, the width is rescaled with it.
     layout_rem: Pixels,
+    sidebar_visible: bool,
+    /// Scrolls the note list to a row selected from the keyboard.
+    note_list_scroll: ScrollHandle,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -135,8 +166,21 @@ impl MainWindow {
         let title_placeholder = tr_app(cx, AppText::TitlePlaceholderHint);
         let title_input = cx.new(|cx| InputState::new(window, cx).placeholder(title_placeholder));
 
+        let focus_handle = cx.focus_handle();
         let subscriptions = vec![
             cx.observe(&app, |_, _, cx| cx.notify()),
+            // Keep MAIN_CONTEXT bindings reachable: when the focused element
+            // (e.g. the editor on switching to Preview or deleting the note)
+            // leaves the tree, GPUI would otherwise dispatch from the window
+            // root, above MAIN_CONTEXT.
+            cx.on_focus_lost(window, |this, window, cx| {
+                window.focus(&this.focus_handle, cx);
+            }),
+            cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() && window.focused(cx).is_none() {
+                    window.focus(&this.focus_handle, cx);
+                }
+            }),
             // "System" theme follows the OS while the main window is open.
             cx.observe_window_appearance(window, |this, window, cx| {
                 let config = this.app.read(cx).config().clone();
@@ -187,6 +231,13 @@ impl MainWindow {
             true
         });
 
+        let initial_focus = focus_handle.clone();
+        window.defer(cx, move |window, cx| {
+            if window.focused(cx).is_none() {
+                window.focus(&initial_focus, cx);
+            }
+        });
+
         let mut this = Self {
             app,
             editor,
@@ -200,7 +251,9 @@ impl MainWindow {
             toast_task: None,
             layout: cx.new(|_| ResizableState::default()),
             layout_rem: cx.theme().font_size,
-            focus_handle: cx.focus_handle(),
+            sidebar_visible: true,
+            note_list_scroll: ScrollHandle::new(),
+            focus_handle,
             _subscriptions: subscriptions,
         };
         this.sync_title_input(window, cx);
@@ -368,7 +421,81 @@ impl MainWindow {
     }
 
     fn on_focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_visible = true;
         self.search.update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    fn on_close(&mut self, _: &CloseWindow, window: &mut Window, cx: &mut Context<Self>) {
+        // What the close button does; the window-closed hook in
+        // `crate::commands` then quits or stays in the tray (`close_to_tray`).
+        self.commit_title(cx);
+        self.editor.update(cx, |editor, cx| editor.flush(cx));
+        window.remove_window();
+    }
+
+    fn on_copy(&mut self, _: &CopyMarkdown, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_id(cx).is_some() {
+            self.copy_active_markdown(cx);
+        }
+    }
+
+    fn on_toggle_sidebar(
+        &mut self,
+        _: &ToggleSidebar,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sidebar_visible = !self.sidebar_visible;
+        // Focus must not vanish with the search field, or the window would
+        // stop receiving its shortcuts.
+        if !self.sidebar_visible && self.search.read(cx).focus_handle(cx).is_focused(window) {
+            window.focus(&self.focus_handle, cx);
+        }
+        cx.notify();
+    }
+
+    fn on_select_previous(
+        &mut self,
+        _: &SelectPreviousNote,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_adjacent(Step::Previous, cx);
+    }
+
+    fn on_select_next(&mut self, _: &SelectNextNote, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_adjacent(Step::Next, cx);
+    }
+
+    fn select_adjacent(&mut self, step: Step, cx: &mut Context<Self>) {
+        let state = self.app.read(cx);
+        let ids: Vec<NoteId> = state.visible_notes().map(|note| note.id).collect();
+        let current = state.active_note_id();
+        let Some(ix) = adjacent_index(&ids, current.as_ref(), step) else {
+            return;
+        };
+        self.note_list_scroll.scroll_to_item(ix);
+        if current != Some(ids[ix]) {
+            let id = ids[ix];
+            self.app
+                .update(cx, |state, cx| state.set_active_note(Some(id), cx));
+        }
+        cx.notify();
+    }
+
+    fn on_focus_title(&mut self, _: &FocusTitle, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_id(cx).is_some() {
+            self.title_input
+                .update(cx, |input, cx| input.focus(window, cx));
+        }
+    }
+
+    fn on_set_color(&mut self, action: &SetNoteColor, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.active_id(cx) {
+            self.app
+                .update(cx, |state, cx| state.set_note_color(id, action.0, cx));
+        }
     }
 
     /// Asks for another window; [`crate::commands`] opens it.
@@ -399,19 +526,19 @@ impl MainWindow {
             .child(
                 Button::new("mode-edit")
                     .icon(Lucide::PencilLine)
-                    .tooltip(tr(cx, TextKey::ModeEdit))
+                    .tooltip(ShortcutId::MainEditMode.hint(tr(cx, TextKey::ModeEdit), cx))
                     .selected(mode == ViewMode::Edit),
             )
             .child(
                 Button::new("mode-split")
                     .icon(Lucide::Columns2)
-                    .tooltip(tr(cx, TextKey::ModeSplit))
+                    .tooltip(ShortcutId::MainSplitMode.hint(tr(cx, TextKey::ModeSplit), cx))
                     .selected(mode == ViewMode::Split),
             )
             .child(
                 Button::new("mode-preview")
                     .icon(Lucide::BookOpenText)
-                    .tooltip(tr(cx, TextKey::ModePreview))
+                    .tooltip(ShortcutId::MainPreviewMode.hint(tr(cx, TextKey::ModePreview), cx))
                     .selected(mode == ViewMode::Preview),
             )
             .on_click(cx.listener(|this, clicked: &Vec<usize>, _, cx| {
@@ -420,13 +547,17 @@ impl MainWindow {
                 }
             }));
 
-        let tool = |id: &'static str, icon: Lucide, tooltip: &str| {
-            Button::new(id)
-                .icon(icon)
-                .ghost()
-                .small()
-                .tooltip(tooltip.to_owned())
+        let tool = |id: &'static str, icon: Lucide, tooltip: SharedString| {
+            Button::new(id).icon(icon).ghost().small().tooltip(tooltip)
         };
+        let tile_label = tr(
+            cx,
+            if tile_open {
+                TextKey::CloseTile
+            } else {
+                TextKey::PinAsTile
+            },
+        );
 
         title_bar().child(
             h_flex()
@@ -459,28 +590,30 @@ impl MainWindow {
                         .child(mode_group)
                         .child(div().w(ui_rems(6.)))
                         .child(
-                            tool("tb-new", Lucide::SquarePen, tr(cx, TextKey::NewNote)).on_click(
-                                |_, window, cx| window.dispatch_action(Box::new(NewNote), cx),
-                            ),
+                            tool(
+                                "tb-new",
+                                Lucide::SquarePen,
+                                ShortcutId::NewNote.hint(tr(cx, TextKey::NewNote), cx),
+                            )
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(NewNote), cx);
+                            }),
                         )
                         .child(
-                            tool("tb-quick", Lucide::NotebookPen, tr(cx, TextKey::QuickNote))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.request(AppEvent::RequestOpenQuickNote, cx);
-                                })),
+                            tool(
+                                "tb-quick",
+                                Lucide::NotebookPen,
+                                ShortcutId::QuickNote.hint(tr(cx, TextKey::QuickNote), cx),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.request(AppEvent::RequestOpenQuickNote, cx);
+                            })),
                         )
                         .child(
                             tool(
                                 "tb-tile",
                                 Lucide::StickyNote,
-                                tr(
-                                    cx,
-                                    if tile_open {
-                                        TextKey::CloseTile
-                                    } else {
-                                        TextKey::PinAsTile
-                                    },
-                                ),
+                                ShortcutId::MainTile.hint(tile_label, cx),
                             )
                             .selected(tile_open)
                             .disabled(!has_note)
@@ -494,7 +627,7 @@ impl MainWindow {
                             tool(
                                 "tb-import",
                                 Lucide::Download,
-                                tr(cx, TextKey::ImportMarkdown),
+                                ShortcutId::MainImport.hint(tr(cx, TextKey::ImportMarkdown), cx),
                             )
                             .on_click(cx.listener(
                                 |this, _, window, cx| {
@@ -503,23 +636,37 @@ impl MainWindow {
                             )),
                         )
                         .child(
-                            tool("tb-export", Lucide::Upload, tr(cx, TextKey::ExportMarkdown))
-                                .disabled(!has_note)
-                                .on_click(cx.listener(|this, _, window, cx| {
+                            tool(
+                                "tb-export",
+                                Lucide::Upload,
+                                ShortcutId::MainExport.hint(tr(cx, TextKey::ExportMarkdown), cx),
+                            )
+                            .disabled(!has_note)
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
                                     this.on_export(&ExportMarkdown, window, cx);
-                                })),
+                                },
+                            )),
                         )
                         .child(
-                            tool("tb-settings", Lucide::Settings, tr(cx, TextKey::Settings))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.request(AppEvent::RequestOpenSettings, cx);
-                                })),
+                            tool(
+                                "tb-settings",
+                                Lucide::Settings,
+                                ShortcutId::Settings.hint(tr(cx, TextKey::Settings), cx),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.request(AppEvent::RequestOpenSettings, cx);
+                            })),
                         )
                         .child(
-                            tool("tb-about", Lucide::Info, tr(cx, TextKey::SettingsAbout))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.request(AppEvent::RequestOpenAbout, cx);
-                                })),
+                            tool(
+                                "tb-about",
+                                Lucide::Info,
+                                ShortcutId::About.hint(tr(cx, TextKey::SettingsAbout), cx),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.request(AppEvent::RequestOpenAbout, cx);
+                            })),
                         ),
                 ),
         )
@@ -814,14 +961,23 @@ impl MainWindow {
             })
             .collect();
 
-        v_flex()
-            .id("note-list")
+        // A scroll handle of our own (instead of `overflow_y_scrollbar`) lets
+        // keyboard navigation scroll the selected row into view.
+        div()
+            .relative()
             .flex_1()
             .min_h_0()
-            .py_1()
-            .gap_0p5()
-            .overflow_y_scrollbar()
-            .children(rows)
+            .child(
+                v_flex()
+                    .id("note-list")
+                    .size_full()
+                    .py_1()
+                    .gap_0p5()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.note_list_scroll)
+                    .children(rows),
+            )
+            .vertical_scrollbar(&self.note_list_scroll)
             .into_any_element()
     }
 
@@ -935,13 +1091,16 @@ impl MainWindow {
                     .ghost()
                     .small()
                     .selected(note.pinned)
-                    .tooltip(tr(
+                    .tooltip(ShortcutId::MainPin.hint(
+                        tr(
+                            cx,
+                            if note.pinned {
+                                TextKey::Unpin
+                            } else {
+                                TextKey::Pin
+                            },
+                        ),
                         cx,
-                        if note.pinned {
-                            TextKey::Unpin
-                        } else {
-                            TextKey::Pin
-                        },
                     ))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.on_toggle_pin(&TogglePinNote, window, cx);
@@ -953,13 +1112,16 @@ impl MainWindow {
                     .ghost()
                     .small()
                     .selected(tile_open)
-                    .tooltip(tr(
+                    .tooltip(ShortcutId::MainTile.hint(
+                        tr(
+                            cx,
+                            if tile_open {
+                                TextKey::CloseTile
+                            } else {
+                                TextKey::PinAsTile
+                            },
+                        ),
                         cx,
-                        if tile_open {
-                            TextKey::CloseTile
-                        } else {
-                            TextKey::PinAsTile
-                        },
                     ))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.on_open_as_tile(&OpenAsTile, window, cx);
@@ -970,7 +1132,7 @@ impl MainWindow {
                     .icon(Lucide::Clipboard)
                     .ghost()
                     .small()
-                    .tooltip(tr(cx, TextKey::CopyMarkdown))
+                    .tooltip(ShortcutId::MainCopy.hint(tr(cx, TextKey::CopyMarkdown), cx))
                     .on_click(cx.listener(|this, _, _, cx| this.copy_active_markdown(cx))),
             )
             .child(
@@ -978,7 +1140,7 @@ impl MainWindow {
                     .icon(Lucide::Trash)
                     .ghost()
                     .small()
-                    .tooltip(tr(cx, TextKey::DeleteNote))
+                    .tooltip(ShortcutId::MainDelete.hint(tr(cx, TextKey::DeleteNote), cx))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.on_delete(&DeleteActiveNote, window, cx);
                     })),
@@ -1070,17 +1232,21 @@ impl MainWindow {
     /// range, so it is resized here, after this frame has laid out and
     /// recorded the new range.
     fn rescale_layout(&mut self, rem: Pixels, window: &mut Window, cx: &mut Context<Self>) {
-        if rem == self.layout_rem {
+        // Defer the rescale until the sidebar is visible again; hidden panels
+        // report size 0 and ignore `resize_panel`.
+        if rem == self.layout_rem || !self.sidebar_visible {
             return;
         }
         let from_rem = std::mem::replace(&mut self.layout_rem, rem);
-        let Some(&width) = self.layout.read(cx).sizes().first() else {
-            return;
-        };
-        let width = rescale_length(width, from_rem, rem);
         let layout = self.layout.clone();
         window.defer(cx, move |window, cx| {
-            layout.update(cx, |layout, cx| layout.resize_panel(0, width, window, cx));
+            layout.update(cx, |layout, cx| {
+                // Read after `sync_panel_visibility` has run for this frame.
+                let Some(&width) = layout.sizes().first().filter(|w| **w > px(0.)) else {
+                    return;
+                };
+                layout.resize_panel(0, rescale_length(width, from_rem, rem), window, cx);
+            });
         });
     }
 }
@@ -1117,6 +1283,13 @@ impl Render for MainWindow {
             .on_action(cx.listener(Self::on_import))
             .on_action(cx.listener(Self::on_export))
             .on_action(cx.listener(Self::on_focus_search))
+            .on_action(cx.listener(Self::on_close))
+            .on_action(cx.listener(Self::on_copy))
+            .on_action(cx.listener(Self::on_toggle_sidebar))
+            .on_action(cx.listener(Self::on_select_previous))
+            .on_action(cx.listener(Self::on_select_next))
+            .on_action(cx.listener(Self::on_focus_title))
+            .on_action(cx.listener(Self::on_set_color))
             .child(title_bar)
             .child(
                 div().flex_1().min_h_0().child(
@@ -1124,6 +1297,7 @@ impl Render for MainWindow {
                         .with_state(&self.layout)
                         .child(
                             resizable_panel()
+                                .visible(self.sidebar_visible)
                                 .size(sidebar_px(SIDEBAR_WIDTH))
                                 .size_range(
                                     sidebar_px(SIDEBAR_MIN_WIDTH)..sidebar_px(SIDEBAR_MAX_WIDTH),
@@ -1145,7 +1319,7 @@ impl Render for MainWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{px, rescale_length, row_excerpt};
+    use super::{Step, adjacent_index, px, rescale_length, row_excerpt};
 
     #[test]
     fn sidebar_width_keeps_its_proportion_across_ui_scales() {
@@ -1155,6 +1329,29 @@ mod tests {
         assert_eq!(rescale_length(px(300.), px(16.), px(16.)), px(300.));
         // A rem that was never laid out leaves the width alone.
         assert_eq!(rescale_length(px(300.), px(0.), px(16.)), px(300.));
+    }
+
+    #[test]
+    fn adjacent_index_moves_one_row_and_stops_at_the_ends() {
+        let rows = [10, 20, 30];
+        assert_eq!(adjacent_index(&rows, Some(&20), Step::Next), Some(2));
+        assert_eq!(adjacent_index(&rows, Some(&20), Step::Previous), Some(0));
+        // No wrap-around.
+        assert_eq!(adjacent_index(&rows, Some(&30), Step::Next), Some(2));
+        assert_eq!(adjacent_index(&rows, Some(&10), Step::Previous), Some(0));
+    }
+
+    #[test]
+    fn adjacent_index_enters_the_list_from_the_near_end() {
+        let rows = [10, 20, 30];
+        assert_eq!(adjacent_index(&rows, None, Step::Next), Some(0));
+        assert_eq!(adjacent_index(&rows, None, Step::Previous), Some(2));
+        // The active note is hidden by a search or category filter.
+        assert_eq!(adjacent_index(&rows, Some(&99), Step::Next), Some(0));
+        assert_eq!(adjacent_index(&rows, Some(&99), Step::Previous), Some(2));
+        assert_eq!(adjacent_index(&[7], Some(&7), Step::Next), Some(0));
+        assert_eq!(adjacent_index::<i32>(&[], None, Step::Next), None);
+        assert_eq!(adjacent_index(&[], Some(&1), Step::Previous), None);
     }
 
     #[test]

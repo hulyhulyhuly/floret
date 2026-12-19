@@ -14,6 +14,7 @@ mod actions;
 mod assets;
 mod cli;
 mod commands;
+mod keycaps;
 mod library;
 mod markdown_plugins;
 mod platform_runtime;

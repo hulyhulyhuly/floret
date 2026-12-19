@@ -6,6 +6,9 @@
 //! Closing the window or quitting flushes it and drops it again if nothing
 //! was written, unless the user kept it on purpose (pinned it as a tile or
 //! moved it to the main window).
+//!
+//! Keyboard: the root carries [`QUICK_NOTE_CONTEXT`]; `Ctrl/Cmd+Enter`,
+//! `Ctrl/Cmd+W` and Escape save and close (see [`crate::actions`]).
 
 use floret_core::i18n::TextKey;
 use floret_core::model::NoteId;
@@ -13,10 +16,15 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::{Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, SharedString,
-    Styled as _, Subscription, WeakEntity, Window, div, size,
+    App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, WeakEntity,
+    Window, div, size,
 };
 
+use crate::actions::{
+    CloseWindow, CopyMarkdown, OpenAsTile, OpenInMainWindow, QUICK_NOTE_CONTEXT, SetNoteColor,
+    ShortcutId,
+};
 use crate::assets::Lucide;
 use crate::state::{AppEvent, AppState, FloretAppGlobal, WindowSlot};
 use crate::text::{AppText, tr, tr_app};
@@ -47,7 +55,14 @@ pub struct QuickNoteView {
     app: Entity<AppState>,
     note_id: NoteId,
     editor: Entity<NoteEditorPane>,
+    focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
+}
+
+impl Focusable for QuickNoteView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
 }
 
 /// Saves pending edits, then drops the note if it is still empty, so an
@@ -90,6 +105,14 @@ impl QuickNoteView {
         let subscriptions = vec![
             cx.observe(&app, |_, _, cx| cx.notify()),
             cx.subscribe_in(&app, window, Self::on_app_event),
+            // Activated through the native frame or the taskbar with nothing
+            // focused: type (and use shortcuts) right away.
+            cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() && window.focused(cx).is_none() {
+                    this.editor
+                        .update(cx, |editor, cx| editor.focus(window, cx));
+                }
+            }),
             cx.on_app_quit(|this, cx| {
                 finish(&this.editor.downgrade(), this.note_id, cx);
                 async {}
@@ -99,6 +122,7 @@ impl QuickNoteView {
             app,
             note_id,
             editor,
+            focus_handle: cx.focus_handle(),
             _subscriptions: subscriptions,
         }
     }
@@ -153,6 +177,36 @@ impl QuickNoteView {
         crate::views::tile::open_tile_window(note_id, cx);
         window.remove_window();
     }
+
+    // ----- Keyboard actions ----------------------------------------------
+
+    fn on_close(&mut self, _: &CloseWindow, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_and_close(window, cx);
+    }
+
+    fn on_pin_as_tile(&mut self, _: &OpenAsTile, window: &mut Window, cx: &mut Context<Self>) {
+        self.pin_as_tile(window, cx);
+    }
+
+    fn on_open_in_main(
+        &mut self,
+        _: &OpenInMainWindow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_in_main(window, cx);
+    }
+
+    fn on_copy(&mut self, _: &CopyMarkdown, _: &mut Window, cx: &mut Context<Self>) {
+        let text = self.editor.read(cx).text(cx);
+        note_actions::copy_markdown(&text, cx);
+    }
+
+    fn on_set_color(&mut self, action: &SetNoteColor, _: &mut Window, cx: &mut Context<Self>) {
+        let note_id = self.note_id;
+        self.app
+            .update(cx, |state, cx| state.set_note_color(note_id, action.0, cx));
+    }
 }
 
 impl Render for QuickNoteView {
@@ -169,7 +223,7 @@ impl Render for QuickNoteView {
         };
         let current_category = note.category.clone();
 
-        let tool = |id: &'static str, icon: Lucide, tooltip: &'static str| {
+        let tool = |id: &'static str, icon: Lucide, tooltip: SharedString| {
             Button::new(id).icon(icon).ghost().xsmall().tooltip(tooltip)
         };
 
@@ -204,16 +258,23 @@ impl Render for QuickNoteView {
                         title_bar_controls()
                             .gap_0p5()
                             .child(
-                                tool("qn-tile", Lucide::StickyNote, tr(cx, TextKey::PinAsTile))
-                                    .on_click(cx.listener(|this, _, window, cx| {
+                                tool(
+                                    "qn-tile",
+                                    Lucide::StickyNote,
+                                    ShortcutId::QuickNoteTile.hint(tr(cx, TextKey::PinAsTile), cx),
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
                                         this.pin_as_tile(window, cx);
-                                    })),
+                                    },
+                                )),
                             )
                             .child(
                                 tool(
                                     "qn-main",
                                     Lucide::AppWindow,
-                                    tr_app(cx, AppText::OpenInMainWindow),
+                                    ShortcutId::QuickNoteOpenMain
+                                        .hint(tr_app(cx, AppText::OpenInMainWindow), cx),
                                 )
                                 .on_click(cx.listener(
                                     |this, _, window, cx| {
@@ -225,6 +286,10 @@ impl Render for QuickNoteView {
                                 Button::new("qn-save-close")
                                     .icon(Lucide::Save)
                                     .label(tr_app(cx, AppText::SaveAndClose))
+                                    .tooltip(
+                                        ShortcutId::QuickNoteClose
+                                            .hint(tr_app(cx, AppText::SaveAndClose), cx),
+                                    )
                                     .ghost()
                                     .xsmall()
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -266,6 +331,14 @@ impl Render for QuickNoteView {
             );
 
         v_flex()
+            .id("quick-note")
+            .key_context(QUICK_NOTE_CONTEXT)
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::on_close))
+            .on_action(cx.listener(Self::on_pin_as_tile))
+            .on_action(cx.listener(Self::on_open_in_main))
+            .on_action(cx.listener(Self::on_copy))
+            .on_action(cx.listener(Self::on_set_color))
             .size_full()
             .bg(palette.surface_bg)
             .text_color(palette.foreground)

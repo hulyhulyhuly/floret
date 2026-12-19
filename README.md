@@ -260,24 +260,47 @@ $env:FLORET_HOME = "$PWD\.floret"; cargo run
 
 ### Keyboard shortcuts
 
-`Ctrl` on Windows and Linux, `Cmd` on macOS.
+`Ctrl` on Windows and Linux, `Cmd` on macOS. Press `Ctrl/Cmd+/` at any time to
+view the full in-app shortcut reference in *Settings → Shortcuts*.
 
 | Shortcut | Action | Where |
 | --- | --- | --- |
 | `Ctrl/Cmd+N` | New note in the main window | Anywhere |
 | `Ctrl/Cmd+Shift+N` | New quick note | Anywhere |
 | `Ctrl/Cmd+,` | Settings | Anywhere |
+| `Ctrl/Cmd+/` | Keyboard shortcuts reference | Anywhere |
 | `F1` | About | Anywhere |
 | `Ctrl/Cmd+=` / `-` / `0` | Zoom interface in / out / reset to 100 % | Anywhere |
 | `Ctrl/Cmd+Q` | Quit | Anywhere |
-| `Ctrl/Cmd+S` | Save now | Editor, main window |
-| `Ctrl/Cmd+Shift+V` | Paste image from clipboard | Editor |
 | `Ctrl/Cmd+1` / `2` / `3` | Edit / Split / Preview | Main window |
+| `Ctrl/Cmd+F` | Search notes (find in note while the editor has focus) | Main window |
+| `Alt+Up` / `Alt+Down` | Previous / next note in sidebar | Main window |
+| `F2` | Focus note title | Main window |
+| `Ctrl/Cmd+\` | Toggle sidebar | Main window |
 | `Ctrl/Cmd+P` | Pin or unpin note | Main window |
 | `Ctrl/Cmd+Shift+T` | Open or close note as a desktop tile | Main window |
-| `Ctrl/Cmd+Shift+Backspace` | Move note to the trash | Main window |
+| `Ctrl/Cmd+Shift+C` | Copy Markdown | Main window, tile, quick note |
+| `Ctrl/Cmd+Alt+1`–`6` | Change note paper color | Main window, tile, quick note |
 | `Ctrl/Cmd+O` / `Ctrl/Cmd+E` | Import / export Markdown | Main window |
-| `Ctrl/Cmd+F` | Search notes (find in note while the editor has focus) | Main window |
+| `Ctrl/Cmd+Shift+Backspace` | Move note to the trash | Main window, tile |
+| `Ctrl/Cmd+W` | Close window | Main window, tile, quick note |
+| `Enter` / `E` | Edit tile in place (when viewing) | Desktop tile |
+| `Ctrl/Cmd+E` | Toggle inline editing | Desktop tile |
+| `Esc` | Finish inline editing | Desktop tile |
+| `Ctrl/Cmd+Enter` | Open in main window | Desktop tile |
+| `Ctrl/Cmd+Shift+P` | Toggle always on top | Desktop tile |
+| `Ctrl/Cmd+Shift+D` | Toggle pin to desktop | Desktop tile |
+| `Ctrl/Cmd+Alt+=` / `-` | Increase / decrease tile opacity | Desktop tile |
+| `Ctrl/Cmd+Shift+M` | Toggle Markdown rendering on tiles | Desktop tile |
+| `Ctrl/Cmd+Enter` / `Esc` | Save & close (discards if empty) | Quick note |
+| `Ctrl/Cmd+Shift+T` | Pin quick note as a desktop tile | Quick note |
+| `Ctrl/Cmd+Shift+O` | Open quick note in main window | Quick note |
+| `Ctrl/Cmd+S` | Save now | Editor, main window |
+| `Ctrl/Cmd+B` / `I` / `Shift+X` | Bold / italic / strikethrough | Editor |
+| ``Ctrl+` `` / `Ctrl/Cmd+Shift+K` | Inline code / code block (`Ctrl` on every OS) | Editor |
+| `Ctrl/Cmd+K` / `Shift+H` | Insert link / toggle heading | Editor |
+| `Ctrl/Cmd+Shift+8` / `7` / `L` / `.` | Bullet / ordered / task list / blockquote | Editor |
+| `Ctrl/Cmd+Shift+I` / `Shift+V` | Insert image / paste image from clipboard | Editor |
 
 Global shortcuts work even when Floret is in the background. You can rebind
 or disable them in *Settings → Shortcuts*:

@@ -1,6 +1,10 @@
 //! The settings window: every [`AppConfig`] option, in pages (General,
 //! Appearance, Editor, Desktop Tiles, Shortcuts, Storage).
 //!
+//! The Shortcuts page edits the system-wide shortcuts and lists every in-app
+//! shortcut, read from [`crate::actions::SHORTCUTS`] like the key bindings
+//! themselves. `Ctrl/Cmd+/` opens it directly ([`open_settings_window_at`]).
+//!
 //! Each change is saved at once through [`AppState::save_config`], which
 //! also applies its side effects (locale, theme, launch at login, global
 //! shortcuts, data folder). Pages offer "reset" for options with a default.
@@ -16,21 +20,25 @@ use floret_core::i18n::{Locale, TextKey};
 use floret_core::model::ViewMode;
 use floret_platform::hotkey::HotkeyAction;
 use floret_platform::window_ext::WindowCapabilities;
+use gpui_kit::base::Root;
 use gpui_kit::component::button::{Button, ButtonVariant};
 use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::setting::{
-    NumberFieldOptions, SettingField, SettingGroup, SettingItem, SettingPage, Settings,
+    NumberFieldOptions, SelectIndex, SettingField, SettingGroup, SettingItem, SettingPage,
+    Settings, SettingsState,
 };
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _, h_flex,
     v_flex,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Axis, Context, Div, Entity, IntoElement, ParentElement as _, Render,
     SharedString, Styled as _, Subscription, WeakEntity, Window, div, size,
 };
 
+use crate::actions::{SHORTCUTS, Shortcut, ShortcutGroup};
 use crate::assets::Lucide;
 use crate::state::{AppEvent, AppState, FloretAppGlobal, WindowSlot};
 use crate::text::{AppText, tr, tr_app, tr_app_fmt, tr_fmt};
@@ -40,15 +48,70 @@ use crate::views::font_picker::{
     update_font,
 };
 use crate::views::shortcuts::{ShortcutEditor, action_label};
-use crate::views::widgets::{blossom_badge, color_swatches, show_window_toast, title_bar};
+use crate::views::widgets::{
+    blossom_badge, color_swatches, key_cap, keystroke_caps, show_window_toast, title_bar,
+};
 use crate::views::{centered_window_options, open_in_slot};
 
-/// Opens the settings window, or focuses it.
+/// A page of the settings window, in sidebar order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsPage {
+    General,
+    Appearance,
+    Editor,
+    Tiles,
+    Shortcuts,
+    Storage,
+}
+
+impl SettingsPage {
+    const ALL: [Self; 6] = [
+        Self::General,
+        Self::Appearance,
+        Self::Editor,
+        Self::Tiles,
+        Self::Shortcuts,
+        Self::Storage,
+    ];
+
+    /// Position in the sidebar, which is the page index `Settings` uses.
+    fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|page| *page == self)
+            .unwrap_or_default()
+    }
+}
+
+/// Opens the settings window, or focuses it on the page it shows.
 pub fn open_settings_window(cx: &mut App) {
+    open_settings(None, cx);
+}
+
+/// Opens the settings window on `page`, or focuses it and switches to `page`.
+pub fn open_settings_window_at(page: SettingsPage, cx: &mut App) {
+    open_settings(Some(page), cx);
+}
+
+fn open_settings(page: Option<SettingsPage>, cx: &mut App) {
+    let open = FloretAppGlobal::state(cx).read(cx).windows.settings_window;
+    if let (Some(page), Some(handle)) = (page, open) {
+        handle
+            .update(cx, |root, _, cx| {
+                let view = root
+                    .downcast::<Root>()
+                    .ok()
+                    .and_then(|root| root.read(cx).view().clone().downcast::<SettingsView>().ok());
+                if let Some(view) = view {
+                    view.update(cx, |view, cx| view.show_page(page, cx));
+                }
+            })
+            .ok();
+    }
     let options = centered_window_options(820., 600., size(620., 440.), cx);
-    open_in_slot(WindowSlot::Settings, options, cx, |window, cx| {
+    open_in_slot(WindowSlot::Settings, options, cx, move |window, cx| {
         window.set_window_title(tr(cx, TextKey::Settings));
-        cx.new(|cx| SettingsView::new(window, cx))
+        cx.new(|cx| SettingsView::new(page.unwrap_or(SettingsPage::General), window, cx))
     });
 }
 
@@ -57,6 +120,8 @@ const SYSTEM_LOCALE: &str = "system";
 
 pub struct SettingsView {
     app: Entity<AppState>,
+    /// The page on display; owned here so other windows can switch it.
+    settings_state: Entity<SettingsState>,
     shortcuts: Vec<(HotkeyAction, Entity<ShortcutEditor>)>,
     /// Tile opacity in percent.
     opacity: Entity<SliderState>,
@@ -72,8 +137,13 @@ pub struct SettingsView {
 }
 
 impl SettingsView {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(page: SettingsPage, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let app = FloretAppGlobal::state(cx);
+        let settings_state = cx.new(|cx| {
+            let mut state = SettingsState::new(window, cx);
+            state.set_selected_index(page_index(page), cx);
+            state
+        });
         let shortcuts = HotkeyAction::ALL
             .into_iter()
             .map(|action| (action, cx.new(|cx| ShortcutEditor::new(action, window, cx))))
@@ -136,6 +206,7 @@ impl SettingsView {
 
         Self {
             app,
+            settings_state,
             shortcuts,
             opacity,
             ui_scale,
@@ -179,6 +250,12 @@ impl SettingsView {
             }
             _ => {}
         }
+    }
+
+    fn show_page(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
+        self.settings_state.update(cx, |state, cx| {
+            state.set_selected_index(page_index(page), cx);
+        });
     }
 
     // ----- Storage actions -----------------------------------------------
@@ -498,11 +575,27 @@ impl SettingsView {
                 SettingField::render(move |_, _, _| editor.clone()),
             )
         });
-        SettingPage::new(tr(cx, TextKey::SettingsShortcuts))
-            .icon(Icon::new(Lucide::Keyboard))
+        let global = SettingGroup::new()
+            .title(tr_app(cx, AppText::GlobalShortcuts))
             .description(tr_app(cx, hint))
+            .items(items);
+        let page = SettingPage::new(tr(cx, TextKey::SettingsShortcuts))
+            .icon(Icon::new(Lucide::Keyboard))
+            .description(tr_app(cx, AppText::InAppShortcutsHint))
             .resettable(false)
-            .group(SettingGroup::new().items(items))
+            .group(global);
+        ShortcutGroup::ALL.into_iter().fold(page, |page, group| {
+            let rows = SHORTCUTS
+                .iter()
+                .filter(|shortcut| shortcut.listed && shortcut.scope.group() == group)
+                .map(|shortcut| {
+                    SettingItem::new(
+                        shortcut.label.text(cx),
+                        SettingField::render(move |_, _, cx| shortcut_keys(shortcut, cx)),
+                    )
+                });
+            page.group(SettingGroup::new().title(group.title(cx)).items(rows))
+        })
     }
 
     fn storage_page(&self, cx: &mut Context<Self>) -> SettingPage {
@@ -602,14 +695,17 @@ impl SettingsView {
 impl Render for SettingsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let pages = vec![
-            self.general_page(cx),
-            self.appearance_page(cx),
-            self.editor_page(cx),
-            self.tiles_page(cx),
-            self.shortcuts_page(cx),
-            self.storage_page(cx),
-        ];
+        let pages: Vec<SettingPage> = SettingsPage::ALL
+            .into_iter()
+            .map(|page| match page {
+                SettingsPage::General => self.general_page(cx),
+                SettingsPage::Appearance => self.appearance_page(cx),
+                SettingsPage::Editor => self.editor_page(cx),
+                SettingsPage::Tiles => self.tiles_page(cx),
+                SettingsPage::Shortcuts => self.shortcuts_page(cx),
+                SettingsPage::Storage => self.storage_page(cx),
+            })
+            .collect();
         v_flex()
             .size_full()
             .bg(theme.background)
@@ -626,6 +722,7 @@ impl Render for SettingsView {
             .child(
                 div().flex_1().min_h_0().child(
                     Settings::new("floret-settings")
+                        .state(&self.settings_state)
                         .searchable(false)
                         .sidebar_width(ui_rems(210.).to_pixels(theme.font_size))
                         .pages(pages),
@@ -664,6 +761,36 @@ fn confirm_migration(target: PathBuf, window: &mut Window, cx: &mut App) {
                 true
             })
     });
+}
+
+// ----- Shortcut cheat sheet ----------------------------------------------
+
+fn page_index(page: SettingsPage) -> SelectIndex {
+    SelectIndex {
+        page_ix: page.index(),
+        group_ix: None,
+    }
+}
+
+/// The keys of an in-app shortcut: alternatives separated by a slash, a
+/// numbered series as a range (Ctrl Alt 1 to 6).
+fn shortcut_keys(shortcut: &'static Shortcut, cx: &App) -> impl IntoElement + use<> {
+    let muted = cx.theme().muted_foreground;
+    let separator = move |text: &'static str| div().text_xs().text_color(muted).child(text);
+    let row = h_flex().gap_1().items_center();
+    match shortcut.keys {
+        [first, .., last] if shortcut.series => {
+            let os = crate::keycaps::host_os(cx);
+            let last_key = crate::keycaps::key_caps(last, os).pop().unwrap_or_default();
+            row.child(keystroke_caps(first, cx))
+                .child(separator("–"))
+                .child(key_cap(last_key, cx))
+        }
+        keys => keys.iter().enumerate().fold(row, |row, (index, keys)| {
+            row.when(index > 0, |row| row.child(separator("/")))
+                .child(keystroke_caps(keys, cx))
+        }),
+    }
 }
 
 // ----- Config helpers ----------------------------------------------------
@@ -801,6 +928,14 @@ mod tests {
         }
         // "system" must not parse as a shipped locale.
         assert_eq!(Locale::from_tag(SYSTEM_LOCALE), None);
+    }
+
+    #[test]
+    fn pages_are_indexed_in_sidebar_order() {
+        for (index, page) in SettingsPage::ALL.into_iter().enumerate() {
+            assert_eq!(page.index(), index);
+        }
+        assert_eq!(page_index(SettingsPage::Shortcuts).page_ix, 4);
     }
 
     #[test]

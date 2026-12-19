@@ -211,7 +211,8 @@ Notes on the less obvious parts:
 | `commands` | Global action fallbacks, routing of `AppEvent::RequestOpen*` to window openers, the window lifecycle (close to tray or quit) and dispatch of OS events. |
 | `platform_runtime` | Owns the `TrayHandle`, `HotkeyRegistry` and instance receiver as a GPUI global. A main-thread loop drains the OS channels every 50 ms and hands each `PlatformEvent` to `commands`. It also keeps autostart in sync. |
 | `markdown_plugins` | `floret_markdown_extensions` (front matter, optional raw HTML and a GitHub Alerts `block_surface` for each of the five kinds), `PreparedMarkdown` (maps preview checkbox clicks back to task indices), and the local image resolver. |
-| `actions` | GPUI actions and default key bindings written with the `secondary-` modifier (⌘ on macOS, Ctrl elsewhere), scoped by key context (`FloretMain`, `FloretEditor`). |
+| `actions` | GPUI actions and `SHORTCUTS`, the single table of in-app key bindings: `register_keybindings`, the Settings cheat sheet and the toolbar tooltips all read it. Keys use the `secondary-` modifier (⌘ on macOS, Ctrl elsewhere) and are scoped by key context: `FloretMain`, `FloretTile` (plus `FloretTileView` while not editing inline), `FloretQuickNote`, `FloretEditor`, or none for app-wide commands. Tests check every binding on Windows, macOS and Linux against each other and against gpui-component's text-input keys. |
+| `keycaps` | Pure, per-OS display of bindings: `⇧⌘T` on macOS, `Ctrl+Shift+T` elsewhere, used by tooltips (`Bold (Ctrl+B)`) and key caps. |
 | `theme` | `NotePalette` per `NoteColor` × light/dark (the "floral stationery" palette) and theme-mode sync with the OS appearance. |
 | `text` | App-only UI strings (`AppText`), with the same compile-time completeness rule as `floret_core::i18n`. |
 | `assets` | `FloretAssets`: `gpui-kit`'s component icons plus an explicit list of extra Lucide icons embedded via `icon_assets!`. |
@@ -381,8 +382,9 @@ A sketch of the change:
   end to end over the real OS transport (named mutex and pipe, or `flock` and
   Unix socket), each with its own random key.
 - `floret-app`: CLI parsing, `NoteLibrary`, `WindowRegistry`, `TileLayer`,
-  Markdown preview preparation and task mapping, key-binding tables, and the
-  shortcut recorder.
+  Markdown preview preparation and task mapping, the shortcut table (parsing
+  and conflicts on every desktop OS), key-cap formatting, sidebar keyboard
+  navigation, and the shortcut recorder.
 
 No test opens a window, a tray icon or a D-Bus connection, so the suite runs
 headless. [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) runs

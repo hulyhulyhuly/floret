@@ -115,7 +115,26 @@ impl Locale {
         out.push_str(rest);
         out
     }
+
+    /// The first character of `text` that only exists in the *other*
+    /// Chinese script, checked against a list of common telltale characters.
+    /// Catalog tests use it to catch copy-paste slips such as a Simplified
+    /// string in the Traditional column. Always `None` for English.
+    pub fn foreign_script_char(self, text: &str) -> Option<char> {
+        let foreign = match self {
+            Self::English => return None,
+            Self::TraditionalChinese => SIMPLIFIED_ONLY,
+            Self::SimplifiedChinese => TRADITIONAL_ONLY,
+        };
+        text.chars().find(|c| foreign.contains(*c))
+    }
 }
+
+// Characters that exist in only one script, pairwise aligned.
+const SIMPLIFIED_ONLY: &str =
+    "们设个为这么删笔记开关图认数据录档导键显动时无选项览编辑样体颜启储复类从栏侧边击贴钉页层盘标";
+const TRADITIONAL_ONLY: &str =
+    "們設個為這麼刪筆記開關圖認數據錄檔導鍵顯動時無選項覽編輯樣體顏啟儲複類從欄側邊擊貼釘頁層盤標";
 
 /// Declares [`TextKey`], [`TextKey::ALL`] and the translation function from
 /// one table, so each key's translations sit side by side and the macro's
@@ -587,23 +606,37 @@ mod tests {
         }
     }
 
-    // Characters that exist only in one script. Catches copy-paste slips such
-    // as a Simplified string in the Traditional column.
-    const SIMPLIFIED_ONLY: &str = "们设个为这么删笔记开关图认数据录档导键显动时无选项览编辑样体颜启储复类从栏侧边击贴钉页层盘标";
-    const TRADITIONAL_ONLY: &str = "們設個為這麼刪筆記開關圖認數據錄檔導鍵顯動時無選項覽編輯樣體顏啟儲複類從欄側邊擊貼釘頁層盤標";
-
     #[test]
     fn chinese_scripts_are_not_mixed() {
         for &key in TextKey::ALL {
-            let tw = Locale::TraditionalChinese.tr(key);
-            let cn = Locale::SimplifiedChinese.tr(key);
-            if let Some(c) = tw.chars().find(|c| SIMPLIFIED_ONLY.contains(*c)) {
-                panic!("{key:?}: zh-TW contains Simplified character {c:?}");
-            }
-            if let Some(c) = cn.chars().find(|c| TRADITIONAL_ONLY.contains(*c)) {
-                panic!("{key:?}: zh-CN contains Traditional character {c:?}");
+            for locale in Locale::ALL {
+                if let Some(c) = locale.foreign_script_char(locale.tr(key)) {
+                    panic!("{key:?}: {locale:?} contains {c:?} from the other script");
+                }
             }
         }
+    }
+
+    #[test]
+    fn script_lists_are_aligned_and_disjoint() {
+        assert_eq!(
+            SIMPLIFIED_ONLY.chars().count(),
+            TRADITIONAL_ONLY.chars().count()
+        );
+        assert_eq!(
+            Locale::TraditionalChinese.foreign_script_char("設定與编辑"),
+            Some('编')
+        );
+        assert_eq!(
+            Locale::SimplifiedChinese.foreign_script_char("设置與編輯"),
+            Some('編')
+        );
+        assert_eq!(Locale::English.foreign_script_char("编輯"), None);
+        assert!(
+            SIMPLIFIED_ONLY
+                .chars()
+                .all(|c| !TRADITIONAL_ONLY.contains(c))
+        );
     }
 
     #[test]

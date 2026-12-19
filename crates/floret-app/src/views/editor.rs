@@ -5,6 +5,9 @@
 //! `Ctrl/Cmd+S`, before switching notes, when its window closes and when the
 //! app quits. Edits made elsewhere (a task ticked in a preview, another
 //! window) are loaded when the pane has no unsaved text of its own.
+//!
+//! Formatting shortcuts ([`ApplyFormat`], [`InsertImage`], …) are bound in
+//! [`EDITOR_CONTEXT`] by [`crate::actions`]; the toolbar tooltips show them.
 
 use std::io::Cursor;
 use std::ops::Range;
@@ -25,7 +28,7 @@ use gpui_kit::{
     Render, SharedString, Styled as _, Subscription, Task, Window, div, px,
 };
 
-use crate::actions::{EDITOR_CONTEXT, PasteImage, SaveNote};
+use crate::actions::{ApplyFormat, EDITOR_CONTEXT, InsertImage, PasteImage, SaveNote, ShortcutId};
 use crate::assets::Lucide;
 use crate::state::{AppEvent, AppState, FloretAppGlobal};
 use crate::text::{AppText, tr, tr_app, tr_app_fmt};
@@ -314,6 +317,21 @@ impl NoteEditorPane {
         self.flush(cx);
     }
 
+    fn on_apply_format(
+        &mut self,
+        action: &ApplyFormat,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_format(action.0, window, cx);
+    }
+
+    fn on_insert_image(&mut self, _: &InsertImage, window: &mut Window, cx: &mut Context<Self>) {
+        if self.note_id.is_some() {
+            self.pick_image(window, cx);
+        }
+    }
+
     // ----- Formatting --------------------------------------------------
 
     fn apply_format(&mut self, action: FormatAction, window: &mut Window, cx: &mut Context<Self>) {
@@ -475,12 +493,18 @@ impl NoteEditorPane {
                              icon: Lucide,
                              key: TextKey,
                              action: FormatAction,
+                             shortcut: Option<ShortcutId>,
                              cx: &mut Context<Self>| {
+            let label = tr(cx, key);
+            let tooltip = match shortcut {
+                Some(shortcut) => shortcut.hint(label, cx),
+                None => label.into(),
+            };
             Button::new(id)
                 .icon(icon)
                 .ghost()
                 .xsmall()
-                .tooltip(tr(cx, key))
+                .tooltip(tooltip)
                 .on_click(
                     cx.listener(move |this, _, window, cx| this.apply_format(action, window, cx)),
                 )
@@ -507,6 +531,7 @@ impl NoteEditorPane {
                 Lucide::Bold,
                 TextKey::FormatBold,
                 FormatAction::Bold,
+                Some(ShortcutId::Bold),
                 cx,
             ))
             .child(format_button(
@@ -514,6 +539,7 @@ impl NoteEditorPane {
                 Lucide::Italic,
                 TextKey::FormatItalic,
                 FormatAction::Italic,
+                Some(ShortcutId::Italic),
                 cx,
             ))
             .child(format_button(
@@ -521,6 +547,7 @@ impl NoteEditorPane {
                 Lucide::Strikethrough,
                 TextKey::FormatStrikethrough,
                 FormatAction::Strikethrough,
+                Some(ShortcutId::Strikethrough),
                 cx,
             ))
             .child(format_button(
@@ -528,6 +555,7 @@ impl NoteEditorPane {
                 Lucide::Code,
                 TextKey::FormatInlineCode,
                 FormatAction::InlineCode,
+                Some(ShortcutId::InlineCode),
                 cx,
             ))
             .child(separator(cx))
@@ -536,6 +564,7 @@ impl NoteEditorPane {
                 Lucide::Heading,
                 TextKey::FormatHeading,
                 FormatAction::Heading(2),
+                Some(ShortcutId::Heading),
                 cx,
             ))
             .child(format_button(
@@ -543,6 +572,7 @@ impl NoteEditorPane {
                 Lucide::List,
                 TextKey::FormatBulletList,
                 FormatAction::BulletList,
+                Some(ShortcutId::BulletList),
                 cx,
             ))
             .child(format_button(
@@ -550,6 +580,7 @@ impl NoteEditorPane {
                 Lucide::ListOrdered,
                 TextKey::FormatOrderedList,
                 FormatAction::OrderedList,
+                Some(ShortcutId::OrderedList),
                 cx,
             ))
             .child(format_button(
@@ -557,6 +588,7 @@ impl NoteEditorPane {
                 Lucide::ListTodo,
                 TextKey::FormatTaskList,
                 FormatAction::TaskList,
+                Some(ShortcutId::TaskList),
                 cx,
             ))
             .child(format_button(
@@ -564,6 +596,7 @@ impl NoteEditorPane {
                 Lucide::Quote,
                 TextKey::FormatBlockquote,
                 FormatAction::Blockquote,
+                Some(ShortcutId::Blockquote),
                 cx,
             ))
             .child(format_button(
@@ -571,6 +604,7 @@ impl NoteEditorPane {
                 Lucide::SquareCode,
                 TextKey::FormatCodeBlock,
                 FormatAction::CodeBlock,
+                Some(ShortcutId::CodeBlock),
                 cx,
             ))
             .child(separator(cx))
@@ -579,6 +613,7 @@ impl NoteEditorPane {
                 Lucide::Link,
                 TextKey::FormatLink,
                 FormatAction::Link,
+                Some(ShortcutId::Link),
                 cx,
             ))
             .child(format_button(
@@ -586,6 +621,7 @@ impl NoteEditorPane {
                 Lucide::Table,
                 TextKey::FormatTable,
                 FormatAction::Table,
+                None,
                 cx,
             ))
             .child(
@@ -593,7 +629,7 @@ impl NoteEditorPane {
                     .icon(Lucide::ImagePlus)
                     .ghost()
                     .xsmall()
-                    .tooltip(tr_app(cx, AppText::InsertImage))
+                    .tooltip(ShortcutId::InsertImage.hint(tr_app(cx, AppText::InsertImage), cx))
                     .on_click(cx.listener(|this, _, window, cx| this.pick_image(window, cx))),
             )
             .child(
@@ -601,7 +637,7 @@ impl NoteEditorPane {
                     .icon(Lucide::ClipboardPaste)
                     .ghost()
                     .xsmall()
-                    .tooltip(tr_app(cx, AppText::PasteImage))
+                    .tooltip(ShortcutId::PasteImage.hint(tr_app(cx, AppText::PasteImage), cx))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.on_paste_image(&PasteImage, window, cx);
                     })),
@@ -620,6 +656,8 @@ impl Render for NoteEditorPane {
             .min_h_0()
             .on_action(cx.listener(Self::on_save))
             .on_action(cx.listener(Self::on_paste_image))
+            .on_action(cx.listener(Self::on_apply_format))
+            .on_action(cx.listener(Self::on_insert_image))
             .when(self.show_toolbar && has_note, |this| {
                 this.child(self.render_toolbar(cx))
             })

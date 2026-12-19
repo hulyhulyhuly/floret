@@ -78,10 +78,36 @@ app_text_catalog! {
     // Tiles and quick notes.
     PinToDesktop => "Pin to Desktop", "釘選到桌面", "固定到桌面";
     OpenInMainWindow => "Open in Main Window", "在主視窗中開啟", "在主窗口中打开";
-    EditInPlace => "Edit Here (double-click)", "在此編輯（按兩下）", "在此编辑（双击）";
-    DoneEditing => "Done (Esc)", "完成（Esc）", "完成（Esc）";
+    EditInPlace => "Edit Here", "在此編輯", "在此编辑";
+    DoneEditing => "Finish Editing", "完成編輯", "完成编辑";
     SaveAndClose => "Save & Close", "儲存並關閉", "保存并关闭";
     EmptyNote => "Empty note", "空白筆記", "空白笔记";
+    TileOpacityChanged => "Tile opacity: {percent}%", "磁貼不透明度：{percent}%", "磁贴不透明度：{percent}%";
+    TileMarkdownOn => "Tiles now render Markdown", "磁貼現在會轉譯 Markdown", "磁贴现在会渲染 Markdown";
+    TileMarkdownOff => "Tiles now show the Markdown source", "磁貼現在顯示 Markdown 原始碼", "磁贴现在显示 Markdown 源码";
+
+    // In-app keyboard shortcuts (cheat sheet rows and groups).
+    KeyboardShortcuts => "Keyboard Shortcuts", "鍵盤快捷鍵", "键盘快捷键";
+    ZoomIn => "Zoom In", "放大介面", "放大界面";
+    ZoomOut => "Zoom Out", "縮小介面", "缩小界面";
+    ZoomReset => "Reset Zoom", "重設縮放", "重置缩放";
+    SearchNotes => "Search Notes", "搜尋筆記", "搜索笔记";
+    PreviousNote => "Previous Note", "上一則筆記", "上一条笔记";
+    NextNote => "Next Note", "下一則筆記", "下一条笔记";
+    EditTitle => "Edit Title", "編輯標題", "编辑标题";
+    ToggleSidebar => "Show / Hide Sidebar", "顯示／隱藏側邊欄", "显示/隐藏侧边栏";
+    TogglePinNote => "Pin to Top / Unpin", "置頂／取消置頂", "置顶/取消置顶";
+    CloseWindow => "Close Window", "關閉視窗", "关闭窗口";
+    NoteColorSeries => "Note Color (Yellow, Green, Blue, Pink, Purple, Gray)", "筆記顏色（黃、綠、藍、粉紅、紫、灰）", "笔记颜色（黄、绿、蓝、粉、紫、灰）";
+    ToggleEditing => "Start or Finish Editing", "開始或完成編輯", "开始或完成编辑";
+    IncreaseOpacity => "Increase Opacity", "提高不透明度", "提高不透明度";
+    DecreaseOpacity => "Decrease Opacity", "降低不透明度", "降低不透明度";
+    ShortcutGroupApp => "Application", "應用程式", "应用程序";
+    ShortcutGroupMain => "Main Window", "主視窗", "主窗口";
+    ShortcutGroupTile => "Desktop Tile", "桌面磁貼", "桌面磁贴";
+    ShortcutGroupEditor => "Markdown Editor", "Markdown 編輯器", "Markdown 编辑器";
+    GlobalShortcuts => "System-wide Shortcuts", "全域快捷鍵", "全局快捷键";
+    InAppShortcutsHint => "In-app shortcuts work while a Floret window is active. A focused text field keeps its own editing keys.", "應用程式內快捷鍵在 Floret 視窗為作用中時可用；輸入框取得焦點時，其編輯按鍵優先。", "应用内快捷键在 Floret 窗口处于活动状态时可用；输入框获得焦点时，其编辑按键优先。";
 
     // Settings.
     LanguageHint => "“System Default” follows your OS language.", "「跟隨系統」會使用作業系統的語言。", "“跟随系统”会使用操作系统的语言。";
@@ -229,6 +255,17 @@ mod tests {
                     english,
                     "{key:?} / {locale:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn chinese_scripts_are_not_mixed() {
+        for key in AppText::ALL {
+            for locale in Locale::ALL {
+                if let Some(c) = locale.foreign_script_char(key.get(locale)) {
+                    panic!("{key:?}: {locale:?} contains {c:?} from the other script");
+                }
             }
         }
     }

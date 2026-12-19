@@ -8,6 +8,12 @@
 //! rendered Markdown (tasks clickable) or plain text, both selectable, and
 //! switches to an inline editor on double click.
 //!
+//! Keyboard: the root carries [`TILE_CONTEXT`], plus [`TILE_VIEW_CONTEXT`]
+//! while not editing; see [`crate::actions`] for the bindings. Shortcuts
+//! need focus inside the tile, so the root takes focus when the tile opens
+//! activated, when its window is activated with nothing focused, and when
+//! the note is clicked.
+//!
 //! Lifecycle: geometry is saved shortly after every move or resize and again
 //! when the window closes or the app quits. Closing a tile un-marks it
 //! (`Note::tile_open`); quitting and hiding the notes keep it marked so it
@@ -16,6 +22,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use floret_core::config::step_tile_opacity;
 use floret_core::i18n::TextKey;
 use floret_core::model::{Note, NoteColor, NoteGeometry, NoteId};
 use floret_platform::window_ext::{self, WindowCapabilities, WindowHints, WindowLayer};
@@ -28,22 +35,30 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Bounds, Context, Entity, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    ParentElement as _, Pixels, Render, Size, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, Window, WindowBackgroundAppearance, WindowBounds, WindowOptions, div,
-    point, px, size,
+    InteractiveElement as _, IntoElement, KeyContext, MouseButton, MouseDownEvent,
+    ParentElement as _, Pixels, Render, SharedString, Size, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowOptions, div, point, px, size,
 };
 
+use crate::actions::{
+    CloseWindow, CopyMarkdown, DecreaseTileOpacity, DeleteActiveNote, EditInPlace,
+    IncreaseTileOpacity, OpenInMainWindow, SetNoteColor, ShortcutId, StopEditing, TILE_CONTEXT,
+    TILE_VIEW_CONTEXT, ToggleAlwaysOnTop, ToggleEditInPlace, TogglePinToDesktop,
+    ToggleTileMarkdown,
+};
 use crate::assets::Lucide;
 use crate::markdown_plugins::{PreparedMarkdown, TaskToggleHandler};
 use crate::state::{AppEvent, AppState, FloretAppGlobal, TileLayer, WindowSlot};
-use crate::text::{AppText, tr, tr_app};
+use crate::text::{AppText, tr, tr_app, tr_app_fmt};
 use crate::theme::{NotePalette, note_palette_for, note_text_size, scaled_px, ui_rems};
 use crate::views::editor::NoteEditorPane;
 use crate::views::widgets::{
     color_dot, color_swatches, empty_state, show_window_toast, title_bar, title_bar_controls,
 };
-use crate::views::{TITLE_BAR_HEIGHT_AT_100, open_in_slot_with, title_bar_window_options};
+use crate::views::{
+    TITLE_BAR_HEIGHT_AT_100, note_actions, open_in_slot_with, title_bar_window_options,
+};
 
 /// Geometry is written this long after the last move or resize.
 const GEOMETRY_SAVE_DELAY: Duration = Duration::from_millis(600);
@@ -128,7 +143,9 @@ fn open_tile(note_id: NoteId, activate: bool, cx: &mut App) {
         options,
         activate,
         cx,
-        move |window, cx| cx.new(|cx| TileView::new(note_id, is_translucent(opacity), window, cx)),
+        move |window, cx| {
+            cx.new(|cx| TileView::new(note_id, is_translucent(opacity), activate, window, cx))
+        },
     );
 }
 
@@ -257,10 +274,12 @@ impl Focusable for TileView {
 }
 
 impl TileView {
-    /// `translucent` is what the window was created with.
+    /// `translucent` is what the window was created with; `activate`
+    /// whether it opens in front, ready for keyboard shortcuts.
     fn new(
         note_id: NoteId,
         translucent: bool,
+        activate: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -294,6 +313,12 @@ impl TileView {
         });
 
         let prepared = PreparedMarkdown::new("", app.read(cx).store().data_dir());
+        let focus_handle = cx.focus_handle();
+        if activate {
+            // The root is not in the element tree until the first frame.
+            let focus_handle = focus_handle.clone();
+            window.defer(cx, move |window, cx| window.focus(&focus_handle, cx));
+        }
         let mut this = Self {
             app,
             note_id,
@@ -306,7 +331,7 @@ impl TileView {
             editor: None,
             pending_geometry: None,
             save_geometry: None,
-            focus_handle: cx.focus_handle(),
+            focus_handle,
             _subscriptions: subscriptions,
         };
         this.refresh_source(cx);
@@ -397,6 +422,11 @@ impl TileView {
     }
 
     fn on_activation_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Activated through the native frame or the taskbar: nothing inside
+        // has focus yet, so shortcuts would not reach the tile.
+        if window.is_window_active() && window.focused(cx).is_none() {
+            window.focus(&self.focus_handle, cx);
+        }
         if REAPPLY_DESKTOP_LAYER_ON_BLUR
             && !window.is_window_active()
             && self.applied_layer == Some(WindowLayer::Desktop)
@@ -546,20 +576,17 @@ impl TileView {
         }
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let keystroke = &event.keystroke;
-        if self.editor.is_some() && keystroke.key == "escape" && !keystroke.modifiers.modified() {
-            self.stop_editing(window, cx);
-            cx.stop_propagation();
-        }
-    }
-
     fn on_body_mouse_down(
         &mut self,
         event: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Selectable text may keep the click to itself; the tile still
+        // needs focus for its shortcuts.
+        if !self.focus_handle.contains_focused(window, cx) {
+            window.focus(&self.focus_handle, cx);
+        }
         let double_click_edits = self.app.read(cx).config().tile_double_click_to_edit;
         if double_click_edits
             && event.button == MouseButton::Left
@@ -583,6 +610,123 @@ impl TileView {
         let note_id = self.note_id;
         self.app
             .update(cx, |state, cx| state.set_note_layer(note_id, layer, cx));
+    }
+
+    /// Applies `toggle` to the note's layer if this desktop supports
+    /// `supported`, and explains why nothing happens otherwise.
+    fn toggle_layer(
+        &mut self,
+        supported: bool,
+        toggle: fn(TileLayer) -> TileLayer,
+        cx: &mut Context<Self>,
+    ) {
+        if !supported {
+            let message = tr_app(cx, AppText::TileLayersUnavailable);
+            self.app
+                .update(cx, |state, cx| state.toast(message, false, cx));
+            return;
+        }
+        let Some(layer) = self.app.read(cx).note(self.note_id).map(TileLayer::of) else {
+            return;
+        };
+        self.set_layer(toggle(layer), cx);
+    }
+
+    // ----- Keyboard actions ----------------------------------------------
+
+    fn on_edit_in_place(&mut self, _: &EditInPlace, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_editing(window, cx);
+    }
+
+    fn on_toggle_edit(
+        &mut self,
+        _: &ToggleEditInPlace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_editing(window, cx);
+    }
+
+    /// Escape reaches the tile only after the editor's text field and find
+    /// bar passed it on; while not editing it belongs to whoever is next.
+    fn on_stop_editing(&mut self, _: &StopEditing, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editor.is_some() {
+            self.stop_editing(window, cx);
+        } else {
+            cx.propagate();
+        }
+    }
+
+    fn on_close(&mut self, _: &CloseWindow, window: &mut Window, cx: &mut Context<Self>) {
+        self.close(window, cx);
+    }
+
+    fn on_open_in_main(&mut self, _: &OpenInMainWindow, _: &mut Window, cx: &mut Context<Self>) {
+        self.open_in_main(cx);
+    }
+
+    fn on_toggle_on_top(&mut self, _: &ToggleAlwaysOnTop, _: &mut Window, cx: &mut Context<Self>) {
+        let supported = self.capabilities.always_on_top;
+        self.toggle_layer(supported, TileLayer::toggle_on_top, cx);
+    }
+
+    fn on_toggle_desktop(
+        &mut self,
+        _: &TogglePinToDesktop,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let supported = self.capabilities.desktop_layer;
+        self.toggle_layer(supported, TileLayer::toggle_desktop, cx);
+    }
+
+    fn on_copy(&mut self, _: &CopyMarkdown, _: &mut Window, cx: &mut Context<Self>) {
+        let text = match &self.editor {
+            Some(editor) => editor.read(cx).text(cx),
+            None => SharedString::from(self.source.to_string()),
+        };
+        note_actions::copy_markdown(&text, cx);
+    }
+
+    fn on_delete(&mut self, _: &DeleteActiveNote, window: &mut Window, cx: &mut Context<Self>) {
+        note_actions::confirm_delete_note(self.note_id, window, cx);
+    }
+
+    fn on_set_color(&mut self, action: &SetNoteColor, _: &mut Window, cx: &mut Context<Self>) {
+        let note_id = self.note_id;
+        self.app
+            .update(cx, |state, cx| state.set_note_color(note_id, action.0, cx));
+    }
+
+    fn on_more_opaque(&mut self, _: &IncreaseTileOpacity, _: &mut Window, cx: &mut Context<Self>) {
+        step_opacity(1, cx);
+    }
+
+    fn on_less_opaque(&mut self, _: &DecreaseTileOpacity, _: &mut Window, cx: &mut Context<Self>) {
+        step_opacity(-1, cx);
+    }
+
+    fn on_toggle_markdown(
+        &mut self,
+        _: &ToggleTileMarkdown,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut config = self.app.read(cx).config().clone();
+        config.tile_render_markdown = !config.tile_render_markdown;
+        let message = tr_app(
+            cx,
+            if config.tile_render_markdown {
+                AppText::TileMarkdownOn
+            } else {
+                AppText::TileMarkdownOff
+            },
+        );
+        self.app.update(cx, |state, cx| {
+            if state.save_config(&config, cx) {
+                state.toast(message, false, cx);
+            }
+        });
     }
 
     // ----- Rendering -----------------------------------------------------
@@ -629,7 +773,7 @@ impl TileView {
             .into_any_element()
         };
 
-        let tool = |id: &'static str, icon: Lucide, tooltip: &'static str| {
+        let tool = |id: &'static str, icon: Lucide, tooltip: SharedString| {
             Button::new(id).icon(icon).ghost().xsmall().tooltip(tooltip)
         };
         let separator = div()
@@ -673,7 +817,8 @@ impl TileView {
                                     tool(
                                         "tile-on-top",
                                         Lucide::BringToFront,
-                                        tr(cx, TextKey::AlwaysOnTop),
+                                        ShortcutId::TileOnTop
+                                            .hint(tr(cx, TextKey::AlwaysOnTop), cx),
                                     )
                                     .selected(layer == TileLayer::AlwaysOnTop)
                                     .on_click(cx.listener(
@@ -688,7 +833,8 @@ impl TileView {
                                     tool(
                                         "tile-desktop",
                                         Lucide::SendToBack,
-                                        tr_app(cx, AppText::PinToDesktop),
+                                        ShortcutId::TileDesktop
+                                            .hint(tr_app(cx, AppText::PinToDesktop), cx),
                                     )
                                     .selected(layer == TileLayer::Desktop)
                                     .on_click(cx.listener(
@@ -706,14 +852,13 @@ impl TileView {
                                     } else {
                                         Lucide::SquarePen
                                     },
-                                    tr_app(
-                                        cx,
-                                        if editing {
-                                            AppText::DoneEditing
-                                        } else {
-                                            AppText::EditInPlace
-                                        },
-                                    ),
+                                    if editing {
+                                        ShortcutId::TileStopEditing
+                                            .hint(tr_app(cx, AppText::DoneEditing), cx)
+                                    } else {
+                                        ShortcutId::TileToggleEdit
+                                            .hint(tr_app(cx, AppText::EditInPlace), cx)
+                                    },
                                 )
                                 .selected(editing)
                                 .on_click(cx.listener(
@@ -726,16 +871,23 @@ impl TileView {
                                 tool(
                                     "tile-open-main",
                                     Lucide::AppWindow,
-                                    tr_app(cx, AppText::OpenInMainWindow),
+                                    ShortcutId::TileOpenMain
+                                        .hint(tr_app(cx, AppText::OpenInMainWindow), cx),
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| this.open_in_main(cx))),
                             )
                             .when(SHOW_CLOSE_BUTTON, |this| {
                                 this.child(
-                                    tool("tile-close", Lucide::Close, tr(cx, TextKey::CloseTile))
-                                        .on_click(cx.listener(|this, _, window, cx| {
+                                    tool(
+                                        "tile-close",
+                                        Lucide::Close,
+                                        ShortcutId::TileClose.hint(tr(cx, TextKey::CloseTile), cx),
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
                                             this.close(window, cx);
-                                        })),
+                                        },
+                                    )),
                                 )
                             }),
                     ),
@@ -803,16 +955,34 @@ impl Render for TileView {
             1.0
         };
         let editing = self.editor.is_some();
+        let mut key_context = KeyContext::default();
+        key_context.add(TILE_CONTEXT);
+        if !editing {
+            key_context.add(TILE_VIEW_CONTEXT);
+        }
 
         v_flex()
             .id("tile")
+            .key_context(key_context)
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::on_edit_in_place))
+            .on_action(cx.listener(Self::on_toggle_edit))
+            .on_action(cx.listener(Self::on_stop_editing))
+            .on_action(cx.listener(Self::on_close))
+            .on_action(cx.listener(Self::on_open_in_main))
+            .on_action(cx.listener(Self::on_toggle_on_top))
+            .on_action(cx.listener(Self::on_toggle_desktop))
+            .on_action(cx.listener(Self::on_copy))
+            .on_action(cx.listener(Self::on_delete))
+            .on_action(cx.listener(Self::on_set_color))
+            .on_action(cx.listener(Self::on_more_opaque))
+            .on_action(cx.listener(Self::on_less_opaque))
+            .on_action(cx.listener(Self::on_toggle_markdown))
             .size_full()
             .bg(palette.surface_bg.opacity(opacity))
             .text_color(palette.foreground)
             .border_1()
             .border_color(palette.border)
-            .capture_key_down(cx.listener(Self::on_key_down))
             .child(self.render_header(&note, &palette, opacity, window, cx))
             .child(
                 div()
@@ -826,6 +996,21 @@ impl Render for TileView {
             )
             .into_any_element()
     }
+}
+
+/// Moves the (shared) tile opacity setting by `steps` keyboard steps and
+/// shows the result, also when it is already at a limit.
+fn step_opacity(steps: i32, cx: &mut App) {
+    let state = FloretAppGlobal::state(cx);
+    let mut config = state.read(cx).config().clone();
+    config.tile_opacity = step_tile_opacity(config.tile_opacity, steps);
+    let percent = (config.tile_opacity * 100.).round();
+    let message = tr_app_fmt(cx, AppText::TileOpacityChanged, &[("percent", &percent)]);
+    state.update(cx, |state, cx| {
+        if state.save_config(&config, cx) {
+            state.toast(message, false, cx);
+        }
+    });
 }
 
 #[cfg(test)]

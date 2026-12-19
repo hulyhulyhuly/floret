@@ -8,7 +8,8 @@ use floret_platform::tray::TrayCommand;
 use gpui_kit::{AnyWindowHandle, App, Entity, WindowId};
 
 use crate::actions::{
-    NewNote, OpenAbout, OpenSettings, QuickNote, Quit, ZoomIn, ZoomOut, ZoomReset,
+    NewNote, OpenAbout, OpenSettings, OpenShortcutsReference, QuickNote, Quit, ZoomIn, ZoomOut,
+    ZoomReset,
 };
 use crate::platform_runtime::{self, PlatformEvent};
 use crate::state::{AppEvent, AppState, FloretAppGlobal, WindowSlot};
@@ -39,6 +40,9 @@ fn register_global_actions(cx: &mut App) {
     cx.on_action(|_: &NewNote, cx| new_note_in_main_window(cx));
     cx.on_action(|_: &QuickNote, cx| views::notepad::open_quick_note_window(None, cx));
     cx.on_action(|_: &OpenSettings, cx| views::settings::open_settings_window(cx));
+    cx.on_action(|_: &OpenShortcutsReference, cx| {
+        views::settings::open_settings_window_at(views::settings::SettingsPage::Shortcuts, cx);
+    });
     cx.on_action(|_: &OpenAbout, cx| views::about::open_about_window(cx));
     cx.on_action(|_: &ZoomIn, cx| zoom(ZoomStep::In, cx));
     cx.on_action(|_: &ZoomOut, cx| zoom(ZoomStep::Out, cx));

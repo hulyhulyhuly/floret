@@ -25,6 +25,7 @@ use crate::platform_runtime::{
 use crate::state::FloretAppGlobal;
 use crate::text::{AppText, tr, tr_app, tr_app_fmt};
 use crate::theme::ui_rems;
+use crate::views::widgets::key_cap;
 
 /// Why a pressed combination cannot become a global shortcut.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -309,18 +310,6 @@ impl Render for ShortcutEditor {
         let default = configured_hotkey(&HotkeyConfig::default(), self.action).map(str::to_owned);
         let focused = self.focus_handle.is_focused(window);
 
-        let key_cap = |label: SharedString| {
-            div()
-                .flex_none()
-                .px_1p5()
-                .rounded(ui_rems(4.))
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.secondary)
-                .text_xs()
-                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                .child(label)
-        };
         let shown = if self.recording {
             div()
                 .text_xs()
@@ -330,7 +319,11 @@ impl Render for ShortcutEditor {
         } else if let Some(accelerator) = &current {
             h_flex()
                 .gap_0p5()
-                .children(display_keys(accelerator).into_iter().map(key_cap))
+                .children(
+                    display_keys(accelerator)
+                        .into_iter()
+                        .map(|label| key_cap(label, cx)),
+                )
                 .into_any_element()
         } else {
             div()

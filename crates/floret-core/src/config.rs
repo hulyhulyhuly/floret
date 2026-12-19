@@ -21,6 +21,8 @@ pub const TAB_INDENT_SIZE_RANGE: RangeInclusive<u8> = 2..=8;
 pub const AUTO_SAVE_DELAY_MS_RANGE: RangeInclusive<u64> = 150..=5000;
 /// Desktop tile window opacity; below 0.4 tiles become hard to read.
 pub const TILE_OPACITY_RANGE: RangeInclusive<f32> = 0.4..=1.0;
+/// How far one keyboard step moves the tile opacity.
+pub const TILE_OPACITY_STEP: f32 = 0.1;
 /// Interface zoom factor (75 %–200 %), applied on top of the OS display
 /// scaling for high-density screens where the default UI is too small.
 pub const UI_SCALE_RANGE: RangeInclusive<f32> = 0.75..=2.0;
@@ -28,6 +30,20 @@ pub const UI_SCALE_RANGE: RangeInclusive<f32> = 0.75..=2.0;
 pub const UI_SCALE_STEP: f32 = 0.10;
 /// The UI scale that reproduces the original, unscaled layout.
 pub const DEFAULT_UI_SCALE: f32 = 1.0;
+
+/// `opacity` moved by `steps` [`TILE_OPACITY_STEP`]s (negative to lower it),
+/// rounded to a whole percent so repeated steps do not accumulate float
+/// error, and kept within [`TILE_OPACITY_RANGE`]. A non-finite input starts
+/// from fully opaque.
+pub fn step_tile_opacity(opacity: f32, steps: i32) -> f32 {
+    let current = if opacity.is_finite() {
+        opacity
+    } else {
+        *TILE_OPACITY_RANGE.end()
+    };
+    let next = current + steps as f32 * TILE_OPACITY_STEP;
+    ((next * 100.).round() / 100.).clamp(*TILE_OPACITY_RANGE.start(), *TILE_OPACITY_RANGE.end())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -292,6 +308,29 @@ mod tests {
 
     fn absolute_dir() -> PathBuf {
         std::env::temp_dir().join("floret-custom-data")
+    }
+
+    #[test]
+    fn opacity_steps_round_and_clamp() {
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-6;
+        // The default 0.96 reaches full opacity in one step up.
+        assert!(close(step_tile_opacity(0.96, 1), 1.0));
+        assert!(close(step_tile_opacity(0.96, -1), 0.86));
+        assert!(close(step_tile_opacity(1.0, 1), 1.0));
+        assert!(close(step_tile_opacity(0.45, -1), 0.4));
+        assert!(close(step_tile_opacity(0.4, -3), 0.4));
+        // Ten steps down and back up land on whole percents, not 0.99999.
+        let mut opacity = 1.0;
+        for _ in 0..6 {
+            opacity = step_tile_opacity(opacity, -1);
+        }
+        assert!(close(opacity, 0.4));
+        for _ in 0..6 {
+            opacity = step_tile_opacity(opacity, 1);
+        }
+        assert!(close(opacity, 1.0));
+        assert!(close(step_tile_opacity(0.7, 1), 0.8));
+        assert!(close(step_tile_opacity(f32::NAN, -1), 0.9));
     }
 
     #[test]

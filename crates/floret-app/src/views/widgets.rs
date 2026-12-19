@@ -25,6 +25,32 @@ pub(crate) fn title_bar() -> TitleBar {
     TitleBar::new().h(ui_rems(TITLE_BAR_HEIGHT_AT_100))
 }
 
+/// One key of a shortcut, drawn as a small key cap.
+pub(crate) fn key_cap(label: impl Into<SharedString>, cx: &App) -> Div {
+    let theme = cx.theme();
+    div()
+        .flex_none()
+        .px_1p5()
+        .rounded(ui_rems(4.))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.secondary)
+        .text_xs()
+        .font_weight(gpui_kit::FontWeight::MEDIUM)
+        .child(label.into())
+}
+
+/// The key caps of one GPUI keystroke (`secondary-shift-t`) in the host
+/// OS's notation, see [`crate::keycaps`].
+pub(crate) fn keystroke_caps(keystroke: &str, cx: &App) -> Div {
+    let os = crate::keycaps::host_os(cx);
+    h_flex().gap_0p5().children(
+        crate::keycaps::key_caps(keystroke, os)
+            .into_iter()
+            .map(|cap| key_cap(cap, cx)),
+    )
+}
+
 /// A round swatch of a note color. `diameter` is usually a [`ui_rems`]
 /// length, so the dot grows with the UI scale.
 pub(crate) fn color_dot(color: NoteColor, diameter: Rems, cx: &App) -> Div {
