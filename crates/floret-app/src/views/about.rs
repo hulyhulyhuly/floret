@@ -1,7 +1,5 @@
 //! The About window: emblem, version, tagline, license, source and credits.
 
-use std::f32::consts::TAU;
-
 use floret_core::i18n::TextKey;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -9,13 +7,13 @@ use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _, Theme,
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Context, Div, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Size, Styled as _, Subscription, Window, div, px, size,
+    ParentElement as _, Render, Size, Styled as _, Subscription, Window, div, img, px, size,
 };
 
 use crate::assets::Lucide;
 use crate::state::{AppEvent, AppState, FloretAppGlobal, WindowSlot};
 use crate::text::{AppText, tr, tr_app, tr_fmt};
-use crate::theme::{blossom_heart, blossom_petal, ui_rems};
+use crate::theme::{brand_icon_path, ui_rems};
 use crate::views::widgets::{title_bar, title_bar_controls};
 use crate::views::{centered_window_options, open_in_slot, rescaled_window_size};
 
@@ -82,42 +80,11 @@ impl AboutView {
     }
 }
 
-/// Floret's blossom drawn with GPUI shapes: five amber petals around a
-/// cream heart, on a soft halo. Sizes are at 100 % UI scale.
-fn emblem() -> Div {
-    const SIZE: f32 = 88.;
-    const PETAL: f32 = 34.;
-    const ORBIT: f32 = 19.;
-    const HEART: f32 = 26.;
-    let center = SIZE / 2.;
-    let petals = (0..5).map(|index| {
-        let angle = -TAU / 4. + TAU * index as f32 / 5.;
-        div()
-            .absolute()
-            .left(ui_rems(center + ORBIT * angle.cos() - PETAL / 2.))
-            .top(ui_rems(center + ORBIT * angle.sin() - PETAL / 2.))
-            .size(ui_rems(PETAL))
-            .rounded_full()
-            .bg(blossom_petal().opacity(0.92))
-    });
-    div()
-        .relative()
+/// Floret's Lily of the Valley app icon, following the active light/dark theme.
+fn emblem(cx: &App) -> impl IntoElement {
+    img(brand_icon_path(cx.theme().is_dark()))
         .flex_none()
-        .size(ui_rems(SIZE))
-        .rounded_full()
-        .bg(blossom_petal().opacity(0.12))
-        .children(petals)
-        .child(
-            div()
-                .absolute()
-                .left(ui_rems(center - HEART / 2.))
-                .top(ui_rems(center - HEART / 2.))
-                .size(ui_rems(HEART))
-                .rounded_full()
-                .bg(blossom_heart())
-                .border_2()
-                .border_color(blossom_petal()),
-        )
+        .size(ui_rems(88.))
 }
 
 fn link_button(id: &'static str, icon: Lucide, label: &str, url: &'static str) -> Button {
@@ -194,7 +161,7 @@ fn about_content(theme: &Theme, cx: &App) -> Div {
         .px_8()
         .pb_6()
         .text_center()
-        .child(emblem())
+        .child(emblem(cx))
         .child(
             div()
                 .pt_2()

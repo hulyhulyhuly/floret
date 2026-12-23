@@ -721,7 +721,7 @@ impl MainWindow {
                         .min_w_0()
                         .gap_2()
                         .items_center()
-                        .child(blossom_badge())
+                        .child(blossom_badge(cx))
                         .child(div().font_semibold().child(floret_core::APP_NAME))
                         .when_some(active_title, |this, title| {
                             this.child(

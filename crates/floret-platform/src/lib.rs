@@ -12,6 +12,7 @@
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 compile_error!("floret-platform supports only Windows, macOS and Linux");
 
+pub mod app_icon;
 pub mod autostart;
 pub mod console;
 pub mod hotkey;

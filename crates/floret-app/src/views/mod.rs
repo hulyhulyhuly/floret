@@ -17,7 +17,7 @@ pub mod shortcuts;
 pub mod tile;
 pub(crate) mod widgets;
 
-use gpui_kit::component::TitleBar;
+use gpui_kit::component::{ActiveTheme as _, TitleBar};
 use gpui_kit::{
     AnyWindowHandle, App, Bounds, Entity, Pixels, Point, Render, Size, Window, WindowBounds,
     WindowOptions, point, px, size,
@@ -59,6 +59,12 @@ pub(crate) fn open_in_slot_with<V: Render + 'static>(
         return;
     }
     options.focus = activate;
+    if options.app_id.is_none() {
+        options.app_id = Some(floret_core::APP_ID.to_owned());
+    }
+    if options.icon.is_none() {
+        options.icon = crate::assets::brand_window_icon(cx.theme().is_dark());
+    }
     let task = gpui_kit::open_window(options, cx, build);
     cx.spawn(async move |cx| {
         let handle = match task.await {

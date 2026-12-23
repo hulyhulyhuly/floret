@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Floret
+GenericName=Sticky Notes
+Comment=Native Markdown sticky notes and desktop tiles
+Exec=floret %F
+Icon=dev.floret.Floret
+Terminal=false
+Categories=Office;Utility;TextEditor;
+MimeType=text/markdown;text/plain;
+StartupNotify=true
+StartupWMClass=dev.floret.Floret
+Keywords=notes;sticky;markdown;desktop;tiles;

@@ -157,14 +157,22 @@ pub fn note_palette_for(color: NoteColor, cx: &App) -> NotePalette {
     note_palette(color, cx.theme().is_dark())
 }
 
-/// Floret's brand colors (the tray blossom's golden amber), for the title
-/// badge and other identity marks.
-pub fn blossom_petal() -> Hsla {
-    rgb(0xF0961C).into()
+/// Embedded brand app-icon path (full rounded-square tile) for the active theme.
+pub fn brand_icon_path(is_dark: bool) -> &'static str {
+    if is_dark {
+        crate::assets::BRAND_ICON_DARK_PATH
+    } else {
+        crate::assets::BRAND_ICON_LIGHT_PATH
+    }
 }
 
-pub fn blossom_heart() -> Hsla {
-    rgb(0xFFF3C4).into()
+/// Embedded transparent Lily of the Valley mark path for compact UI badges.
+pub fn brand_mark_path(is_dark: bool) -> &'static str {
+    if is_dark {
+        crate::assets::BRAND_MARK_DARK_PATH
+    } else {
+        crate::assets::BRAND_MARK_LIGHT_PATH
+    }
 }
 
 /// The theme mode a preference resolves to under the given OS appearance.
@@ -177,7 +185,8 @@ pub fn resolve_mode(preference: ThemePreference, appearance: WindowAppearance) -
 }
 
 /// Applies the configured theme to the global gpui-kit theme: the light or
-/// dark mode, then the UI scale and fonts ([`apply_appearance`]).
+/// dark mode, the matching system tray icon, then the UI scale and fonts
+/// ([`apply_appearance`]).
 ///
 /// With [`ThemePreference::System`] the mode follows `window_appearance`
 /// (pass `window.appearance()` from an appearance observer, which is reliable
@@ -193,6 +202,7 @@ pub fn sync_theme(config: &AppConfig, window_appearance: Option<WindowAppearance
         tracing::debug!(preference = ?config.theme, ?mode, "switching theme");
         Theme::change(mode, None, cx);
     }
+    crate::platform_runtime::sync_appearance_icons(mode == ThemeMode::Dark, cx);
     apply_appearance(config, cx);
 }
 

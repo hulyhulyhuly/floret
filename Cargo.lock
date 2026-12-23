@@ -1752,6 +1752,7 @@ dependencies = [
  "anyhow",
  "arboard",
  "chrono",
+ "embed-resource",
  "floret-core",
  "floret-platform",
  "gpui-kit",

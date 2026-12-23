@@ -328,6 +328,10 @@ impl TrayHandle {
         Ok(Self { icon, _menu: menu })
     }
 
+    pub fn set_icon(&self, icon: &IconImage) -> Result<()> {
+        Ok(self.icon.set_icon(Some(icon.to_icon()?))?)
+    }
+
     pub fn set_tooltip(&self, tooltip: &str) -> Result<()> {
         Ok(self.icon.set_tooltip(Some(tooltip))?)
     }

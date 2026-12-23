@@ -715,7 +715,7 @@ impl Render for SettingsView {
                     h_flex()
                         .gap_2()
                         .items_center()
-                        .child(blossom_badge())
+                        .child(blossom_badge(cx))
                         .child(div().font_semibold().child(tr(cx, TextKey::Settings))),
                 ),
             )

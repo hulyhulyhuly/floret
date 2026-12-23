@@ -35,6 +35,7 @@ use floret_core::storage::AppDirs;
 use floret_platform::single_instance::{
     InstanceGuard as _, InstanceMessage, InstanceRole, NativeInstanceGuard,
 };
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{App, AppContext as _};
 
 use crate::state::{AppState, FloretAppGlobal};
@@ -161,7 +162,15 @@ fn start(
     });
     let data_dir = state.read(cx).store().data_dir().to_path_buf();
     commands::install(&state, cx);
-    platform_runtime::install(guard, instance_messages, locale, &hotkeys, &data_dir, cx);
+    platform_runtime::install(
+        guard,
+        instance_messages,
+        locale,
+        &hotkeys,
+        &data_dir,
+        cx.theme().is_dark(),
+        cx,
+    );
     platform_runtime::start_platform_event_pump(cx);
 
     let restored_tiles = commands::restore_tiles(cx);

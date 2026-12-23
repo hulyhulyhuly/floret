@@ -9,15 +9,15 @@ use floret_core::model::NoteColor;
 use floret_core::storage::IMAGE_EXTENSIONS;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, TitleBar, WindowExt as _, h_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, TitleBar, WindowExt as _, h_flex};
 use gpui_kit::{
     App, Div, InteractiveElement as _, IntoElement, ParentElement as _, Rems, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div,
+    StatefulInteractiveElement as _, Styled as _, Window, div, img,
 };
 
 use crate::assets::Lucide;
 use crate::text::{AppText, tr, tr_app, tr_app_fmt};
-use crate::theme::{NotePalette, blossom_heart, blossom_petal, note_palette_for, ui_rems};
+use crate::theme::{NotePalette, brand_mark_path, note_palette_for, ui_rems};
 use crate::views::TITLE_BAR_HEIGHT_AT_100;
 
 /// gpui-component's `TitleBar`, its height following the UI scale like the
@@ -129,18 +129,11 @@ pub(crate) fn show_window_toast(
     window.push_notification(notification, cx);
 }
 
-/// Floret's blossom mark, used in title bars.
-pub(crate) fn blossom_badge() -> impl IntoElement {
-    div()
+/// Floret's Lily of the Valley mark, used in title bars; follows the active theme.
+pub(crate) fn blossom_badge(cx: &App) -> impl IntoElement {
+    img(brand_mark_path(cx.theme().is_dark()))
         .flex_none()
-        .size(ui_rems(22.))
-        .rounded_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(blossom_heart())
-        .text_color(blossom_petal())
-        .child(Icon::new(Lucide::Flower2).small())
+        .size(ui_rems(20.))
 }
 
 /// A compact, scaled pill showing GFM task completion (e.g. `3/5`).

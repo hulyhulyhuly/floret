@@ -31,5 +31,8 @@ image.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3.0.12"
+
 [lints]
 workspace = true

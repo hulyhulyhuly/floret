@@ -305,10 +305,12 @@ pub fn render_xdg_desktop_entry(entry: &AutostartEntry) -> String {
          Version=1.5\n\
          Name={name}\n\
          Exec={exec}\n\
+         Icon={icon}\n\
          Terminal=false\n\
          X-GNOME-Autostart-enabled=true\n",
         name = escape_desktop_value(name),
         exec = escape_desktop_value(&exec),
+        icon = escape_desktop_value(&entry.app_id),
     )
 }
 
@@ -937,7 +939,7 @@ mod tests {
         assert_eq!(
             desktop,
             "[Desktop Entry]\nType=Application\nVersion=1.5\nName=Floret\n\
-             Exec=/usr/bin/floret --minimized\nTerminal=false\n\
+             Exec=/usr/bin/floret --minimized\nIcon=dev.floret.Floret\nTerminal=false\n\
              X-GNOME-Autostart-enabled=true\n"
         );
     }

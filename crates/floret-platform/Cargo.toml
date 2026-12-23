@@ -46,14 +46,18 @@ windows-sys = { version = "0.59", features = [
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std",
+    "NSApplication",
+    "NSImage",
     "NSResponder",
     "NSView",
     "NSWindow",
 ] }
-# `NSLocale.preferredLanguages` (locale.rs); already in the graph via objc2-app-kit.
+# `NSLocale.preferredLanguages` (locale.rs) and `NSData` (app_icon.rs);
+# already in the graph via objc2-app-kit.
 objc2-foundation = { version = "0.3", default-features = false, features = [
     "std",
     "NSArray",
+    "NSData",
     "NSLocale",
     "NSString",
 ] }

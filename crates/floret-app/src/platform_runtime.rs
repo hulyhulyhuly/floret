@@ -14,12 +14,13 @@ use std::time::Duration;
 use floret_core::config::HotkeyConfig;
 use floret_core::i18n::{Locale, TextKey};
 use floret_platform::PlatformError;
+use floret_platform::app_icon;
 use floret_platform::autostart::{Autostart as _, AutostartEntry, NativeAutostart};
 use floret_platform::hotkey::{HotkeyAction, HotkeyActionMap, HotkeyRegistry, poll_hotkey_events};
 use floret_platform::single_instance::{InstanceMessage, NativeInstanceGuard};
 use floret_platform::tray::{
-    TrayCommand, TrayHandle, TrayMenuEntry, TraySpec, default_floret_icon, poll_menu_commands,
-    poll_tray_clicks,
+    IconImage, TrayCommand, TrayHandle, TrayMenuEntry, TraySpec, default_floret_icon,
+    poll_menu_commands, poll_tray_clicks,
 };
 use floret_platform::watcher::DataDirWatcher;
 use gpui_kit::{App, BorrowAppContext as _, Global};
@@ -31,6 +32,7 @@ const PUMP_INTERVAL: Duration = Duration::from_millis(50);
 /// The OS handles; a GPUI global so they live exactly as long as the app.
 pub struct PlatformRuntime {
     tray: Option<TrayHandle>,
+    tray_dark: bool,
     hotkeys: Option<HotkeyRegistry>,
     hotkey_map: HotkeyActionMap,
     /// Open [`suspend_hotkeys`] calls; shortcuts are registered only at 0.
@@ -73,9 +75,11 @@ pub fn install(
     locale: Locale,
     hotkey_config: &HotkeyConfig,
     data_dir: &Path,
+    is_dark: bool,
     cx: &mut App,
 ) {
-    let tray = build_tray(locale);
+    let tray = build_tray(locale, is_dark);
+    apply_app_icon(is_dark);
     let hotkeys = HotkeyRegistry::new()
         .inspect_err(|error| tracing::warn!(%error, "global shortcuts are unavailable"))
         .ok();
@@ -86,6 +90,7 @@ pub fn install(
     let data_watcher = start_data_watcher(data_dir);
     cx.set_global(PlatformRuntime {
         tray,
+        tray_dark: is_dark,
         hotkeys,
         hotkey_map,
         hotkeys_suspended: 0,
@@ -140,9 +145,35 @@ pub fn relocalize_tray(locale: Locale, cx: &mut App) {
         if runtime.tray.is_some() {
             // Drop the old icon first: both would share menu ids.
             runtime.tray = None;
-            runtime.tray = build_tray(locale);
+            runtime.tray = build_tray(locale, runtime.tray_dark);
         }
     });
+}
+
+/// Switches the system tray icon and (on macOS) the Dock icon to match the
+/// active light/dark theme mode. No-ops when the appearance has not changed.
+pub fn sync_appearance_icons(is_dark: bool, cx: &mut App) {
+    if !cx.has_global::<PlatformRuntime>() {
+        return;
+    }
+    cx.update_global::<PlatformRuntime, _>(|runtime, _| {
+        if runtime.tray_dark == is_dark {
+            return;
+        }
+        runtime.tray_dark = is_dark;
+        apply_app_icon(is_dark);
+        if let Some(tray) = &runtime.tray
+            && let Err(error) = tray.set_icon(&tray_icon_for_mode(is_dark))
+        {
+            tracing::warn!(%error, is_dark, "failed to update tray icon for theme change");
+        }
+    });
+}
+
+fn apply_app_icon(is_dark: bool) {
+    if let Err(error) = app_icon::set_app_icon(crate::assets::brand_icon_bytes(is_dark)) {
+        tracing::warn!(%error, is_dark, "failed to update application icon");
+    }
 }
 
 /// Registers the configured global shortcuts, replacing earlier ones.
@@ -372,20 +403,27 @@ fn drain_events(cx: &mut App) -> Vec<PlatformEvent> {
 }
 
 /// The tray, or `None` (logged) where the desktop has no tray support.
-fn build_tray(locale: Locale) -> Option<TrayHandle> {
-    TrayHandle::build(&tray_spec(locale))
+fn build_tray(locale: Locale, is_dark: bool) -> Option<TrayHandle> {
+    TrayHandle::build(&tray_spec(locale, is_dark))
         .inspect_err(|error| tracing::warn!(%error, "tray icon unavailable"))
         .ok()
 }
 
-fn tray_spec(locale: Locale) -> TraySpec {
+fn tray_icon_for_mode(is_dark: bool) -> IconImage {
+    IconImage::decode(crate::assets::brand_mark_bytes(is_dark)).unwrap_or_else(|error| {
+        tracing::warn!(%error, is_dark, "embedded brand mark failed to decode; using fallback");
+        default_floret_icon()
+    })
+}
+
+fn tray_spec(locale: Locale, is_dark: bool) -> TraySpec {
     let command = |command: TrayCommand, key: TextKey| TrayMenuEntry::Command {
         command,
         label: locale.tr(key).to_owned(),
     };
     TraySpec {
         tooltip: locale.tr(TextKey::TrayTooltip).to_owned(),
-        icon: default_floret_icon(),
+        icon: tray_icon_for_mode(is_dark),
         entries: vec![
             command(TrayCommand::OpenMain, TextKey::TrayOpenMainWindow),
             command(TrayCommand::NewNote, TextKey::TrayNewNote),
@@ -443,9 +481,18 @@ mod tests {
     }
 
     #[test]
+    fn tray_icons_decode_for_light_and_dark_modes() {
+        let dark = tray_icon_for_mode(true);
+        let light = tray_icon_for_mode(false);
+        assert_eq!(dark.size(), (64, 64));
+        assert_eq!(light.size(), (64, 64));
+        assert_ne!(dark, light, "light and dark tray icons should differ");
+    }
+
+    #[test]
     fn tray_menu_is_localized_and_offers_every_command() {
         for locale in Locale::ALL {
-            let spec = tray_spec(locale);
+            let spec = tray_spec(locale, false);
             assert_eq!(spec.tooltip, locale.tr(TextKey::TrayTooltip));
             let commands: Vec<TrayCommand> = spec
                 .entries
