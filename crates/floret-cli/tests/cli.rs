@@ -798,3 +798,122 @@ fn mcp_subcommand_forwards_live_ipc_and_reports_app_not_running() {
         InstanceMessage::CloseTile(note_id)
     );
 }
+
+#[test]
+fn info_has_the_same_shape_as_mcp_get_info() {
+    let data = tempfile::tempdir().expect("data");
+    let base = [
+        "--data-dir",
+        data.path().to_str().expect("utf8 path"),
+        "--no-notify",
+    ];
+    let cli = json_stdout(&run_cli(&[&base[..], &["--json", "info"]].concat(), None));
+    let request = format!(
+        "{}\n",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "get_info", "arguments": {} }
+        })
+    );
+    let response = json_stdout(&run_cli(&[&base[..], &["mcp"]].concat(), Some(&request)));
+    let mcp: Value = serde_json::from_str(
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text"),
+    )
+    .expect("payload");
+    let keys = |value: &Value| {
+        let mut keys: Vec<String> = value.as_object().expect("object").keys().cloned().collect();
+        keys.sort();
+        keys
+    };
+    assert_eq!(keys(&cli), keys(&mcp));
+    assert_eq!(cli["read_only"], false);
+}
+
+#[test]
+fn category_filters_are_trimmed_like_mcp() {
+    let data = tempfile::tempdir().expect("data");
+    let base = [
+        "--data-dir",
+        data.path().to_str().expect("utf8 path"),
+        "--no-notify",
+        "--json",
+        "note",
+    ];
+    let run = |args: &[&str]| json_stdout(&run_cli(&[&base[..], args].concat(), None));
+    run(&["create", "--body", "filed", "--category", "Work"]);
+    run(&["create", "--body", "loose"]);
+    assert_eq!(run(&["list", "--category", " Work "])["total"], 1);
+    assert_eq!(
+        run(&["search", "filed", "--category", " Work "])["total"],
+        1
+    );
+    let loose = run(&["list", "--category", ""]);
+    assert_eq!(loose["total"], 1);
+    assert_eq!(loose["notes"][0]["title"], "loose");
+}
+
+#[test]
+fn bom_input_is_stripped_and_appends_respect_the_size_limit() {
+    let data = tempfile::tempdir().expect("data");
+    let files = tempfile::tempdir().expect("files");
+    let base = [
+        "--data-dir",
+        data.path().to_str().expect("utf8 path"),
+        "--no-notify",
+        "--json",
+        "note",
+    ];
+    let run = |args: &[&str], stdin: Option<&str>| run_cli(&[&base[..], args].concat(), stdin);
+
+    let draft = files.path().join("draft.md");
+    let draft_str = draft.to_str().expect("utf8 path");
+    std::fs::write(&draft, "\u{feff}# Draft").expect("write");
+    let created = json_stdout(&run(&["create", "--body-file", draft_str], None));
+    assert_eq!(created["note"]["body"], "# Draft");
+    let id = created["note"]["id"].as_str().expect("id");
+
+    let again = json_stdout(&run(&["update", id, "--body-file", draft_str], None));
+    assert_eq!(again["changed"], false);
+    let appended = json_stdout(&run(&["append", id, "--stdin"], Some("\u{feff}more")));
+    assert_eq!(appended["note"]["body"], "# Draft\nmore");
+
+    // The documented 16 MiB limit.
+    let limit = 16 * 1024 * 1024;
+    std::fs::write(&draft, "x".repeat(limit)).expect("write");
+    let full = run(&["update", id, "--body-file", draft_str], None);
+    assert!(full.status.success(), "{}", stderr_str(&full));
+    let refused = run(&["append", id, "y"], None);
+    assert_eq!(refused.status.code(), Some(2));
+    let error: Value = serde_json::from_slice(&refused.stderr).expect("json stderr");
+    assert_eq!(error["error"]["code"], "invalid_input");
+    let note_file = data.path().join("notes").join(format!("{id}.md"));
+    assert_eq!(
+        std::fs::metadata(note_file).expect("note").len(),
+        limit as u64
+    );
+}
+
+#[test]
+fn a_library_moved_away_from_data_dir_is_not_retryable() {
+    let data = tempfile::tempdir().expect("data");
+    std::fs::write(data.path().join(".floret-moved"), "/new/library").expect("marker");
+    let out = run_cli(
+        &[
+            "--data-dir",
+            data.path().to_str().expect("utf8 path"),
+            "--no-notify",
+            "--json",
+            "note",
+            "list",
+        ],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let error: Value = serde_json::from_slice(&out.stderr).expect("json stderr");
+    assert_eq!(error["error"]["retryable"], false);
+    assert_eq!(error["error"]["moved_to"], "/new/library");
+}

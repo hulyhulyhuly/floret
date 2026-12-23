@@ -1,6 +1,6 @@
 //! End-to-end subprocess tests for the `floret-mcp` binary over real stdin/stdout pipes.
 
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -284,4 +284,54 @@ fn binary_delivers_live_ipc_notifications_and_respects_no_notify() {
         rx.try_recv().is_err(),
         "no IPC message should be sent under --no-notify"
     );
+}
+
+#[test]
+fn binary_follows_a_library_moved_in_its_settings() {
+    let home = tempfile::tempdir().expect("home");
+    let target = tempfile::tempdir().expect("target");
+    // No --home / --data-dir: the settings under FLORET_HOME decide. Without
+    // --no-notify this would reach the developer's own running app.
+    let mut child = Command::new(BIN)
+        .arg("--no-notify")
+        .env("FLORET_HOME", home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn floret-mcp");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
+    let mut info = || -> Value {
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "get_info", "arguments": {} }
+        });
+        writeln!(stdin, "{request}").expect("write");
+        let mut line = String::new();
+        stdout.read_line(&mut line).expect("read");
+        let response: Value = serde_json::from_str(&line).expect("response");
+        let text = response["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text");
+        serde_json::from_str(text).expect("payload")
+    };
+
+    let before = info();
+    let old_dir = std::path::PathBuf::from(before["data_dir"].as_str().expect("data_dir"));
+    let new_dir = target.path().join("library");
+    let config = home.path().join("config");
+    std::fs::create_dir_all(&config).expect("mkdir");
+    std::fs::write(
+        config.join("config.json"),
+        json!({ "data_dir_override": new_dir }).to_string(),
+    )
+    .expect("write config");
+    std::fs::write(old_dir.join(".floret-moved"), new_dir.display().to_string())
+        .expect("write marker");
+
+    assert_eq!(info()["data_dir"], new_dir.display().to_string());
+    drop(stdin);
+    assert!(child.wait().expect("wait").success());
 }

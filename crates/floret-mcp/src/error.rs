@@ -66,6 +66,9 @@ pub struct ServiceError {
     details: Map<String, Value>,
 }
 
+/// Detail naming where a moved library went.
+const MOVED_TO: &str = "moved_to";
+
 pub type ServiceResult<T> = Result<T, ServiceError>;
 
 impl ServiceError {
@@ -103,6 +106,11 @@ impl ServiceError {
         self
     }
 
+    /// Whether the library was moved out of the folder in use.
+    pub(crate) fn is_library_moved(&self) -> bool {
+        self.details.contains_key(MOVED_TO)
+    }
+
     /// Machine-readable extras, merged into [`Self::to_json`].
     pub fn details(&self) -> &Map<String, Value> {
         &self.details
@@ -129,6 +137,19 @@ impl std::error::Error for ServiceError {}
 
 impl From<CoreError> for ServiceError {
     fn from(error: CoreError) -> Self {
+        // Not `busy`: retrying against the same folder can never succeed.
+        // [`crate::McpService`] follows the move itself where it may, so this
+        // only reaches a caller when a restart is needed.
+        if let CoreError::DataDirMoved { from, to } = &error {
+            let message = format!(
+                "the library in {} moved to {}; restart this server to use it (if it was \
+                 started with --data-dir or --home, point that flag at the new location first)",
+                from.display(),
+                to.display()
+            );
+            return Self::new(ErrorKind::Io, message)
+                .with_detail(MOVED_TO, json!(to.display().to_string()));
+        }
         let kind = match &error {
             CoreError::NoteNotFound(_) | CoreError::CategoryNotFound(_) => ErrorKind::NotFound,
             CoreError::InvalidCategory(_)
@@ -138,10 +159,10 @@ impl From<CoreError> for ServiceError {
             | CoreError::PathTraversal(_)
             | CoreError::UnsupportedImportFile(_)
             | CoreError::TooLarge { .. } => ErrorKind::InvalidInput,
-            CoreError::DataDirBusy
-            | CoreError::DataDirLocked(_)
-            | CoreError::DataDirMoved { .. } => ErrorKind::Busy,
-            CoreError::Io { .. }
+            CoreError::DataDirBusy | CoreError::DataDirLocked(_) => ErrorKind::Busy,
+            // `DataDirMoved` returned above.
+            CoreError::DataDirMoved { .. }
+            | CoreError::Io { .. }
             | CoreError::Json { .. }
             | CoreError::MissingPlatformDir(_)
             | CoreError::Trash { .. }
@@ -197,7 +218,7 @@ mod tests {
                 from: "/old".into(),
                 to: "/new".into(),
             }),
-            ErrorKind::Busy
+            ErrorKind::Io
         );
         assert_eq!(kind(CoreError::MissingPlatformDir("data")), ErrorKind::Io);
     }
@@ -232,8 +253,9 @@ mod tests {
             from: "/old".into(),
             to: "/new".into(),
         });
-        assert_eq!(moved.to_json()["error"]["code"], "busy");
-        assert_eq!(moved.to_json()["error"]["retryable"], true);
+        assert_eq!(moved.to_json()["error"]["code"], "io");
+        assert_eq!(moved.to_json()["error"]["retryable"], false);
+        assert_eq!(moved.to_json()["error"]["moved_to"], "/new");
 
         let stored = DateTime::parse_from_rfc3339("2026-02-01T10:00:00.5Z")
             .expect("time")

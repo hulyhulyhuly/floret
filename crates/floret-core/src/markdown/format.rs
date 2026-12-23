@@ -8,6 +8,8 @@
 
 use std::ops::Range;
 
+use markdown::mdast::Node;
+
 /// A toolbar formatting command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FormatAction {
@@ -31,13 +33,22 @@ pub enum FormatAction {
 ///
 /// - Inline actions wrap the selection (ignoring surrounding whitespace) or,
 ///   with an empty selection, insert an empty pair of markers around the
-///   cursor. If markers already surround the selection, inside or just
-///   outside it, they are removed instead.
+///   cursor. If one matching pair surrounds the selection, inside or just
+///   outside it, that pair is removed instead. A selection holding several
+///   runs of the same format (`**a** and **b**`) is merged into one. Each
+///   selected line is formatted separately, after its block prefix, and the
+///   format toggles off when every such line already has it.
 /// - Line actions (headings, lists, quotes) apply to every line the selection
 ///   touches, keep indentation and blockquote prefixes, and toggle off when
 ///   all non-blank lines already have the requested format.
-/// - [`FormatAction::CodeBlock`] fences the touched lines, or unfences them if
-///   they start and end with a matching fence.
+/// - [`FormatAction::CodeBlock`] fences the touched lines. It removes the
+///   fences instead if the lines are exactly the content of a fenced block, or
+///   start and end with a matching fence.
+/// - [`FormatAction::Link`] unwraps a selection that is exactly one inline
+///   link, or the link whose `url` placeholder (or empty label) is selected.
+///   Any other text is wrapped whole, even if it contains links: that nests
+///   them, but loses nothing and the next press undoes it. Text with
+///   unbalanced brackets cannot be a label and is left unchanged.
 /// - [`FormatAction::Table`] inserts an empty two-column table as its own
 ///   block after the selection, never overwriting text.
 ///
@@ -50,10 +61,10 @@ pub fn apply_format(
 ) -> (String, Range<usize>) {
     let selection = normalize_selection(text, selection);
     match action {
-        FormatAction::Bold => toggle_emphasis(text, selection, Emphasis::Bold),
-        FormatAction::Italic => toggle_emphasis(text, selection, Emphasis::Italic),
-        FormatAction::Strikethrough => toggle_wrap(text, selection, "~~"),
-        FormatAction::InlineCode => toggle_inline_code(text, selection),
+        FormatAction::Bold => toggle_inline(text, selection, Inline::Bold),
+        FormatAction::Italic => toggle_inline(text, selection, Inline::Italic),
+        FormatAction::Strikethrough => toggle_inline(text, selection, Inline::Strikethrough),
+        FormatAction::InlineCode => toggle_inline(text, selection, Inline::Code),
         FormatAction::Heading(level) => toggle_heading(text, selection, level.clamp(1, 6)),
         FormatAction::BulletList => toggle_list(text, selection, ListMarker::Bullet),
         FormatAction::OrderedList => toggle_list(text, selection, ListMarker::Ordered),
@@ -203,161 +214,400 @@ fn apply_line_edits(text: &str, edits: &[Edit], selection: Range<usize>) -> (Str
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
-enum Emphasis {
+enum Inline {
     Bold,
     Italic,
+    Strikethrough,
+    Code,
 }
 
-impl Emphasis {
-    const fn marker(self) -> &'static str {
-        match self {
-            Self::Bold => "**",
-            Self::Italic => "*",
-        }
-    }
+/// The opening and closing delimiter of one formatted run.
+type Pair = [Range<usize>; 2];
 
-    /// Whether a delimiter run of `run` characters (capped at 3) carries this
+impl Inline {
+    /// Whether a `*`/`_` run of `run` characters (capped at 3) carries this
     /// emphasis: `*x*` is italic, `**x**` bold, `***x***` both.
     const fn present_in(self, run: usize) -> bool {
         match self {
             Self::Bold => run >= 2,
             Self::Italic => run == 1 || run == 3,
+            Self::Strikethrough | Self::Code => false,
         }
     }
-}
 
-fn toggle_emphasis(text: &str, selection: Range<usize>, kind: Emphasis) -> (String, Range<usize>) {
-    let inner = trim_range(text, selection);
-    let content = &text[inner.clone()];
-    let before = &text[..inner.start];
-    let after = &text[inner.end..];
-    let need = kind.marker().len();
+    fn is_node(self, node: &Node) -> bool {
+        matches!(
+            (self, node),
+            (Self::Bold, Node::Strong(_))
+                | (Self::Italic, Node::Emphasis(_))
+                | (Self::Strikethrough, Node::Delete(_))
+                | (Self::Code, Node::InlineCode(_))
+        )
+    }
 
-    for delimiter in *b"*_" {
-        // Underscores only delimit emphasis at word boundaries
-        // (`snake_case` is not emphasis), so require that for `_`.
-        let boundary_ok = |left: &str, right: &str| {
-            delimiter == b'*'
-                || (!left.chars().next_back().is_some_and(char::is_alphanumeric)
-                    && !right.chars().next().is_some_and(char::is_alphanumeric))
+    /// The single pair delimiting `inner`, either selected with it or just
+    /// outside it. Delimiters belonging to different runs, as in
+    /// `*a* and *b*`, are not a pair.
+    fn find_pair(self, text: &str, inner: &Range<usize>) -> Option<Pair> {
+        match self {
+            Self::Bold | Self::Italic => self.emphasis_pair(text, inner),
+            Self::Strikethrough => strikethrough_pair(text, inner),
+            Self::Code => code_pair(text, inner),
+        }
+    }
+
+    fn emphasis_pair(self, text: &str, inner: &Range<usize>) -> Option<Pair> {
+        let content = &text[inner.clone()];
+        let before = &text[..inner.start];
+        let after = &text[inner.end..];
+        let need = if matches!(self, Self::Bold) { 2 } else { 1 };
+        let Range { start, end } = *inner;
+
+        for delimiter in *b"*_" {
+            // Underscores only delimit emphasis at word boundaries
+            // (`snake_case` is not emphasis), so require that for `_`.
+            let boundary_ok = |left: &str, right: &str| {
+                delimiter == b'*'
+                    || (!left.chars().next_back().is_some_and(char::is_alphanumeric)
+                        && !right.chars().next().is_some_and(char::is_alphanumeric))
+            };
+
+            // Markers selected along with the text: `[**bold**]`.
+            let lead = leading_run(content, delimiter);
+            if lead < content.len() {
+                let run = lead.min(trailing_run(content, delimiter)).min(3);
+                if self.present_in(run)
+                    && boundary_ok(before, after)
+                    && self.is_one_run(content, delimiter, run)
+                {
+                    return Some([start..start + need, end - need..end]);
+                }
+            }
+
+            // Markers just outside the selection: `**[bold]**`.
+            let run = trailing_run(before, delimiter)
+                .min(leading_run(after, delimiter))
+                .min(3);
+            if self.present_in(run)
+                && boundary_ok(&before[..before.len() - run], &after[run..])
+                && (content.is_empty()
+                    || self.is_one_run(&text[start - run..end + run], delimiter, run))
+            {
+                return Some([start - need..start, end..end + need]);
+            }
+        }
+        None
+    }
+
+    /// Whether the delimiter runs at both ends of `source` belong together.
+    fn is_one_run(self, source: &str, delimiter: u8, run: usize) -> bool {
+        // Without further delimiters inside there is nothing else to pair with.
+        // Deciding this here also covers text CommonMark would not treat as
+        // emphasis, so that whatever was wrapped can be unwrapped.
+        if !source[run..source.len() - run].contains(char::from(delimiter)) {
+            return true;
+        }
+        let Some(root) = crate::markdown::parse(source) else {
+            return false;
         };
+        let Some([Node::Paragraph(paragraph)]) = root.children().map(Vec::as_slice) else {
+            return false;
+        };
+        let [first] = paragraph.children.as_slice() else {
+            return false;
+        };
+        let mut node = first;
+        if node_range(node) != Some(0..source.len()) {
+            return false;
+        }
+        // Follow directly nested emphasis, as in `***x***`.
+        loop {
+            if self.is_node(node) {
+                return true;
+            }
+            let width = match node {
+                Node::Emphasis(_) => 1,
+                Node::Strong(_) => 2,
+                _ => return false,
+            };
+            let (Some(outer), Some([child])) =
+                (node_range(node), node.children().map(Vec::as_slice))
+            else {
+                return false;
+            };
+            if node_range(child) != Some(outer.start + width..outer.end - width) {
+                return false;
+            }
+            node = child;
+        }
+    }
 
-        // Markers selected along with the text: `[**bold**]`.
-        let lead = leading_run(content, delimiter);
-        if lead < content.len() {
-            let run = lead.min(trailing_run(content, delimiter)).min(3);
-            if kind.present_in(run) && boundary_ok(before, after) {
-                let unwrapped = &content[need..content.len() - need];
-                let new_text = splice(text, inner.clone(), unwrapped);
-                return (new_text, inner.start..inner.start + unwrapped.len());
+    /// Delimiter pairs of every run of this format in `source`, in the order
+    /// the runs open.
+    fn pairs_in(self, source: &str) -> Vec<Pair> {
+        fn walk(format: Inline, source: &str, node: &Node, out: &mut Vec<Pair>) {
+            if format.is_node(node)
+                && let Some(range) = node_range(node)
+            {
+                let slice = &source[range.clone()];
+                let width = match format {
+                    Inline::Bold => 2,
+                    Inline::Italic => 1,
+                    Inline::Strikethrough => leading_run(slice, b'~'),
+                    Inline::Code => {
+                        let fence = leading_run(slice, b'`');
+                        fence + code_padding(&slice[fence..slice.len() - fence])
+                    }
+                };
+                out.push([
+                    range.start..range.start + width,
+                    range.end - width..range.end,
+                ]);
+            }
+            for child in node.children().into_iter().flatten() {
+                walk(format, source, child, out);
             }
         }
 
-        // Markers just outside the selection: `**[bold]**`.
-        let run = trailing_run(before, delimiter)
-            .min(leading_run(after, delimiter))
-            .min(3);
-        if kind.present_in(run) && boundary_ok(&before[..before.len() - run], &after[run..]) {
-            let outer = inner.start - need..inner.end + need;
-            let new_text = splice(text, outer, content);
-            return (new_text, inner.start - need..inner.end - need);
+        let mut pairs = Vec::new();
+        if let Some(root) = crate::markdown::parse(source) {
+            walk(self, source, &root, &mut pairs);
         }
+        pairs
     }
 
-    wrap(text, inner, kind.marker(), kind.marker())
+    /// The parts of each selected line to format: after its block prefix, and
+    /// widened so that no run of this format is cut through its delimiters.
+    fn segments(self, text: &str, inner: &Range<usize>) -> Vec<Range<usize>> {
+        covered_lines(text, inner)
+            .iter()
+            .filter_map(|line| {
+                let body = line.body_start()..line.range.end;
+                let start = inner.start.max(body.start);
+                let end = inner.end.min(body.end);
+                if start >= end {
+                    return None;
+                }
+                let mut span = start - body.start..end - body.start;
+                for [open, close] in self.pairs_in(&text[body.clone()]) {
+                    let cuts = |d: &Range<usize>| span.start < d.end && d.start < span.end;
+                    let contains = span.start <= open.start && close.end <= span.end;
+                    if !contains && (cuts(&open) || cuts(&close)) {
+                        span = span.start.min(open.start)..span.end.max(close.end);
+                    }
+                }
+                let segment = trim_range(text, body.start + span.start..body.start + span.end);
+                (!segment.is_empty()).then_some(segment)
+            })
+            .collect()
+    }
+
+    /// The opening marker, content and closing marker that format `content`.
+    /// Runs of the same format inside it are dissolved into the new one.
+    fn wrapped(self, content: &str) -> [String; 3] {
+        let mut removals: Vec<Edit> = self
+            .pairs_in(content)
+            .into_iter()
+            .flatten()
+            .map(|range| Edit::new(range, ""))
+            .collect();
+        removals.sort_by_key(|edit| edit.range.start);
+        let body = apply_edits(content, &removals);
+
+        let marker = match self {
+            Self::Bold => "**",
+            Self::Italic => "*",
+            Self::Strikethrough => "~~",
+            Self::Code => {
+                // The fence must be longer than any backtick run in the code,
+                // and padded with spaces when the code itself starts or ends
+                // with a backtick.
+                let longest = body.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+                let fence = "`".repeat(longest + 1);
+                let pad = if body.starts_with('`') || body.ends_with('`') {
+                    " "
+                } else {
+                    ""
+                };
+                return [format!("{fence}{pad}"), body, format!("{pad}{fence}")];
+            }
+        };
+        [marker.to_owned(), body, marker.to_owned()]
+    }
 }
 
-/// Toggles a fixed, symmetric marker such as `~~`.
-fn toggle_wrap(text: &str, selection: Range<usize>, marker: &str) -> (String, Range<usize>) {
-    let inner = trim_range(text, selection);
-    let content = &text[inner.clone()];
+fn node_range(node: &Node) -> Option<Range<usize>> {
+    node.position()
+        .map(|position| position.start.offset..position.end.offset)
+}
 
-    if content.len() > 2 * marker.len() && content.starts_with(marker) && content.ends_with(marker)
+fn strikethrough_pair(text: &str, inner: &Range<usize>) -> Option<Pair> {
+    let content = &text[inner.clone()];
+    let Range { start, end } = *inner;
+    if content.len() > 4
+        && content.starts_with("~~")
+        && content.ends_with("~~")
+        && !content[2..content.len() - 2].contains("~~")
     {
-        let unwrapped = &content[marker.len()..content.len() - marker.len()];
-        let new_text = splice(text, inner.clone(), unwrapped);
-        return (new_text, inner.start..inner.start + unwrapped.len());
+        return Some([start..start + 2, end - 2..end]);
     }
-    if text[..inner.start].ends_with(marker) && text[inner.end..].starts_with(marker) {
-        let outer = inner.start - marker.len()..inner.end + marker.len();
-        let new_text = splice(text, outer, content);
-        return (
-            new_text,
-            inner.start - marker.len()..inner.end - marker.len(),
-        );
-    }
-    wrap(text, inner, marker, marker)
+    let outside =
+        text[..start].ends_with("~~") && text[end..].starts_with("~~") && !content.contains("~~");
+    outside.then(|| [start - 2..start, end..end + 2])
 }
 
-/// Surrounds `inner` with `open` and `close`, selecting the original text
-/// (or placing the cursor between the markers when `inner` is empty).
-fn wrap(text: &str, inner: Range<usize>, open: &str, close: &str) -> (String, Range<usize>) {
+/// A code span ends at the first backtick run as long as the one opening it,
+/// so a pair must not have such a run in between.
+fn code_pair(text: &str, inner: &Range<usize>) -> Option<Pair> {
     let content = &text[inner.clone()];
-    let new_text = splice(text, inner.clone(), &format!("{open}{content}{close}"));
-    let start = inner.start + open.len();
-    (new_text, start..start + content.len())
-}
-
-fn toggle_inline_code(text: &str, selection: Range<usize>) -> (String, Range<usize>) {
-    let inner = trim_range(text, selection);
-    let content = &text[inner.clone()];
+    let Range { start, end } = *inner;
+    let has_run = |s: &str, len: usize| s.split(|c| c != '`').any(|run| run.len() == len);
 
     // Selected with its backticks: "`code`" or "`` a`b ``".
     let lead = leading_run(content, b'`');
     if lead > 0 && lead < content.len() && lead == trailing_run(content, b'`') {
-        let mut code = &content[lead..content.len() - lead];
-        if code.len() >= 2
-            && code.starts_with(' ')
-            && code.ends_with(' ')
-            && !code.trim().is_empty()
-        {
-            code = &code[1..code.len() - 1];
+        let code = &content[lead..content.len() - lead];
+        if !has_run(code, lead) {
+            let width = lead + code_padding(code);
+            return Some([start..start + width, end - width..end]);
         }
-        let new_text = splice(text, inner.clone(), code);
-        return (new_text, inner.start..inner.start + code.len());
     }
 
-    // Cursor or selection between backticks: "`|code|`".
-    let run = trailing_run(&text[..inner.start], b'`');
-    if run > 0 && run == leading_run(&text[inner.end..], b'`') {
-        let new_text = splice(text, inner.start - run..inner.end + run, content);
-        return (new_text, inner.start - run..inner.end - run);
+    // A cursor takes back the pair it inserted even when it landed next to
+    // other backticks, making the two runs uneven.
+    if content.is_empty() {
+        let run = trailing_run(&text[..start], b'`').min(leading_run(&text[end..], b'`'));
+        return (run > 0).then(|| [start - run..start, end..end + run]);
     }
 
-    // The fence must be longer than any backtick run in the code, and padded
-    // with spaces when the code itself starts or ends with a backtick.
-    let longest_run = content.split(|c| c != '`').map(str::len).max().unwrap_or(0);
-    let fence = "`".repeat(longest_run + 1);
-    let pad = if content.starts_with('`') || content.ends_with('`') {
-        " "
-    } else {
-        ""
-    };
-    wrap(
-        text,
-        inner,
-        &format!("{fence}{pad}"),
-        &format!("{pad}{fence}"),
+    // Selection between backticks: "`|code|`", possibly padded.
+    let padded = (content.starts_with('`') || content.ends_with('`'))
+        && text[..start].ends_with(' ')
+        && text[end..].starts_with(' ');
+    let pad = usize::from(padded);
+    let run = trailing_run(&text[..start - pad], b'`');
+    let outside = run > 0 && run == leading_run(&text[end + pad..], b'`') && !has_run(content, run);
+    outside.then(|| [start - pad - run..start, end..end + pad + run])
+}
+
+/// Width of the space padding on each side of the text between code fences.
+fn code_padding(code: &str) -> usize {
+    usize::from(
+        code.len() >= 2 && code.starts_with(' ') && code.ends_with(' ') && !code.trim().is_empty(),
     )
 }
 
+fn toggle_inline(text: &str, selection: Range<usize>, format: Inline) -> (String, Range<usize>) {
+    let inner = trim_range(text, selection);
+    if let Some(pair) = format.find_pair(text, &inner) {
+        return remove_pairs(text, &[pair]);
+    }
+    let segments = if inner.is_empty() {
+        vec![inner.clone()]
+    } else {
+        format.segments(text, &inner)
+    };
+    if segments.is_empty() {
+        return (text.to_owned(), inner);
+    }
+    let pairs: Vec<Option<Pair>> = segments
+        .iter()
+        .map(|segment| format.find_pair(text, segment))
+        .collect();
+    if let Some(all) = pairs.iter().cloned().collect::<Option<Vec<Pair>>>() {
+        return remove_pairs(text, &all);
+    }
+
+    let single = segments.len() == 1;
+    let mut edits = Vec::new();
+    let mut selected = 0..0;
+    let (mut removed, mut added) = (0, 0);
+    for (index, (segment, pair)) in segments.into_iter().zip(pairs).enumerate() {
+        // Extent of the formatted run in the old text, and of its replacement.
+        let (outer, new_len) = match pair {
+            Some([open, close]) => {
+                let outer = open.start..close.end;
+                let len = outer.len();
+                (outer, len)
+            }
+            None => {
+                let [open, body, close] = format.wrapped(&text[segment.clone()]);
+                let insert = format!("{open}{body}{close}");
+                let len = insert.len();
+                if single {
+                    let start = segment.start + open.len();
+                    selected = start..start + body.len();
+                }
+                edits.push(Edit::new(segment.clone(), insert));
+                (segment, len)
+            }
+        };
+        // With several lines the markers stay selected, so that the next press
+        // sees every one of them as wrapped.
+        if !single {
+            let start = outer.start + added - removed;
+            if index == 0 {
+                selected.start = start;
+            }
+            selected.end = start + new_len;
+        }
+        removed += outer.len();
+        added += new_len;
+    }
+    (apply_edits(text, &edits), selected)
+}
+
+/// Deletes the delimiters of `pairs`, selecting everything from the first
+/// formatted content to the last.
+fn remove_pairs(text: &str, pairs: &[Pair]) -> (String, Range<usize>) {
+    let edits: Vec<Edit> = pairs
+        .iter()
+        .flatten()
+        .map(|range| Edit::new(range.clone(), ""))
+        .collect();
+    let start = pairs.first().map_or(0, |[open, _]| open.start);
+    let end = pairs
+        .last()
+        .map_or(start, |[_, close]| map_offset(&edits, close.start));
+    (apply_edits(text, &edits), start..end)
+}
+
+const URL_PLACEHOLDER: &str = "url";
+
 fn toggle_link(text: &str, selection: Range<usize>) -> (String, Range<usize>) {
-    const URL_PLACEHOLDER: &str = "url";
     let inner = trim_range(text, selection);
     let content = &text[inner.clone()];
 
     if content.is_empty() {
-        let new_text = splice(text, inner.clone(), &format!("[]({URL_PLACEHOLDER})"));
-        return (new_text, inner.start + 1..inner.start + 1);
+        return toggle_link_at_cursor(text, inner.start);
     }
-    if let Some(label) = link_label(content) {
+    if let Some(link) = InlineLink::parse(content)
+        && link.len == content.len()
+    {
+        let label = &content[link.label];
         let new_text = splice(text, inner.clone(), label);
         return (new_text, inner.start..inner.start + label.len());
+    }
+    if text[..inner.start].ends_with("](") && text[inner.end..].starts_with(')') {
+        // The destination of an existing link: never wrap it in another one.
+        if content == URL_PLACEHOLDER
+            && let Some((start, link)) = link_with_destination(text, &inner)
+        {
+            let label = &text[start + link.label.start..start + link.label.end];
+            let new_text = splice(text, start..start + link.len, label);
+            return (new_text, start..start + label.len());
+        }
+        if looks_like_url(content) {
+            return (text.to_owned(), inner);
+        }
     }
     if looks_like_url(content) {
         // The selection is the destination; place the cursor in the label.
         let new_text = splice(text, inner.clone(), &format!("[]({content})"));
         return (new_text, inner.start + 1..inner.start + 1);
+    }
+    if !has_balanced_brackets(content) {
+        return (text.to_owned(), inner);
     }
     let new_text = splice(
         text,
@@ -368,13 +618,129 @@ fn toggle_link(text: &str, selection: Range<usize>) -> (String, Range<usize>) {
     (new_text, url_start..url_start + URL_PLACEHOLDER.len())
 }
 
-/// The label of a single inline link `[label](destination)`; `None` for
-/// anything else, including several links in a row.
-fn link_label(content: &str) -> Option<&str> {
-    let body = content.strip_prefix('[')?.strip_suffix(')')?;
-    let (label, destination) = body.split_once("](")?;
-    let single = !label.contains(['[', ']']) && !destination.contains("](");
-    single.then_some(label)
+/// Inserts an empty link, or takes back the one whose empty label holds the
+/// cursor.
+fn toggle_link_at_cursor(text: &str, cursor: usize) -> (String, Range<usize>) {
+    if text[..cursor].ends_with('[')
+        && let start = cursor - 1
+        && let Some(link) = InlineLink::parse(&text[start..])
+        && link.label.is_empty()
+    {
+        let destination = &text[start + link.destination.start..start + link.destination.end];
+        let keep = if destination == URL_PLACEHOLDER {
+            Some("")
+        } else {
+            // A title would be lost, so only the exact `[](url)` shape.
+            (looks_like_url(destination) && link.len == destination.len() + 4)
+                .then_some(destination)
+        };
+        if let Some(keep) = keep {
+            let new_text = splice(text, start..start + link.len, keep);
+            return (new_text, start..start + keep.len());
+        }
+    }
+    let new_text = splice(text, cursor..cursor, &format!("[]({URL_PLACEHOLDER})"));
+    (new_text, cursor + 1..cursor + 1)
+}
+
+/// The link whose destination is exactly `destination`, with its start.
+fn link_with_destination(text: &str, destination: &Range<usize>) -> Option<(usize, InlineLink)> {
+    text[..destination.start]
+        .rmatch_indices('[')
+        .find_map(|(start, _)| {
+            let link = InlineLink::parse(&text[start..])?;
+            let found = start + link.destination.start..start + link.destination.end;
+            (found == *destination && start + link.len == destination.end + 1)
+                .then_some((start, link))
+        })
+}
+
+/// An inline link `[label](destination "title")`; offsets are relative to its
+/// opening bracket.
+struct InlineLink {
+    label: Range<usize>,
+    destination: Range<usize>,
+    len: usize,
+}
+
+impl InlineLink {
+    /// Parses the link at the start of `source`. Only ASCII bytes are matched,
+    /// so every resulting offset is a char boundary.
+    fn parse(source: &str) -> Option<Self> {
+        let bytes = source.as_bytes();
+        let skip_space = |mut i: usize| {
+            while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+                i += 1;
+            }
+            i
+        };
+        // The first unescaped `close` at or after `i` that is not matched by
+        // an `open` or, with `stop_at_space`, the first whitespace.
+        let find = |mut i: usize, open: Option<u8>, close: u8, stop_at_space: bool| {
+            let mut depth = 0_usize;
+            while let Some(&byte) = bytes.get(i) {
+                if byte == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if (stop_at_space && byte.is_ascii_whitespace()) || (byte == close && depth == 0) {
+                    return Some(i);
+                }
+                if Some(byte) == open {
+                    depth += 1;
+                } else if byte == close {
+                    depth -= 1;
+                }
+                i += 1;
+            }
+            None
+        };
+
+        if bytes.first() != Some(&b'[') {
+            return None;
+        }
+        let label_end = find(1, Some(b'['), b']', false)?;
+        if bytes.get(label_end + 1) != Some(&b'(') {
+            return None;
+        }
+        let start = skip_space(label_end + 2);
+        let end = if bytes.get(start) == Some(&b'<') {
+            find(start + 1, None, b'>', false)? + 1
+        } else {
+            find(start, Some(b'('), b')', true)?
+        };
+        let mut i = skip_space(end);
+        if i > end
+            && let Some(&quote @ (b'"' | b'\'' | b'(')) = bytes.get(i)
+        {
+            let close = if quote == b'(' { b')' } else { quote };
+            i = skip_space(find(i + 1, None, close, false)? + 1);
+        }
+        (bytes.get(i) == Some(&b')')).then_some(Self {
+            label: 1..label_end,
+            destination: start..end,
+            len: i + 1,
+        })
+    }
+}
+
+/// Whether `text` can be a link label without its brackets ending it early.
+fn has_balanced_brackets(text: &str) -> bool {
+    let mut depth = 0_usize;
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            // A trailing backslash would escape the closing bracket.
+            '\\' if chars.next().is_none() => return false,
+            '[' => depth += 1,
+            ']' => match depth.checked_sub(1) {
+                Some(outer) => depth = outer,
+                None => return false,
+            },
+            _ => {}
+        }
+    }
+    depth == 0
 }
 
 fn looks_like_url(text: &str) -> bool {
@@ -404,7 +770,11 @@ struct LineInfo {
     range: Range<usize>,
     /// Length of leading whitespace and blockquote markers.
     head: usize,
-    quoted: bool,
+    /// Number of blockquote markers.
+    depth: usize,
+    /// Where the indentation starts: after the blockquote markers and the one
+    /// space that belongs to the last of them.
+    indent: usize,
     list: Option<(ListMarker, usize)>,
     /// Heading level and marker length, after any list marker.
     heading: Option<(u8, usize)>,
@@ -416,14 +786,16 @@ impl LineInfo {
         let line = &text[range.clone()];
         let bytes = line.as_bytes();
         let mut head = 0;
-        let mut quoted = false;
+        let mut depth = 0;
+        let mut indent = 0;
         loop {
             while matches!(bytes.get(head), Some(b' ' | b'\t')) {
                 head += 1;
             }
             if bytes.get(head) == Some(&b'>') {
-                quoted = true;
+                depth += 1;
                 head += 1;
+                indent = head + usize::from(bytes.get(head) == Some(&b' '));
             } else {
                 break;
             }
@@ -434,10 +806,38 @@ impl LineInfo {
         Self {
             range,
             head,
-            quoted,
+            depth,
+            indent,
             list,
             heading,
             blank: line.trim().is_empty(),
+        }
+    }
+
+    fn quoted(&self) -> bool {
+        self.depth > 0
+    }
+
+    /// Where the text starts, after every block prefix.
+    fn body_start(&self) -> usize {
+        self.list_range().end + self.heading.map_or(0, |(_, len)| len)
+    }
+
+    /// Absolute range of the indentation before the list marker or text.
+    fn indent_range(&self) -> Range<usize> {
+        self.range.start + self.indent.min(self.head)..self.range.start + self.head
+    }
+
+    /// Columns from the marker to the content that nested lines align with.
+    /// A plain line counts like a bullet, so that toggling a list off and on
+    /// again keeps its nesting.
+    fn content_width(&self, text: &str) -> usize {
+        if self.list.is_none() {
+            return 2;
+        }
+        match leading_digits(&text.as_bytes()[self.list_range()]) {
+            0 => 2,
+            digits => digits + 2,
         }
     }
 
@@ -565,34 +965,138 @@ fn toggle_list(text: &str, selection: Range<usize>, kind: ListMarker) -> (String
     let targets = target_lines(&lines);
     let remove = targets.iter().all(|line| line.list_kind() == Some(kind));
 
+    let mut nesting = Nesting::default();
     let mut edits = Vec::new();
-    for (index, line) in targets.iter().enumerate() {
-        let range = line.list_range();
+    for line in &targets {
+        let number = nesting.enter(text, line, &mut edits);
         let marker = if remove {
-            String::new()
+            Some(String::new())
         } else {
             match kind {
-                ListMarker::Bullet => "- ".to_owned(),
-                ListMarker::Ordered => format!("{}. ", index + 1),
+                ListMarker::Bullet => Some("- ".to_owned()),
+                ListMarker::Ordered => Some(format!("{number}. ")),
                 // Existing tasks keep their checked state.
-                ListMarker::Task if line.list_kind() == Some(ListMarker::Task) => continue,
-                ListMarker::Task => "- [ ] ".to_owned(),
+                ListMarker::Task if line.list_kind() == Some(ListMarker::Task) => None,
+                ListMarker::Task => Some("- [ ] ".to_owned()),
             }
         };
-        edits.push(Edit::new(range, marker));
+        // A task box is content, so tasks nest like bullets.
+        let width = match &marker {
+            Some(marker) if kind == ListMarker::Ordered && !remove => marker.len(),
+            None => line.content_width(text),
+            Some(_) => 2,
+        };
+        nesting.push(text, line, width);
+        if let Some(marker) = marker {
+            edits.push(Edit::new(line.list_range(), marker));
+        }
+    }
+
+    // Lines nested under the last items but not selected move with them.
+    if let Some(last) = lines.last() {
+        for line in covered_lines(text, &(last.range.end..text.len()))
+            .iter()
+            .skip(1)
+            .filter(|line| !line.blank)
+        {
+            // Indented text under a plain line may be code; leave it.
+            let nested = nesting
+                .parent(text, line)
+                .is_some_and(|parent| parent.is_list || line.list.is_some());
+            if !nested {
+                break;
+            }
+            nesting.enter(text, line, &mut edits);
+            nesting.push(text, line, line.content_width(text));
+        }
     }
     apply_line_edits(text, &edits, selection)
+}
+
+/// An enclosing item while rewriting a list.
+struct Level {
+    depth: usize,
+    is_list: bool,
+    /// Column of the item's content before and after the rewrite.
+    old_column: usize,
+    new_column: usize,
+    children: usize,
+}
+
+/// The items enclosing the current line.
+#[derive(Default)]
+struct Nesting {
+    levels: Vec<Level>,
+    top_items: usize,
+}
+
+impl Nesting {
+    /// Closes the items `line` is not nested in and returns its parent.
+    fn parent(&mut self, text: &str, line: &LineInfo) -> Option<&mut Level> {
+        let indent = columns(&text[line.indent_range()]);
+        while self
+            .levels
+            .last()
+            .is_some_and(|level| level.depth != line.depth || indent < level.old_column)
+        {
+            self.levels.pop();
+        }
+        self.levels.last_mut()
+    }
+
+    /// Re-indents `line` to follow its parent's content column and returns its
+    /// number among its siblings.
+    fn enter(&mut self, text: &str, line: &LineInfo, edits: &mut Vec<Edit>) -> usize {
+        let indent = columns(&text[line.indent_range()]);
+        let Some(parent) = self.parent(text, line) else {
+            self.top_items += 1;
+            return self.top_items;
+        };
+        parent.children += 1;
+        let new_indent = parent.new_column + indent - parent.old_column;
+        if new_indent != indent {
+            edits.push(Edit::new(line.indent_range(), " ".repeat(new_indent)));
+        }
+        parent.children
+    }
+
+    /// Opens the level of `line`, whose content will be `width` columns after
+    /// its new indentation.
+    fn push(&mut self, text: &str, line: &LineInfo, width: usize) {
+        let indent = columns(&text[line.indent_range()]);
+        let new_indent = self.levels.last().map_or(indent, |parent| {
+            parent.new_column + indent - parent.old_column
+        });
+        self.levels.push(Level {
+            depth: line.depth,
+            is_list: line.list.is_some(),
+            old_column: indent + line.content_width(text),
+            new_column: new_indent + width,
+            children: 0,
+        });
+    }
+}
+
+/// Width of indentation, with tab stops every four columns as in CommonMark.
+fn columns(indentation: &str) -> usize {
+    indentation.chars().fold(0, |column, c| {
+        if c == '\t' {
+            column + 4 - column % 4
+        } else {
+            column + 1
+        }
+    })
 }
 
 fn toggle_blockquote(text: &str, selection: Range<usize>) -> (String, Range<usize>) {
     let lines = covered_lines(text, &selection);
     let targets = target_lines(&lines);
-    let remove = targets.iter().all(|line| line.quoted);
+    let remove = targets.iter().all(|line| line.quoted());
 
     let edits: Vec<Edit> = if remove {
         lines
             .iter()
-            .filter(|line| line.quoted)
+            .filter(|line| line.quoted())
             .map(|line| {
                 let line_text = &text[line.range.clone()];
                 let marker = line.range.start + line_text.find('>').unwrap_or(0);
@@ -621,6 +1125,14 @@ fn toggle_code_block(text: &str, selection: Range<usize>) -> (String, Range<usiz
         return (text.to_owned(), selection);
     };
 
+    if let Some(block) = enclosing_fences(text, first, last) {
+        let content = first.range.start..last.range.end;
+        let new_text = splice(text, block.clone(), &text[content.clone()]);
+        let moved =
+            |pos: usize| pos.clamp(content.start, content.end) - content.start + block.start;
+        return (new_text, moved(selection.start)..moved(selection.end));
+    }
+
     if lines.len() >= 2
         && let Some((fence_char, fence_len)) = opening_fence(&text[first.range.clone()])
         && is_closing_fence(&text[last.range.clone()], fence_char, fence_len)
@@ -642,7 +1154,7 @@ fn toggle_code_block(text: &str, selection: Range<usize>) -> (String, Range<usiz
 
     // Fences inside a blockquote need the same `>` prefix to stay inside it.
     let first_text = &text[first.range.clone()];
-    let prefix = if first.quoted {
+    let prefix = if first.quoted() {
         let quote_end = first_text[..first.head].rfind('>').map_or(0, |i| i + 1);
         format!("{} ", &first_text[..quote_end])
     } else {
@@ -671,6 +1183,50 @@ fn toggle_code_block(text: &str, selection: Range<usize>) -> (String, Range<usiz
         first.range.start + open.len()..last.range.end + open.len()
     };
     (new_text, new_selection)
+}
+
+/// The extent of the fenced block whose content is exactly the lines `first`
+/// to `last`: from the start of its opening fence line to the end of its
+/// closing one.
+fn enclosing_fences(text: &str, first: &LineInfo, last: &LineInfo) -> Option<Range<usize>> {
+    fn code_ranges(node: &Node, out: &mut Vec<Range<usize>>) {
+        if matches!(node, Node::Code(_)) {
+            out.extend(node_range(node));
+        }
+        for child in node.children().into_iter().flatten() {
+            code_ranges(child, out);
+        }
+    }
+
+    let above_end = first.range.start.checked_sub(1)?;
+    let above_start = text[..above_end].rfind('\n').map_or(0, |i| i + 1);
+    let above = text[above_start..above_end].trim_end_matches('\r');
+    let (fence_char, fence_len) = opening_fence(above)?;
+
+    let below_start = last.range.end + break_len_after(text, last.range.end);
+    if below_start == last.range.end {
+        return None;
+    }
+    let below_end = text[below_start..]
+        .find('\n')
+        .map_or(text.len(), |i| below_start + i);
+    let below = text[below_start..below_end].trim_end_matches('\r');
+    if !is_closing_fence(below, fence_char, fence_len) {
+        return None;
+    }
+
+    // The parser tells an opening fence from the closing fence of the block
+    // before, which the two neighbouring lines alone cannot.
+    let mut blocks = Vec::new();
+    code_ranges(&crate::markdown::parse(text)?, &mut blocks);
+    blocks
+        .iter()
+        .any(|block| {
+            (above_start..above_end).contains(&block.start)
+                && block.end > below_start
+                && block.end <= below_end
+        })
+        .then_some(above_start..below_start + below.len())
 }
 
 fn opening_fence(line: &str) -> Option<(u8, usize)> {
@@ -1126,6 +1682,223 @@ mod tests {
                             "{action:?} {text:?}"
                         );
                         assert!(out.is_char_boundary(sel.start) && out.is_char_boundary(sel.end));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Applies `action` twice, feeding the returned selection back in.
+    fn twice(marked: &str, action: FormatAction) -> (String, String) {
+        let (text, selection) = unmark(marked);
+        let (once, sel) = apply_format(&text, selection, action);
+        let (again, again_sel) = apply_format(&once, sel.clone(), action);
+        (mark(&once, sel), mark(&again, again_sel))
+    }
+
+    #[test]
+    fn link_keeps_text_after_the_destination() {
+        for text in [
+            "[see](https://x) (archived)",
+            "[a](b) (c \"d\")",
+            "[a](b\\) (c)",
+            "[a](<b)> ) c)",
+        ] {
+            let (out, sel) = apply_format(text, 0..text.len(), FormatAction::Link);
+            assert_eq!(out, format!("[{text}](url)"));
+            let (back, _) = apply_format(&out, sel, FormatAction::Link);
+            assert_eq!(back, text);
+        }
+    }
+
+    #[test]
+    fn link_unwraps_destinations_with_parens_brackets_and_titles() {
+        for link in [
+            "[a](https://x/y_(z))",
+            "[a](x\\)y)",
+            "[a](<x ) y>)",
+            "[a](x \"t)\")",
+            "[a](x (title))",
+        ] {
+            let (out, sel) = apply_format(link, 0..link.len(), FormatAction::Link);
+            assert_eq!((out.as_str(), sel), ("a", 0..1), "{link}");
+        }
+        let text = "a]b";
+        assert_eq!(apply_format(text, 0..3, FormatAction::Link).0, text);
+    }
+
+    #[test]
+    fn link_twice_restores_the_text() {
+        let (once, again) = twice("see [docs] now", FormatAction::Link);
+        assert_eq!(once, "see [docs]([url]) now");
+        assert_eq!(again, "see [docs] now");
+        assert_eq!(twice("see |", FormatAction::Link).1, "see |");
+        assert_eq!(
+            twice("go [https://x.y] now", FormatAction::Link).1,
+            "go [https://x.y] now"
+        );
+        // A real destination is neither wrapped again nor thrown away.
+        let text = "[docs](https://x.y)";
+        assert_eq!(apply_format(text, 7..18, FormatAction::Link).0, text);
+    }
+
+    #[test]
+    fn adjacent_runs_are_merged_not_torn_apart() {
+        let cases = [
+            ("[**a** and **b**]", FormatAction::Bold, "**[a and b]**"),
+            // A selection cutting through delimiters widens to whole runs.
+            ("**[a** and **b]**", FormatAction::Bold, "**[a and b]**"),
+            ("[*a* and *b*]", FormatAction::Italic, "*[a and b]*"),
+            (
+                "[~~a~~ and ~~b~~]",
+                FormatAction::Strikethrough,
+                "~~[a and b]~~",
+            ),
+            ("[`a` and `b`]", FormatAction::InlineCode, "`[a and b]`"),
+            ("`[a` and `b]`", FormatAction::InlineCode, "`[a and b]`"),
+            (
+                "[* item with *emph*]",
+                FormatAction::Italic,
+                "* *[item with emph]*",
+            ),
+        ];
+        for (input, action, expected) in cases {
+            assert_eq!(run(input, action), expected, "{input}");
+        }
+        assert_eq!(
+            twice("[*a* and *b*]", FormatAction::Bold),
+            ("**[*a* and *b*]**".to_owned(), "[*a* and *b*]".to_owned())
+        );
+        assert_eq!(run("[**a *b* c**]", FormatAction::Bold), "[a *b* c]");
+        assert_eq!(run("[*a **b** c*]", FormatAction::Italic), "[a **b** c]");
+    }
+
+    #[test]
+    fn multi_line_inline_formats_keep_block_prefixes() {
+        let (once, again) = twice(
+            "[- one\n  - [ ] two\n\n> ## three\n1. four]",
+            FormatAction::Bold,
+        );
+        assert_eq!(
+            once,
+            "- [**one**\n  - [ ] **two**\n\n> ## **three**\n1. **four**]"
+        );
+        assert_eq!(again, "- [one\n  - [ ] two\n\n> ## three\n1. four]");
+
+        for action in [
+            FormatAction::Bold,
+            FormatAction::Italic,
+            FormatAction::Strikethrough,
+            FormatAction::InlineCode,
+        ] {
+            let (once, again) = twice("- o[ne\r\n- tw]o", action);
+            assert!(once.contains("\r\n- "), "{once:?}");
+            assert_eq!(again, "- o[ne\r\n- tw]o", "{action:?}");
+        }
+        // Partly formatted lines are completed, not doubled.
+        assert_eq!(run("[**a**\nb]", FormatAction::Bold), "[**a**\n**b**]");
+    }
+
+    #[test]
+    fn code_block_twice_restores_the_text() {
+        for input in [
+            "[let a]",
+            "let| a",
+            "|",
+            "a\n|\nb",
+            "x\n[```\ny\n```\nz]\nw",
+            "[```\na\n```\nb\n```\nc\n```\nd]",
+            "a\r\n[b\r\nc]\r\nd",
+            "> [a\n> b]",
+        ] {
+            // Only the text: a quoted block comes back with its prefixes
+            // selected.
+            let (once, again) = twice(input, FormatAction::CodeBlock);
+            assert_eq!(unmark(&again).0, unmark(input).0, "{once:?}");
+        }
+    }
+
+    #[test]
+    fn code_block_between_two_blocks_is_not_enclosed() {
+        assert_eq!(
+            run("```\na\n```\nmid|dle\n```\nb\n```", FormatAction::CodeBlock),
+            "```\na\n```\n```\nmid|dle\n```\n```\nb\n```"
+        );
+    }
+
+    #[test]
+    fn list_conversion_keeps_nesting() {
+        let text = "- a\n  - b\n    - c\n  - d\n- e";
+        let (ordered, _) = apply_format(text, 0..text.len(), FormatAction::OrderedList);
+        assert_eq!(ordered, "1. a\n   1. b\n      1. c\n   2. d\n2. e");
+        let (bullets, _) = apply_format(&ordered, 0..ordered.len(), FormatAction::BulletList);
+        assert_eq!(bullets, text);
+        let (plain, _) = apply_format(&ordered, 0..ordered.len(), FormatAction::OrderedList);
+        assert_eq!(plain, "a\n  b\n    c\n  d\ne");
+
+        assert_eq!(
+            run("> [- a\n>   - b]", FormatAction::OrderedList),
+            "> 1. [a\n>    1. b]"
+        );
+        // Children that are not selected move with their parent.
+        assert_eq!(
+            run("- a|\n  - b\n  more\n\nafter", FormatAction::OrderedList),
+            "1. a|\n   - b\n   more\n\nafter"
+        );
+    }
+
+    #[test]
+    fn toggles_restore_tricky_inputs() {
+        const ACTIONS: [FormatAction; 12] = [
+            FormatAction::Bold,
+            FormatAction::Italic,
+            FormatAction::Strikethrough,
+            FormatAction::InlineCode,
+            FormatAction::Heading(2),
+            FormatAction::BulletList,
+            FormatAction::OrderedList,
+            FormatAction::TaskList,
+            FormatAction::Blockquote,
+            FormatAction::CodeBlock,
+            FormatAction::Link,
+            FormatAction::Table,
+        ];
+        let texts = [
+            "",
+            "plain",
+            "中文 かな 한국어",
+            "🌸 花 🌸",
+            "a\r\nb",
+            "one\n\ntwo",
+            "   ",
+            "\n",
+            "\r\n",
+            "  padded  ",
+            "- one\n  - two",
+            "> quote",
+            "## title",
+            "`tick",
+            "```",
+        ];
+        // Not promised: `Table` only inserts, and a list action converts a
+        // line that already has another kind of marker instead of restoring
+        // it.
+        let converts = |text: &str, action: FormatAction| {
+            action == FormatAction::Table
+                || (text.starts_with("- ")
+                    && matches!(action, FormatAction::OrderedList | FormatAction::TaskList))
+        };
+
+        for text in texts {
+            for selection in [0..text.len(), 0..0, text.len()..text.len()] {
+                for action in ACTIONS {
+                    let context = format!("{action:?} {text:?} {selection:?}");
+                    let (once, sel) = apply_format(text, selection.clone(), action);
+                    assert!(once.get(sel.clone()).is_some(), "{context}");
+                    let (back, back_sel) = apply_format(&once, sel, action);
+                    assert!(back.get(back_sel).is_some(), "{context}");
+                    if !converts(text, action) {
+                        assert_eq!(back, text, "{context}: {once:?}");
                     }
                 }
             }

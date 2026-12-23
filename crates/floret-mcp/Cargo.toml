@@ -12,7 +12,8 @@ publish.workspace = true
 name = "floret-mcp"
 path = "src/main.rs"
 
-# Deliberately small: no async runtime and no GPUI.
+# Deliberately small: no GPUI and no async runtime of its own (on Linux,
+# `floret-platform` still compiles a D-Bus stack with an async executor).
 # The stdio transport is synchronous line-delimited JSON-RPC; `floret-platform`
 # supplies non-electing single-instance IPC notifications for the standalone
 # binary, while library callers can inject any `NoteNotifier`.
@@ -22,7 +23,6 @@ floret-platform.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
-thiserror.workspace = true
 tracing.workspace = true
 # Only the binary installs a subscriber (stderr, never stdout); the library
 # just emits events, like floret-core does.

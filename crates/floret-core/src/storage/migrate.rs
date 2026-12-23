@@ -1,11 +1,12 @@
 //! Copying a data directory to a new location.
 
+use std::fs::File;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use super::{
     CATEGORIES_FILE_NAME, IMAGES_DIR_NAME, META_DIR_NAME, MOVED_MARKER_FILE_NAME, NOTES_DIR_NAME,
-    SEEDED_MARKER_FILE_NAME, is_temp_file_name,
+    SEEDED_MARKER_FILE_NAME, is_temp_file_name, sync_dir,
 };
 use crate::error::{CoreError, Result};
 
@@ -18,7 +19,9 @@ const DATA_FILES: [&str; 2] = [CATEGORIES_FILE_NAME, SEEDED_MARKER_FILE_NAME];
 
 /// Copies Floret's data (`notes/`, `meta/`, `images/`, `categories.json` and
 /// the first-run marker) from `from` to `to`, verifying every copied file
-/// byte for byte.
+/// byte for byte and flushing it to disk: the caller switches to `to` and
+/// marks `from` as moved right after this returns, so by then the copy has
+/// to survive a power loss.
 ///
 /// Refuses to migrate into `from` itself or a directory inside it, and into
 /// a directory that already holds Floret data, so nothing is ever
@@ -167,6 +170,7 @@ fn copy_data(source: &Path, target: &Path, log: &mut CopyLog) -> Result<()> {
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(CoreError::io(&stale_moved, e)),
     }
+    log.sync_dirs(target);
     Ok(())
 }
 
@@ -195,19 +199,27 @@ impl CopyLog {
     }
 
     /// Copies a file, keeps its modification time (synthesized metadata of
-    /// notes without a sidecar is derived from it) and verifies the bytes.
+    /// notes without a sidecar is derived from it) and permissions, flushes
+    /// it to disk and verifies the bytes.
     fn copy_file(&mut self, from: &Path, to: &Path) -> Result<()> {
-        std::fs::copy(from, to).map_err(|e| CoreError::io(to, e))?;
+        let mut source = File::open(from).map_err(|e| CoreError::io(from, e))?;
+        // `create_new`: never overwrite anything, even a file that appeared
+        // after the target was checked. Logged before the first byte, so a
+        // copy cut short (disk full) is rolled back too.
+        let mut copy = File::create_new(to).map_err(|e| CoreError::io(to, e))?;
         self.files.push(to.to_owned());
+        std::io::copy(&mut source, &mut copy).map_err(|e| CoreError::io(to, e))?;
 
-        if let Ok(modified) = std::fs::metadata(from).and_then(|m| m.modified())
-            && let Err(error) = std::fs::File::options()
-                .write(true)
-                .open(to)
-                .and_then(|file| file.set_modified(modified))
-        {
-            tracing::debug!(path = %to.display(), %error, "could not preserve modification time");
+        if let Ok(metadata) = source.metadata() {
+            if let Err(error) = metadata.modified().and_then(|time| copy.set_modified(time)) {
+                tracing::debug!(path = %to.display(), %error, "could not preserve modification time");
+            }
+            if let Err(error) = copy.set_permissions(metadata.permissions()) {
+                tracing::debug!(path = %to.display(), %error, "could not preserve permissions");
+            }
         }
+        copy.sync_all().map_err(|e| CoreError::io(to, e))?;
+        drop(copy);
 
         let original = std::fs::read(from).map_err(|e| CoreError::io(from, e))?;
         let copy = std::fs::read(to).map_err(|e| CoreError::io(to, e))?;
@@ -220,9 +232,24 @@ impl CopyLog {
         Ok(())
     }
 
+    /// Makes the new directory entries durable (Unix; see [`sync_dir`]).
+    fn sync_dirs(&self, target: &Path) {
+        for name in DATA_DIRS {
+            let dir = target.join(name);
+            if dir.is_dir() {
+                sync_dir(&dir);
+            }
+        }
+        sync_dir(target);
+        // The entry of each created directory lives in its parent.
+        for parent in self.dirs.iter().filter_map(|dir| dir.parent()) {
+            sync_dir(parent);
+        }
+    }
+
     fn rollback(&self) {
         for file in self.files.iter().rev() {
-            if let Err(error) = std::fs::remove_file(file) {
+            if let Err(error) = remove_even_if_read_only(file) {
                 tracing::warn!(path = %file.display(), %error, "rollback could not remove copied file");
             }
         }
@@ -231,6 +258,22 @@ impl CopyLog {
             let _ = std::fs::remove_dir(dir);
         }
     }
+}
+
+/// Removes a copied file. Copies keep the read-only attribute of their
+/// source, and Windows refuses to delete a file that has it.
+fn remove_even_if_read_only(path: &Path) -> std::io::Result<()> {
+    std::fs::remove_file(path).or_else(|error| {
+        if error.kind() != ErrorKind::PermissionDenied {
+            return Err(error);
+        }
+        let mut permissions = std::fs::metadata(path)?.permissions();
+        // Deleted right away, so who else may write it does not matter.
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(path, permissions)?;
+        std::fs::remove_file(path)
+    })
 }
 
 #[cfg(test)]
@@ -407,6 +450,51 @@ mod tests {
         assert!(existing.join("keep.txt").exists());
         assert!(!existing.join("a.txt").exists());
         assert!(src.exists());
+    }
+
+    #[test]
+    fn read_only_files_are_copied_and_rolled_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("a.md");
+        std::fs::write(&src, "locked").expect("write");
+        let mut permissions = std::fs::metadata(&src).expect("metadata").permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&src, permissions).expect("read-only");
+
+        let target = dir.path().join("target");
+        let mut log = CopyLog::default();
+        log.create_dir_all(&target).expect("mkdir");
+        let copy = target.join("a.md");
+        log.copy_file(&src, &copy).expect("copy");
+        assert_eq!(std::fs::read(&copy).expect("read"), b"locked");
+        assert!(
+            std::fs::metadata(&copy)
+                .expect("metadata")
+                .permissions()
+                .readonly()
+        );
+
+        log.rollback();
+        assert!(!target.exists(), "nothing is left to block a retry");
+        // Lets the temp folder be cleaned up on Windows.
+        remove_even_if_read_only(&src).expect("clean up");
+    }
+
+    #[test]
+    fn a_failed_copy_leaves_nothing_behind_and_never_overwrites() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let existing = dir.path().join("existing.md");
+        std::fs::write(&existing, "keep").expect("write");
+        let src = dir.path().join("a.md");
+        std::fs::write(&src, "new").expect("write");
+
+        let mut log = CopyLog::default();
+        assert!(log.copy_file(&src, &existing).is_err());
+        let absent = dir.path().join("absent");
+        assert!(log.copy_file(&absent, &dir.path().join("b.md")).is_err());
+        log.rollback();
+        assert_eq!(std::fs::read(&existing).expect("read"), b"keep");
+        assert!(!dir.path().join("b.md").exists());
     }
 
     #[test]

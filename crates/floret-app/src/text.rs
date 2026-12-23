@@ -77,6 +77,8 @@ app_text_catalog! {
     MigratingData => "Moving notes to {path}… Changes are saved when the move is done.", "正在將筆記移至 {path}…完成後才會儲存變更。", "正在将笔记移至 {path}…完成后才会保存更改。";
     OpenDataFolderFailed => "Couldn't open the data folder: {error}", "無法開啟資料目錄：{error}", "无法打开数据文件夹：{error}";
     ConfigRecovered => "Settings were damaged and have been reset. The old file was kept as {path}", "設定檔已損毀並重設為預設值。舊檔案保留為 {path}", "设置文件已损坏并已重置为默认值。旧文件保留为 {path}";
+    ConfigPartlyIgnored => "Some settings were invalid and use their defaults: {fields}. The original file was kept as {path}", "部分設定無效，已改用預設值：{fields}。原始檔案保留為 {path}", "部分设置无效，已改用默认值：{fields}。原始文件保留为 {path}";
+    ConfigPartlyIgnoredNoBackup => "Some settings were invalid and use their defaults: {fields}. The original file could not be backed up.", "部分設定無效，已改用預設值：{fields}。無法備份原始檔案。", "部分设置无效，已改用默认值：{fields}。无法备份原始文件。";
     ConfigUnreadable => "Couldn't read settings; using defaults: {error}", "無法讀取設定，改用預設值：{error}", "无法读取设置，改用默认值：{error}";
     CleanImagesFailed => "Couldn't clean images: {error}", "無法清除圖片：{error}", "无法清理图片：{error}";
 

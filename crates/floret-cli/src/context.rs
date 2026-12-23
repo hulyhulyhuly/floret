@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use floret_core::config::AppConfig;
 use floret_core::model::{Note, NoteColor, NoteId, resolve_note_id};
-use floret_core::storage::{AppDirs, FsNoteStore, MAX_IMPORT_BYTES, NoteStore as _, read_bounded};
+use floret_core::storage::{AppDirs, FsNoteStore, MAX_IMPORT_BYTES, read_bounded};
 use floret_platform::PlatformError;
 use floret_platform::single_instance::{
     DEFAULT_NOTIFY_TIMEOUT, InstanceMessage, notify_running_primary,
@@ -104,10 +104,12 @@ impl Context {
     }
 
     /// Lists every note and resolves `query` (full UUID or unique prefix).
+    /// A note that exists but cannot be read fails with the reason, never as
+    /// "not found": an agent would take that for deleted and recreate it.
     pub fn resolve_note(&self, query: &str) -> CliResult<(NoteId, Vec<Note>)> {
-        let notes = self.store.list()?;
-        let id = resolve_note_id(query, notes.iter().map(|note| note.id))?;
-        Ok((id, notes))
+        let listing = self.store.list_all()?;
+        let id = resolve_note_id(query, listing.ids())?;
+        Ok((id, listing.into_notes_with(id)?))
     }
 }
 
@@ -122,7 +124,7 @@ pub fn read_body_source(source: &BodySource, stdin: &mut impl Read) -> CliResult
         let text = String::from_utf8(bytes).map_err(|error| {
             CliError::invalid(format!("{} is not valid UTF-8: {error}", path.display()))
         })?;
-        return Ok(Some(text));
+        return Ok(Some(strip_bom(text)));
     }
     if source.stdin {
         return read_stdin_bounded(stdin).map(Some);
@@ -144,7 +146,18 @@ pub fn read_stdin_bounded(stdin: &mut impl Read) -> CliResult<String> {
         )));
     }
     String::from_utf8(bytes)
+        .map(strip_bom)
         .map_err(|error| CliError::invalid(format!("stdin is not valid UTF-8: {error}")))
+}
+
+/// Drops one leading byte-order mark, as reading a note file does. Keeping it
+/// would make the same input differ from the stored body every time, and put
+/// U+FEFF in the middle of a note on append.
+fn strip_bom(mut text: String) -> String {
+    if text.starts_with('\u{feff}') {
+        text.remove(0);
+    }
+    text
 }
 
 fn matches_default_library(data_dir: &Path) -> bool {
@@ -276,13 +289,27 @@ mod tests {
         let from_file = read_body_source(
             &BodySource {
                 body: None,
-                body_file: Some(file),
+                body_file: Some(file.clone()),
                 stdin: false,
             },
             &mut empty,
         )
         .expect("file");
         assert_eq!(from_file.as_deref(), Some("from file"));
+
+        std::fs::write(&file, "\u{feff}\u{feff}marked").expect("write");
+        let marked = read_body_source(
+            &BodySource {
+                body: None,
+                body_file: Some(file),
+                stdin: false,
+            },
+            &mut empty,
+        )
+        .expect("file with a BOM");
+        assert_eq!(marked.as_deref(), Some("\u{feff}marked"), "one BOM only");
+        let mut input = Cursor::new("\u{feff}piped".as_bytes().to_vec());
+        assert_eq!(read_stdin_bounded(&mut input).expect("stdin"), "piped");
 
         let bad_utf8 = dir.path().join("bad.bin");
         std::fs::write(&bad_utf8, [0xff, 0xfe]).expect("write");

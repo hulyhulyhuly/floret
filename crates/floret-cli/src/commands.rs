@@ -5,7 +5,7 @@ use std::io::Read;
 use chrono::{DateTime, Utc};
 use floret_core::markdown::{list_tasks, toggle_task_checkbox};
 use floret_core::model::{CategoryName, Note, NoteColor, NoteId, display_order};
-use floret_core::storage::{DeleteMode, NoteStore as _};
+use floret_core::storage::{DeleteMode, MAX_IMPORT_BYTES, NoteStore as _};
 use floret_platform::single_instance::InstanceMessage;
 use serde::Serialize;
 use serde_json::json;
@@ -57,6 +57,8 @@ fn cmd_info(ctx: &Context) -> CliResult<Report> {
         "note_count": note_count,
         "category_count": category_count,
         "open_tile_count": open_tile_count,
+        // Same shape as MCP `get_info`; only `mcp` has a read-only mode.
+        "read_only": false,
     });
     let text = format!(
         "version:    {}\n\
@@ -115,7 +117,7 @@ fn cmd_note_list(args: &ListArgs, ctx: &Context) -> CliResult<Report> {
     let category_filter = if args.uncategorized {
         Some("")
     } else {
-        args.category.as_deref()
+        args.category.as_deref().map(str::trim)
     };
     let color_filter = args.color.map(NoteColor::from);
     let search = args.search.as_deref().unwrap_or("");
@@ -269,7 +271,7 @@ fn cmd_note_update(args: &UpdateArgs, ctx: &Context, stdin: &mut impl Read) -> C
             changed = true;
         }
         if content_edited {
-            note.updated_at = Utc::now();
+            note.touch();
         }
         Ok(changed)
     })?;
@@ -310,8 +312,14 @@ fn cmd_note_append(args: AppendArgs, ctx: &Context, stdin: &mut impl Read) -> Cl
         if next_body == note.body {
             return Ok(false);
         }
+        if next_body.len() as u64 > MAX_IMPORT_BYTES {
+            return Err(CliError::invalid(format!(
+                "body after appending is too large ({} bytes; the limit is {MAX_IMPORT_BYTES} bytes)",
+                next_body.len()
+            )));
+        }
         note.body = next_body;
-        note.updated_at = Utc::now();
+        note.touch();
         Ok(true)
     })?;
 
@@ -431,7 +439,7 @@ fn cmd_task(cmd: TaskCommand, ctx: &Context) -> CliResult<Report> {
                     )));
                 };
                 note.body = next_body;
-                note.updated_at = Utc::now();
+                note.touch();
                 Ok(true)
             })?;
 

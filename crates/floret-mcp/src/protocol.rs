@@ -14,9 +14,9 @@ pub const JSONRPC_VERSION: &str = "2.0";
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
     &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
-/// Fallback MCP protocol version returned when the client asks for an
-/// unfamiliar version or omits `protocolVersion`.
-pub const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
+/// The one version whose clients may send JSON-RPC batches: `2025-03-26`
+/// requires servers to accept them, and the next revision removed them.
+pub const BATCH_PROTOCOL_VERSION: &str = "2025-03-26";
 
 /// JSON-RPC 2.0 standard error codes and MCP extension codes.
 pub mod error_code {
@@ -167,19 +167,33 @@ impl JsonRpcResponse {
 
 /// Parses one non-empty stdin line into a JSON-RPC 2.0 message.
 pub fn parse_message(line: &str) -> Result<IncomingMessage, Box<ParseFailure>> {
-    let raw: Value = serde_json::from_str(line).map_err(|error| {
+    parse_value(parse_json(line)?)
+}
+
+/// Decodes one line as JSON, before it is read as a message or a batch.
+pub fn parse_json(line: &str) -> Result<Value, Box<ParseFailure>> {
+    serde_json::from_str(line).map_err(|error| {
         Box::new(ParseFailure {
             id: RequestId::Null,
             error: JsonRpcError::parse_error(format!("invalid JSON: {error}")),
         })
-    })?;
+    })
+}
 
+/// Reads one JSON value (a line, or a batch element) as a JSON-RPC 2.0 message.
+pub fn parse_value(raw: Value) -> Result<IncomingMessage, Box<ParseFailure>> {
     let Value::Object(mut map) = raw else {
         return Err(Box::new(ParseFailure {
             id: RequestId::Null,
             error: JsonRpcError::invalid_request("JSON-RPC message must be a JSON object"),
         }));
     };
+
+    // Before any validation: even a malformed response must not be answered,
+    // and an error response to an unreadable request carries `id: null`.
+    if !map.contains_key("method") && (map.contains_key("result") || map.contains_key("error")) {
+        return Ok(IncomingMessage::ResponseIgnored);
+    }
 
     let id = match map.remove("id") {
         None => None,
@@ -205,9 +219,6 @@ pub fn parse_message(line: &str) -> Result<IncomingMessage, Box<ParseFailure>> {
     }
 
     let method = match map.remove("method") {
-        None if map.contains_key("result") || map.contains_key("error") => {
-            return Ok(IncomingMessage::ResponseIgnored);
-        }
         Some(Value::String(method)) if !method.is_empty() => method,
         _ => {
             return Err(Box::new(ParseFailure {
@@ -255,7 +266,7 @@ pub fn negotiate_protocol_version(requested: Option<&str>) -> &'static str {
     {
         return matched;
     }
-    DEFAULT_PROTOCOL_VERSION
+    SUPPORTED_PROTOCOL_VERSIONS[0]
 }
 
 // ----- MCP Result Shapes -----------------------------------------------------
@@ -459,6 +470,17 @@ mod tests {
         let peer_resp =
             parse_message(r#"{"jsonrpc":"2.0","id":9,"result":{}}"#).expect("peer response");
         assert_eq!(peer_resp, IncomingMessage::ResponseIgnored);
+        for response in [
+            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"x"}}"#,
+            r#"{"jsonrpc":"2.0","id":null,"result":{}}"#,
+            r#"{"id":true,"result":{}}"#,
+        ] {
+            assert_eq!(
+                parse_message(response).expect("never answered"),
+                IncomingMessage::ResponseIgnored,
+                "{response}"
+            );
+        }
     }
 
     #[test]
@@ -491,11 +513,8 @@ mod tests {
         for &version in SUPPORTED_PROTOCOL_VERSIONS {
             assert_eq!(negotiate_protocol_version(Some(version)), version);
         }
-        assert_eq!(
-            negotiate_protocol_version(Some("2099-01-01")),
-            DEFAULT_PROTOCOL_VERSION
-        );
-        assert_eq!(negotiate_protocol_version(None), DEFAULT_PROTOCOL_VERSION);
+        assert_eq!(negotiate_protocol_version(Some("2099-01-01")), "2025-11-25");
+        assert_eq!(negotiate_protocol_version(None), "2025-11-25");
     }
 
     #[test]

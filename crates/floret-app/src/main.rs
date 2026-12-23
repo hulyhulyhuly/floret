@@ -29,7 +29,7 @@ use std::sync::mpsc::Receiver;
 
 use anyhow::Context as _;
 use floret_core::CoreError;
-use floret_core::config::AppConfig;
+use floret_core::config::{AppConfig, DATA_DIR_OVERRIDE, LoadedConfig};
 use floret_core::i18n::Locale;
 use floret_core::storage::AppDirs;
 use floret_platform::single_instance::{
@@ -128,9 +128,12 @@ fn start(
     let (config, config_problem) = load_config(&dirs);
     let locale = state::resolve_locale(&config);
     let mut library = state::open_library(&config, &dirs).context("opening the notes folder")?;
-    // With the settings lost, the default folder may not be where the notes
-    // are (`data_dir_override`): an empty one is no sign of a first launch.
-    if config_problem.is_none() {
+    // Without the configured data folder, an empty default one is no sign of a
+    // first launch: the notes are somewhere else.
+    if !config_problem
+        .as_ref()
+        .is_some_and(ConfigProblem::lost_data_dir)
+    {
         match library.store().seed_welcome_note_if_empty(locale) {
             Ok(Some(_)) => {
                 library.reload().context("loading the welcome note")?;
@@ -192,7 +195,7 @@ fn start(
     Ok(())
 }
 
-/// The saved settings, or the defaults and what went wrong; see
+/// The usable settings and what went wrong with the saved ones; see
 /// [`load_config_or_quarantine`].
 fn load_config(dirs: &AppDirs) -> (AppConfig, Option<ConfigProblem>) {
     let now = std::time::SystemTime::now()
@@ -200,14 +203,21 @@ fn load_config(dirs: &AppDirs) -> (AppConfig, Option<ConfigProblem>) {
         .map_or(0, |elapsed| elapsed.as_secs());
     let (config, problem) = load_config_or_quarantine(&dirs.config_file(), now);
     if let Some(problem) = &problem {
-        tracing::warn!(?problem, "settings file unusable; using defaults");
+        tracing::warn!(?problem, "settings file not fully usable");
     }
     (config, problem)
 }
 
-/// Why the saved settings are not in use.
+/// Why the saved settings are not (all) in use.
 #[derive(Debug)]
 enum ConfigProblem {
+    /// Some fields were unusable and are at their defaults. The file was
+    /// copied to `kept_as` (`None` if that failed), because the next save
+    /// drops what it said for them.
+    PartlyIgnored {
+        ignored: Vec<String>,
+        kept_as: Option<PathBuf>,
+    },
     /// The file is not valid settings JSON. It was moved aside to
     /// `kept_as` (`None` if that failed), so saving the defaults now in use
     /// cannot destroy what the user may want to repair.
@@ -220,9 +230,32 @@ enum ConfigProblem {
 }
 
 impl ConfigProblem {
+    /// Whether the settings may have named a data folder that is not in use.
+    fn lost_data_dir(&self) -> bool {
+        match self {
+            Self::PartlyIgnored { ignored, .. } => {
+                ignored.iter().any(|field| field == DATA_DIR_OVERRIDE)
+            }
+            Self::Damaged { .. } | Self::Unreadable(_) => true,
+        }
+    }
+
     /// The warning shown to the user once the main window opens.
     fn notice(&self, locale: Locale) -> String {
         match self {
+            Self::PartlyIgnored { ignored, kept_as } => {
+                let fields = ignored.join(", ");
+                match kept_as {
+                    Some(path) => format_template(
+                        AppText::ConfigPartlyIgnored.get(locale),
+                        &[("fields", &fields), ("path", &path.display())],
+                    ),
+                    None => format_template(
+                        AppText::ConfigPartlyIgnoredNoBackup.get(locale),
+                        &[("fields", &fields)],
+                    ),
+                }
+            }
             Self::Damaged {
                 kept_as: Some(path),
                 ..
@@ -240,10 +273,21 @@ impl ConfigProblem {
 /// Loads the settings at `path`, falling back to the defaults. A file that
 /// is not valid settings JSON is renamed to
 /// `<name>.corrupt-<unix_secs>` first (never replacing another file), so
-/// the next settings change does not overwrite it.
+/// the next settings change does not overwrite it. A file with only some
+/// unusable fields is copied there instead and the rest of it is used.
 fn load_config_or_quarantine(path: &Path, unix_secs: u64) -> (AppConfig, Option<ConfigProblem>) {
-    let problem = match AppConfig::load(path) {
-        Ok(config) => return (config, None),
+    let problem = match AppConfig::load_reporting(path) {
+        Ok(LoadedConfig { config, ignored }) => {
+            let problem = (!ignored.is_empty()).then(|| {
+                let kept_as = back_up(path, unix_secs)
+                    .inspect_err(|copy_error| {
+                        tracing::error!(%copy_error, "could not back up the settings");
+                    })
+                    .ok();
+                ConfigProblem::PartlyIgnored { ignored, kept_as }
+            });
+            return (config, problem);
+        }
         Err(error @ CoreError::Json { .. }) => {
             let kept_as = quarantine(path, unix_secs)
                 .inspect_err(|rename_error| {
@@ -259,6 +303,44 @@ fn load_config_or_quarantine(path: &Path, unix_secs: u64) -> (AppConfig, Option<
 
 /// Renames `path` to a free `<name>.corrupt-<unix_secs>[-<n>]` next to it.
 fn quarantine(path: &Path, unix_secs: u64) -> std::io::Result<PathBuf> {
+    let target = free_quarantine_path(path, unix_secs)?;
+    std::fs::rename(path, &target)?;
+    Ok(target)
+}
+
+/// Like [`quarantine`], but leaves `path` in place. The file stays as it is
+/// until the settings are next changed, so an identical copy made by an
+/// earlier start is used again instead of adding one with every start.
+fn back_up(path: &Path, unix_secs: u64) -> std::io::Result<PathBuf> {
+    if let Some(kept) = identical_copy(path)? {
+        return Ok(kept);
+    }
+    let target = free_quarantine_path(path, unix_secs)?;
+    std::fs::copy(path, &target)?;
+    Ok(target)
+}
+
+/// A copy of `path` kept earlier that still has the same contents.
+fn identical_copy(path: &Path) -> std::io::Result<Option<PathBuf>> {
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+        return Ok(None);
+    };
+    let contents = std::fs::read(path)?;
+    let prefix = format!("{}.corrupt-", name.to_string_lossy());
+    for entry in std::fs::read_dir(folder)? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with(&prefix)
+            && std::fs::read(entry.path()).is_ok_and(|kept| kept == contents)
+        {
+            return Ok(Some(entry.path()));
+        }
+    }
+    Ok(None)
+}
+
+/// A name for [`quarantine`] and [`back_up`] that no file has yet: both
+/// renaming and copying would replace an existing one.
+fn free_quarantine_path(path: &Path, unix_secs: u64) -> std::io::Result<PathBuf> {
     let name = path
         .file_name()
         .ok_or_else(|| std::io::Error::other("the settings path has no file name"))?;
@@ -269,12 +351,9 @@ fn quarantine(path: &Path, unix_secs: u64) -> std::io::Result<PathBuf> {
             target_name.push(format!("-{attempt}"));
         }
         let target = path.with_file_name(target_name);
-        // `rename` replaces an existing target; earlier copies are kept.
-        if std::fs::symlink_metadata(&target).is_ok() {
-            continue;
+        if std::fs::symlink_metadata(&target).is_err() {
+            return Ok(target);
         }
-        std::fs::rename(path, &target)?;
-        return Ok(target);
     }
     Err(std::io::Error::new(
         std::io::ErrorKind::AlreadyExists,
@@ -360,6 +439,46 @@ mod tests {
         let read = |name: String| std::fs::read_to_string(dir.path().join(name)).expect("kept");
         assert_eq!(read(format!("config.json.corrupt-{NOW}")), "first");
         assert_eq!(read(format!("config.json.corrupt-{NOW}-1")), "second");
+    }
+
+    #[test]
+    fn partly_invalid_settings_are_backed_up_and_the_rest_used() {
+        let original = r#"{"theme": "Dark", "font_size": 18}"#;
+        let (dir, path) = config_file(Some(original));
+        let (config, problem) = load_config_or_quarantine(&path, NOW);
+        assert_eq!(config.font_size, 18);
+
+        let kept = dir.path().join(format!("config.json.corrupt-{NOW}"));
+        let problem = problem.expect("problem");
+        assert!(!problem.lost_data_dir());
+        assert!(matches!(
+            &problem,
+            ConfigProblem::PartlyIgnored { ignored, kept_as: Some(kept_as) }
+                if ignored == &["theme"] && kept_as == &kept
+        ));
+        for locale in Locale::ALL {
+            let notice = problem.notice(locale);
+            assert!(notice.contains("theme"), "{notice}");
+            assert!(notice.contains(&kept.display().to_string()), "{notice}");
+        }
+        for file in [&path, &kept] {
+            assert_eq!(std::fs::read_to_string(file).expect("read"), original);
+        }
+
+        // The next start finds the same file and does not add another copy.
+        let (_, problem) = load_config_or_quarantine(&path, NOW + 60);
+        assert!(matches!(
+            problem,
+            Some(ConfigProblem::PartlyIgnored { kept_as: Some(ref again), .. }) if again == &kept
+        ));
+        assert_eq!(std::fs::read_dir(dir.path()).expect("list").count(), 2);
+    }
+
+    #[test]
+    fn a_dropped_data_folder_is_not_mistaken_for_a_first_launch() {
+        let (_dir, path) = config_file(Some(r#"{"data_dir_override": "relative/notes"}"#));
+        let (_, problem) = load_config_or_quarantine(&path, NOW);
+        assert!(problem.expect("problem").lost_data_dir());
     }
 
     #[test]

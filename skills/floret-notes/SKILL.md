@@ -31,11 +31,13 @@ Follow these rules on every mutating operation:
    - When adding log entries, meeting bullets, or new tasks, use `append_note` (`floret-cli note append`) so existing content cannot be accidentally dropped.
 4. **Never permanently delete notes without explicit user confirmation.**
    - Both MCP `delete_note` and `floret-cli note delete` move notes to the OS trash by default (recoverable).
-   - `floret-cli note delete --permanent` is irreversible, requires the **full 36-character UUID** (prefixes are rejected), and must only be run when the user explicitly requests permanent deletion.
+   - `floret-cli note delete --permanent` is irreversible, requires a **full note UUID** (any standard spelling; short prefixes are rejected), and must only be run when the user explicitly requests permanent deletion.
 5. **Respect `retryable` errors.**
    - If `error.retryable == true` (`code == "busy"`, CLI exit code `5`), wait briefly (100–500 ms with backoff) and retry up to 3 times.
+   - An error carrying `moved_to` with `retryable: false` means the library was moved away from the folder in use. Do not retry: tell the user where it went, so the server can be restarted or `--data-dir` changed.
 6. **Isolate tests and scratchpads with `FLORET_HOME`.**
    - Never create test notes in the user's real library. Set `FLORET_HOME=/path/to/sandbox` (or pass `--home <PATH>` / `--data-dir <PATH>`).
+   - With `FLORET_HOME` set only for the agent, change notifications still reach the app serving the default library: add `--no-notify`.
 7. **Remember timestamp semantics.**
    - Only `title` and `body` edits advance `updated_at`. Changing `category`, `color`, `pinned`, or `tile_open` preserves `updated_at`.
 
@@ -43,9 +45,25 @@ Follow these rules on every mutating operation:
 
 - **IDs**: Full UUIDv7 (e.g. `0193a4b2-c3d4-7e5f-8a6b-1c2d3e4f5a6b`) or any unique hex prefix of at least 4 hex digits (hyphenated or hyphen-free). On `ambiguous`, inspect `error.candidates` and use a longer prefix or full UUID.
 - **Colors**: `yellow`, `green`, `blue`, `pink`, `purple`, `gray`.
-- **Categories**: Pass `""` (empty string) to clear a note's category or filter for uncategorized notes (`--uncategorized` in `floret-cli note list`). Category names cannot contain path separators, `..`, or control characters.
+- **Categories**: Pass `""` (empty string) to clear a note's category or filter for uncategorized notes (`--uncategorized` in `floret-cli note list`). Category names are at most 64 characters and cannot contain path separators, `..`, or control characters.
 - **Tile layers**: `normal`, `always-on-top`, `desktop`.
-- **Size limit**: Note bodies, titles, and appended text are capped at 16 MiB (`16,777,216` bytes).
+- **Size limit**: Note bodies, titles, and appended text are capped at 16 MiB (`16,777,216` bytes); so is the body that results from an append.
+
+### Search syntax
+
+`search_notes` `query`, `list_notes` `search`, `floret-cli note search` and `note list --search` share one structured query language. Every clause must match (case-insensitive):
+
+| Clause | Matches |
+| --- | --- |
+| `word`, `"quoted phrase"` | Text in the title, body or category |
+| `-clause` | Notes that do **not** match it (`-draft`, `-"old plan"`, `-#tag`, `-is:pinned`) |
+| `#tag`, `tag:x` | A tag in the Markdown (`#x` in prose or front matter `tags:`) |
+| `color:gray` | Note color |
+| `is:pinned`, `is:tile` | Pinned notes, open desktop tiles |
+| `has:todo`, `has:open`, `has:done` | Any task item, an unchecked one, a checked one |
+| `cat:x`, `category:"my x"` | Exact category (`cat:""` is uncategorized) |
+
+To search for text that looks like an operator, quote it: `-v` returns every note **without** `v`, while `"-v"` finds the text `-v`. In a shell, the quotes must reach the program: `floret-cli --json note search '"-v"'` (PowerShell 7.3+ and POSIX shells).
 
 ## 4. `floret-mcp` / `floret-cli mcp` Tools & Resources
 
@@ -57,7 +75,7 @@ Launch the stdio MCP server via either `floret-mcp [--home <PATH>] [--data-dir <
 | --- | --- | --- |
 | `get_info` | Library paths, Floret version, counts, `read_only` flag | *(none)* |
 | `list_notes` | List note summaries in sidebar order (pinned first, newest edited) | `category?`, `color?`, `pinned?`, `tile_open?`, `search?`, `limit?` |
-| `search_notes` | Case-insensitive multi-word search across title, body, category | `query` (required), `category?`, `limit?` |
+| `search_notes` | Structured search (see Search syntax above) | `query` (required), `category?`, `limit?` |
 | `get_note` | Read full note including Markdown `body` and `updated_at` | `id` (required) |
 | `list_categories` | List all categories with note counts + `uncategorized_count` | *(none)* |
 
@@ -87,13 +105,19 @@ Global flags (valid before or after subcommands): `--json`, `--home <PATH>`, `--
 ```sh
 # Library info & discovery
 floret-cli --json info
-floret-cli --json note list [--category <NAME> | --uncategorized] [--pinned] [--color <COLOR>] [--tile-open] [--search <TEXT>] [--limit <N>]
-floret-cli --json note search "<WORDS>" [--category <NAME>] [--limit <N>]
+floret-cli --json note list [--category <NAME> | --uncategorized] [--pinned] [--color <COLOR>] [--tile-open] [--search <QUERY>] [--limit <N>]
+floret-cli --json note search "<QUERY>" [--category <NAME>] [--limit <N>]
 floret-cli --json note get <ID>
 floret-cli note get <ID> --body-only
 
 # Create, update, append, delete
-floret-cli --json note create --title "Title" --body "# Heading\n\nBody" [--category <NAME>] [--color <COLOR>] [--pinned] [--open-tile]
+# Multi-line bodies: pipe them in (POSIX shells; "\n" inside --body stays a literal backslash-n).
+# In other shells, write the text to a UTF-8 file and use --body-file.
+floret-cli --json note create --title "Title" --stdin [--category <NAME>] [--color <COLOR>] [--pinned] [--open-tile] <<'EOF'
+# Heading
+
+Body
+EOF
 floret-cli --json note create --body-file ./draft.md
 floret-cli --json note update <ID> --body "New body" --if-unmodified-since "<UPDATED_AT>"
 floret-cli --json note update <ID> --clear-title --pin --color blue
@@ -139,7 +163,7 @@ Both `floret-mcp` (`isError: true` text body) and `floret-cli --json` (stderr) u
 | `floret-cli` Exit Code | `error.code` | `retryable` | Recovery Action |
 | :---: | --- | :---: | --- |
 | `0` | — | — | Success |
-| `1` | `io` | `false` | Check paths, permissions, or disk health |
+| `1` | `io` | `false` | Check paths, permissions, or disk health; with `moved_to`, restart the server or change `--data-dir` |
 | `2` | `usage`, `invalid_input`, `read_only` | `false` | Fix arguments, category name, size limit, or writable mode |
 | `3` | `not_found`, `ambiguous` | `false` | Re-list notes or disambiguate using `error.candidates` |
 | `4` | `conflict` | `false` | Re-read note, merge concurrent edits, retry with new `updated_at` |

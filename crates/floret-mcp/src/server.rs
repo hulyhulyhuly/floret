@@ -5,13 +5,15 @@
 
 use std::io::{self, BufRead, Write};
 
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::backend::McpService;
 use crate::protocol::{
-    IncomingMessage, InitializeResult, JsonRpcError, JsonRpcNotification, JsonRpcRequest,
-    JsonRpcResponse, RequestId, ResourcesCapability, ServerCapabilities, ServerInfo,
-    ToolsCapability, negotiate_protocol_version, parse_message,
+    BATCH_PROTOCOL_VERSION, IncomingMessage, InitializeResult, JsonRpcError, JsonRpcNotification,
+    JsonRpcRequest, JsonRpcResponse, ParseFailure, RequestId, ResourcesCapability,
+    ServerCapabilities, ServerInfo, ToolsCapability, negotiate_protocol_version, parse_json,
+    parse_value,
 };
 use crate::{resources, tools};
 
@@ -27,6 +29,15 @@ const SERVER_INSTRUCTIONS: &str = "Local Floret Markdown sticky-notes library. \
     `updated_at` timestamp as `if_unmodified_since` to prevent overwriting concurrent \
     edits made in the Floret desktop app. Prefer `append_note` over `update_note` \
     when adding lines to an existing note.";
+
+/// What one line of input is answered with.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum Reply {
+    Single(JsonRpcResponse),
+    /// Never empty.
+    Batch(Vec<JsonRpcResponse>),
+}
 
 /// Stateful MCP request dispatcher over one [`McpService`].
 #[derive(Debug)]
@@ -59,23 +70,23 @@ impl<'a> Server<'a> {
         loop {
             let response = match read_line_bounded(&mut reader, &mut buffer, MAX_LINE_BYTES)? {
                 LineRead::Eof => break,
-                LineRead::TooLong => Some(JsonRpcResponse::error(
+                LineRead::TooLong => Some(Reply::Single(JsonRpcResponse::error(
                     RequestId::Null,
                     JsonRpcError::invalid_request(format!(
                         "JSON-RPC message exceeds maximum line length of {MAX_LINE_BYTES} bytes"
                     )),
-                )),
+                ))),
                 LineRead::Line => match std::str::from_utf8(&buffer) {
                     Ok(line) => self.handle_line(line),
-                    Err(error) => Some(JsonRpcResponse::error(
+                    Err(error) => Some(Reply::Single(JsonRpcResponse::error(
                         RequestId::Null,
                         JsonRpcError::parse_error(format!("invalid UTF-8 in message: {error}")),
-                    )),
+                    ))),
                 },
             };
 
-            if let Some(response) = response
-                && !write_response(&mut writer, &response)?
+            if let Some(reply) = response
+                && !write_reply(&mut writer, &reply)?
             {
                 break;
             }
@@ -83,16 +94,55 @@ impl<'a> Server<'a> {
         Ok(())
     }
 
-    /// Processes one line of stdin and returns the response to write, if any.
+    /// Processes one line of stdin and returns the reply to write, if any.
     ///
-    /// Blank lines, notifications, and peer responses return `None`.
-    pub fn handle_line(&mut self, line: &str) -> Option<JsonRpcResponse> {
+    /// Blank lines, notifications, peer responses and batches holding only
+    /// those return `None`.
+    pub fn handle_line(&mut self, line: &str) -> Option<Reply> {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             return None;
         }
 
-        match parse_message(trimmed) {
+        match parse_json(trimmed) {
+            Ok(Value::Array(batch)) if self.protocol_version == Some(BATCH_PROTOCOL_VERSION) => {
+                self.handle_batch(batch)
+            }
+            Ok(value) => self.handle_message(parse_value(value)).map(Reply::Single),
+            Err(failure) => Some(Reply::Single(JsonRpcResponse::error(
+                failure.id,
+                failure.error,
+            ))),
+        }
+    }
+
+    fn handle_batch(&mut self, batch: Vec<Value>) -> Option<Reply> {
+        if batch.is_empty() {
+            return Some(Reply::Single(JsonRpcResponse::error(
+                RequestId::Null,
+                JsonRpcError::invalid_request("a JSON-RPC batch must not be empty"),
+            )));
+        }
+        let responses: Vec<JsonRpcResponse> = batch
+            .into_iter()
+            .filter_map(|value| match parse_value(value) {
+                Ok(IncomingMessage::Request(request)) if request.method == "initialize" => {
+                    Some(JsonRpcResponse::error(
+                        request.id,
+                        JsonRpcError::invalid_request("initialize must not be part of a batch"),
+                    ))
+                }
+                message => self.handle_message(message),
+            })
+            .collect();
+        (!responses.is_empty()).then_some(Reply::Batch(responses))
+    }
+
+    fn handle_message(
+        &mut self,
+        message: Result<IncomingMessage, Box<ParseFailure>>,
+    ) -> Option<JsonRpcResponse> {
+        match message {
             Ok(IncomingMessage::Request(request)) => Some(self.handle_request(request)),
             Ok(IncomingMessage::Notification(notification)) => {
                 self.handle_notification(&notification);
@@ -189,10 +239,10 @@ fn encode_result(value: impl serde::Serialize) -> Result<Value, JsonRpcError> {
     })
 }
 
-/// Writes one compact JSON-RPC response line to `writer`.
+/// Writes one compact JSON-RPC reply line to `writer`.
 /// Returns `Ok(false)` if the peer closed the pipe (`BrokenPipe`).
-fn write_response(writer: &mut impl Write, response: &JsonRpcResponse) -> io::Result<bool> {
-    let encoded = serde_json::to_string(response).map_err(|error| {
+fn write_reply(writer: &mut impl Write, reply: &Reply) -> io::Result<bool> {
+    let encoded = serde_json::to_string(reply).map_err(|error| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("failed to serialize JSON-RPC response: {error}"),
@@ -308,17 +358,20 @@ mod tests {
     }
 
     fn send_batch(service: &McpService, lines: &[String]) -> Vec<Value> {
+        let replies = send_lines(service, lines);
+        for reply in &replies {
+            assert_eq!(reply["jsonrpc"], "2.0");
+        }
+        replies
+    }
+
+    fn send_lines(service: &McpService, lines: &[String]) -> Vec<Value> {
         let input = format!("{}\n", lines.join("\n"));
         let mut output = Vec::new();
         run_stdio(service, Cursor::new(input.as_bytes()), &mut output).expect("run_stdio");
         let text = String::from_utf8(output).expect("valid utf-8 stdout");
         text.lines()
-            .map(|line| {
-                let value: Value =
-                    serde_json::from_str(line).expect("every stdout line must be valid JSON");
-                assert_eq!(value["jsonrpc"], "2.0");
-                value
-            })
+            .map(|line| serde_json::from_str(line).expect("every stdout line must be valid JSON"))
             .collect()
     }
 
@@ -709,6 +762,56 @@ mod tests {
             tool_payload(&offline_resp[0])["error"]["code"],
             "app_not_running"
         );
+    }
+
+    #[test]
+    fn batches_are_answered_only_for_the_version_that_has_them() {
+        let (_home, service, _events) = test_service(false, true);
+        let initialize = |version: &str| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": 0,
+                "method": "initialize",
+                "params": { "protocolVersion": version }
+            })
+            .to_string()
+        };
+        let ping = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"});
+        let notification = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+        let response = json!({"jsonrpc": "2.0", "id": null, "result": {}});
+
+        let mixed = json!([
+            ping,
+            notification,
+            response,
+            { "jsonrpc": "2.0", "id": 2, "method": "initialize" },
+            7,
+        ]);
+        let replies = send_lines(
+            &service,
+            &[
+                initialize("2025-03-26"),
+                mixed.to_string(),
+                json!([notification, response]).to_string(),
+                "[]".to_owned(),
+            ],
+        );
+        assert_eq!(replies.len(), 3, "a batch of notifications is not answered");
+        let batch = replies[1].as_array().expect("array of responses");
+        assert_eq!(batch.len(), 3);
+        assert_eq!(batch[0]["result"], json!({}));
+        assert_eq!(batch[1]["id"], 2);
+        assert_eq!(batch[1]["error"]["code"], error_code::INVALID_REQUEST);
+        assert_eq!(batch[2]["id"], Value::Null);
+        assert_eq!(batch[2]["error"]["code"], error_code::INVALID_REQUEST);
+        assert_eq!(replies[2]["id"], Value::Null);
+        assert_eq!(replies[2]["error"]["code"], error_code::INVALID_REQUEST);
+
+        let replies = send_lines(
+            &service,
+            &[initialize("2025-06-18"), json!([ping]).to_string()],
+        );
+        assert_eq!(replies[1]["error"]["code"], error_code::INVALID_REQUEST);
     }
 
     #[test]

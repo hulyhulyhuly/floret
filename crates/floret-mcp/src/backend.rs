@@ -13,6 +13,7 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use chrono::{DateTime, Utc};
 use floret_core::config::AppConfig;
@@ -106,8 +107,7 @@ pub struct NoteFilter {
     pub pinned: Option<bool>,
     /// `Some(true)` only notes shown as desktop tiles, `Some(false)` the rest.
     pub tile_open: Option<bool>,
-    /// Every whitespace-separated word must occur, case-insensitively, in
-    /// the title, body or category.
+    /// A structured query; see [`floret_core::search`].
     pub search: Option<String>,
     /// At most this many notes; `total` still counts every match.
     pub limit: Option<usize>,
@@ -166,11 +166,19 @@ pub struct AppendText {
     pub if_unmodified_since: Option<DateTime<Utc>>,
 }
 
+/// The open library. Replaced as a whole when the settings move it.
+struct Library {
+    store: FsNoteStore,
+    default_note_color: NoteColor,
+}
+
 /// Reads and changes one Floret library; see the [module docs](self).
 pub struct McpService {
-    store: FsNoteStore,
+    library: RwLock<Arc<Library>>,
     config_path: PathBuf,
-    default_note_color: NoteColor,
+    /// The folders whose settings chose the data folder, read again if the
+    /// library moves. `None` when the caller pinned a location.
+    follow: Option<AppDirs>,
     read_only: bool,
     delete_mode: DeleteMode,
     notifier: Box<dyn NoteNotifier>,
@@ -179,7 +187,7 @@ pub struct McpService {
 impl fmt::Debug for McpService {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("McpService")
-            .field("data_dir", &self.store.data_dir())
+            .field("data_dir", &self.data_dir())
             .field("config_path", &self.config_path)
             .field("read_only", &self.read_only)
             .field("delete_mode", &self.delete_mode)
@@ -200,6 +208,11 @@ impl McpService {
             Some(root) => AppDirs::rooted_at(root),
             None => AppDirs::resolve()?,
         };
+        let follow = options.home.is_none() && options.data_dir.is_none();
+        Self::open_in(dirs, options, follow)
+    }
+
+    fn open_in(dirs: AppDirs, options: &ServiceOptions, follow: bool) -> ServiceResult<Self> {
         let config_path = dirs.config_file();
         let (config, data_dir) = match &options.data_dir {
             Some(dir) => {
@@ -216,16 +229,21 @@ impl McpService {
             }
         };
         let store = FsNoteStore::open(&data_dir)?;
-        Ok(Self::new(store, config_path, &config).with_read_only(options.read_only))
+        let mut service = Self::new(store, config_path, &config).with_read_only(options.read_only);
+        service.follow = follow.then_some(dirs);
+        Ok(service)
     }
 
     /// A service over an open store. `config_path` is only reported by
     /// [`Self::info`]; `config` supplies the default note color.
     pub fn new(store: FsNoteStore, config_path: PathBuf, config: &AppConfig) -> Self {
         Self {
-            store,
+            library: RwLock::new(Arc::new(Library {
+                store,
+                default_note_color: config.default_note_color,
+            })),
             config_path,
-            default_note_color: config.default_note_color,
+            follow: None,
             read_only: false,
             delete_mode: DeleteMode::Trash,
             notifier: Box::new(NoopNotifier),
@@ -257,8 +275,9 @@ impl McpService {
         self.read_only
     }
 
-    pub fn data_dir(&self) -> &Path {
-        self.store.data_dir()
+    /// The notes folder in use, which changes if the library moves.
+    pub fn data_dir(&self) -> PathBuf {
+        self.library().store.data_dir().to_path_buf()
     }
 
     pub fn config_path(&self) -> &Path {
@@ -269,12 +288,18 @@ impl McpService {
 
     /// Version, folders and library counts.
     pub fn info(&self) -> ServiceResult<Info> {
-        let notes = self.store.list()?;
-        let categories = self.store.list_categories()?;
+        let (data_dir, notes, categories) = self.on_library(|library| {
+            let store = &library.store;
+            Ok((
+                store.data_dir().display().to_string(),
+                store.list()?,
+                store.list_categories()?,
+            ))
+        })?;
         Ok(Info {
             version: floret_core::VERSION,
             config_path: self.config_path.display().to_string(),
-            data_dir: self.data_dir().display().to_string(),
+            data_dir,
             note_count: notes.len(),
             category_count: categories.len(),
             open_tile_count: notes.iter().filter(|note| note.tile_open).count(),
@@ -284,7 +309,7 @@ impl McpService {
 
     /// Notes matching `filter`, in sidebar order.
     pub fn list_notes(&self, filter: &NoteFilter) -> ServiceResult<NoteList> {
-        let mut notes = self.store.list()?;
+        let mut notes = self.notes()?;
         let short_ids = ShortIds::for_notes(&notes);
         let category = filter.category.as_deref().map(str::trim);
         let search = filter.search.as_deref().unwrap_or("");
@@ -311,8 +336,7 @@ impl McpService {
 
     /// One note with its body; `query` is a full id or a unique prefix.
     pub fn get_note(&self, query: &str) -> ServiceResult<NoteDetail> {
-        let notes = self.store.list()?;
-        let id = resolve_note_id(query, notes.iter().map(|note| note.id))?;
+        let (id, notes) = self.find(query)?;
         let note = notes
             .iter()
             .find(|note| note.id == id)
@@ -322,8 +346,8 @@ impl McpService {
 
     /// Every category with its note count, plus the uncategorized count.
     pub fn list_categories(&self) -> ServiceResult<CategoryList> {
-        let categories = self.store.list_categories()?;
-        let notes = self.store.list()?;
+        let (categories, notes) = self
+            .on_library(|library| Ok((library.store.list_categories()?, library.store.list()?)))?;
         let count = |category: &str| {
             notes
                 .iter()
@@ -358,13 +382,15 @@ impl McpService {
         let mut note = Note::new(new.body);
         note.title_override = normalize_title(new.title.as_deref());
         note.category = category;
-        note.color = new.color.unwrap_or(self.default_note_color);
         note.pinned = new.pinned;
         note.tile_open = new.open_tile;
         let id = note.id;
-        self.store.save(&note)?;
+        self.on_library(|library| {
+            note.color = new.color.unwrap_or(library.default_note_color);
+            Ok(library.store.save(&note)?)
+        })?;
 
-        let notes = self.store.list()?;
+        let notes = self.notes()?;
         let stored = notes
             .iter()
             .find(|note| note.id == id)
@@ -411,28 +437,28 @@ impl McpService {
         } = patch;
 
         let (id, short_ids) = self.resolve(query)?;
-        let (stored, changed) = self.store.update_note::<ServiceError>(id, |note| {
+        let (stored, changed) = self.update_stored(id, |note| {
             check_unmodified(note, if_unmodified_since)?;
             let mut changed = false;
             let mut content_edited = false;
-            if let Some(title) = new_title
-                && note.title_override != title
+            if let Some(title) = &new_title
+                && note.title_override != *title
             {
-                note.title_override = title;
+                note.title_override.clone_from(title);
                 changed = true;
                 content_edited = true;
             }
-            if let Some(body) = new_body
-                && note.body != body
+            if let Some(body) = &new_body
+                && note.body != *body
             {
-                note.body = body;
+                note.body.clone_from(body);
                 changed = true;
                 content_edited = true;
             }
-            if let Some(category) = new_category
-                && note.category != category
+            if let Some(category) = &new_category
+                && note.category != *category
             {
-                note.category = category;
+                note.category.clone_from(category);
                 changed = true;
             }
             if let Some(color) = new_color
@@ -467,12 +493,14 @@ impl McpService {
         check_text_size("text", &append.text)?;
         let separator = append.separator.as_deref().unwrap_or("\n");
         let (id, short_ids) = self.resolve(query)?;
-        let (stored, changed) = self.store.update_note::<ServiceError>(id, |note| {
+        let (stored, changed) = self.update_stored(id, |note| {
             check_unmodified(note, append.if_unmodified_since)?;
             if append.text.is_empty() {
                 return Ok(false);
             }
-            note.body = append_body(&note.body, &append.text, separator);
+            let body = append_body(&note.body, &append.text, separator);
+            check_text_size("body after appending", &body)?;
+            note.body = body;
             note.touch();
             Ok(true)
         })?;
@@ -505,10 +533,13 @@ impl McpService {
             ));
         }
         let (id, short_ids) = self.resolve(query)?;
-        self.store
-            .delete_if::<ServiceError>(id, self.delete_mode, |note| {
-                check_unmodified(note, if_unmodified_since)
-            })?;
+        self.on_library(|library| {
+            library
+                .store
+                .delete_if::<ServiceError>(id, self.delete_mode, |note| {
+                    check_unmodified(note, if_unmodified_since)
+                })
+        })?;
         let gui_notified = self.notify(&ChangeEvent::Reload);
         Ok(Deleted {
             id: id.to_string(),
@@ -524,7 +555,7 @@ impl McpService {
     pub fn open_tile(&self, query: &str, layer: Option<Layer>) -> ServiceResult<TileChanged> {
         self.ensure_writable()?;
         let (id, short_ids) = self.resolve(query)?;
-        let (stored, changed) = self.store.update_note::<ServiceError>(id, |note| {
+        let (stored, changed) = self.update_stored(id, |note| {
             let mut changed = false;
             if !note.tile_open {
                 note.tile_open = true;
@@ -554,7 +585,7 @@ impl McpService {
     pub fn close_tile(&self, query: &str) -> ServiceResult<TileChanged> {
         self.ensure_writable()?;
         let (id, short_ids) = self.resolve(query)?;
-        let (stored, changed) = self.store.update_note::<ServiceError>(id, |note| {
+        let (stored, changed) = self.update_stored(id, |note| {
             let changed = note.tile_open;
             note.tile_open = false;
             Ok(changed)
@@ -587,6 +618,65 @@ impl McpService {
 
     // ----- Helpers -----------------------------------------------------
 
+    fn library(&self) -> Arc<Library> {
+        // The lock only guards swapping one `Arc` for another, so a poisoned
+        // one still holds a whole library.
+        Arc::clone(&self.library.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Runs `op` on the open library. If the library moved and the settings
+    /// say where to, reopens it there and runs `op` once more.
+    ///
+    /// `op` must be a single store change, or only reads: the store refuses a
+    /// moved folder before touching it, so running that again is safe.
+    fn on_library<T>(&self, mut op: impl FnMut(&Library) -> ServiceResult<T>) -> ServiceResult<T> {
+        match op(&self.library()) {
+            Err(error) if error.is_library_moved() => match self.reopen() {
+                Some(library) => op(&library),
+                None => Err(error),
+            },
+            result => result,
+        }
+    }
+
+    /// The library where the settings now put it; `None` if this service
+    /// does not follow them or they cannot be used.
+    fn reopen(&self) -> Option<Arc<Library>> {
+        let dirs = self.follow.as_ref()?;
+        let reopened = AppConfig::load(&dirs.config_file()).and_then(|config| {
+            Ok(Library {
+                store: FsNoteStore::open(config.effective_data_dir(dirs))?,
+                default_note_color: config.default_note_color,
+            })
+        });
+        let library = match reopened {
+            Ok(library) => Arc::new(library),
+            Err(error) => {
+                tracing::warn!(%error, "cannot reopen the moved library");
+                return None;
+            }
+        };
+        tracing::info!(data_dir = %library.store.data_dir().display(), "reopened the library");
+        *self.library.write().unwrap_or_else(PoisonError::into_inner) = Arc::clone(&library);
+        Some(library)
+    }
+
+    fn notes(&self) -> ServiceResult<Vec<Note>> {
+        self.on_library(|library| Ok(library.store.list()?))
+    }
+
+    fn update_stored(
+        &self,
+        id: NoteId,
+        mut apply: impl FnMut(&mut Note) -> ServiceResult<bool>,
+    ) -> ServiceResult<(Note, bool)> {
+        self.on_library(|library| {
+            library
+                .store
+                .update_note::<ServiceError>(id, |note| apply(note))
+        })
+    }
+
     fn ensure_writable(&self) -> ServiceResult<()> {
         if self.read_only {
             return Err(ServiceError::new(
@@ -600,9 +690,17 @@ impl McpService {
     /// Resolves `query` against every note, and the short ids that tell
     /// them apart.
     fn resolve(&self, query: &str) -> ServiceResult<(NoteId, ShortIds)> {
-        let notes = self.store.list()?;
-        let id = resolve_note_id(query, notes.iter().map(|note| note.id))?;
+        let (id, notes) = self.find(query)?;
         Ok((id, ShortIds::for_notes(&notes)))
+    }
+
+    /// Resolves `query` and lists the readable notes. A note that exists but
+    /// cannot be read fails with the reason, never as "not found": an agent
+    /// would take that for deleted and recreate it.
+    fn find(&self, query: &str) -> ServiceResult<(NoteId, Vec<Note>)> {
+        let listing = self.on_library(|library| Ok(library.store.list_all()?))?;
+        let id = resolve_note_id(query, listing.ids())?;
+        Ok((id, listing.into_notes_with(id)?))
     }
 
     fn notify(&self, event: &ChangeEvent) -> bool {
@@ -664,7 +762,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use floret_core::model::NoteKind;
-    use floret_core::storage::MOVED_MARKER_FILE_NAME;
+    use floret_core::storage::{MOVED_MARKER_FILE_NAME, migrate_data_dir};
     use tempfile::TempDir;
 
     use super::*;
@@ -904,6 +1002,53 @@ mod tests {
     }
 
     #[test]
+    fn an_edit_made_by_another_program_conflicts_too() {
+        let (_home, service, _events) = service();
+        let note = create(&service, "first");
+        let read_at = time(&note.summary.updated_at);
+        let id: NoteId = note.summary.id.parse().expect("id");
+        std::fs::write(service.library().store.note_path(id), "typed in an editor").expect("edit");
+
+        let error = service
+            .update_note(
+                &note.summary.id,
+                NotePatch {
+                    body: Some("from a stale read".into()),
+                    if_unmodified_since: Some(read_at),
+                    ..NotePatch::default()
+                },
+            )
+            .expect_err("conflict");
+        assert_eq!(error.kind, ErrorKind::Conflict);
+        assert_eq!(
+            service.get_note(&note.summary.id).expect("get").body,
+            "typed in an editor"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_note_is_not_reported_as_missing() {
+        let (_home, service, _events) = service();
+        let note = create(&service, "text");
+        let id: NoteId = note.summary.id.parse().expect("id");
+        std::fs::write(service.library().store.note_path(id), b"\xff\xfet\0")
+            .expect("write UTF-16");
+
+        let read = service.get_note(&note.summary.id).expect_err("unreadable");
+        assert_eq!(read.kind, ErrorKind::Io);
+        let write = service
+            .update_note(
+                &note.summary.id,
+                NotePatch {
+                    pinned: Some(true),
+                    ..NotePatch::default()
+                },
+            )
+            .expect_err("unreadable");
+        assert_eq!(write.kind, ErrorKind::Io);
+    }
+
+    #[test]
     fn metadata_edits_keep_updated_at_and_no_ops_write_nothing() {
         let (_home, service, events) = service();
         let note = create(&service, "# Title\n\nbody");
@@ -1134,31 +1279,138 @@ mod tests {
         );
     }
 
+    /// Moves a library as the app does: copy, point the settings at the
+    /// copy, leave the marker behind.
+    fn move_library(dirs: &AppDirs, from: &Path, to: &Path) {
+        let source = FsNoteStore::open(from).expect("source");
+        let hold = source.hold_off_writers().expect("hold");
+        migrate_data_dir(from, to).expect("copy");
+        AppConfig {
+            data_dir_override: Some(to.to_path_buf()),
+            default_note_color: NoteColor::Pink,
+            ..AppConfig::default()
+        }
+        .save(&dirs.config_file())
+        .expect("save config");
+        hold.mark_moved(to).expect("marker");
+    }
+
     #[test]
-    fn moved_data_dir_returns_retryable_busy_error() {
-        let (_home, service, _events) = service();
+    fn a_library_from_the_settings_is_followed_when_it_moves() {
+        let home = tempfile::tempdir().expect("home");
+        let target = tempfile::tempdir().expect("target");
+        let dirs = AppDirs::rooted_at(home.path());
+        let service =
+            McpService::open_in(dirs.clone(), &ServiceOptions::default(), true).expect("open");
         let note = create(&service, "before move");
-        let moved_marker = service.data_dir().join(MOVED_MARKER_FILE_NAME);
-        std::fs::write(&moved_marker, "/new/library\n").expect("write moved marker");
+        let new_dir = target.path().join("library");
+        move_library(&dirs, &service.data_dir(), &new_dir);
 
-        let read_err = service
-            .list_notes(&NoteFilter::default())
-            .expect_err("moved dir refuses reads");
-        assert_eq!(read_err.kind, ErrorKind::Busy);
-        assert_eq!(read_err.to_json()["error"]["code"], "busy");
-        assert_eq!(read_err.to_json()["error"]["retryable"], true);
-
-        let write_err = service
-            .update_note(
+        let edited = service
+            .append_note(
                 &note.summary.id,
-                NotePatch {
-                    pinned: Some(true),
-                    ..NotePatch::default()
+                &AppendText {
+                    text: "after move".into(),
+                    ..AppendText::default()
                 },
             )
-            .expect_err("moved dir refuses writes");
-        assert_eq!(write_err.kind, ErrorKind::Busy);
-        assert_eq!(write_err.to_json()["error"]["retryable"], true);
+            .expect("retried in the new folder");
+        assert_eq!(edited.note.body, "before move\nafter move");
+        assert_eq!(service.data_dir(), new_dir);
+        assert_eq!(
+            create(&service, "new default").summary.color,
+            NoteColor::Pink
+        );
+        assert_eq!(service.info().expect("info").note_count, 2);
+    }
+
+    #[test]
+    fn a_pinned_library_that_moved_is_a_final_error() {
+        let home = tempfile::tempdir().expect("home");
+        let data = tempfile::tempdir().expect("data");
+        let by_home = ServiceOptions {
+            home: Some(home.path().to_path_buf()),
+            ..ServiceOptions::default()
+        };
+        let by_data_dir = ServiceOptions {
+            data_dir: Some(data.path().join("pinned")),
+            ..by_home.clone()
+        };
+        for options in [by_home, by_data_dir] {
+            let service = McpService::open(&options).expect("open");
+            let note = create(&service, "before move");
+            std::fs::write(
+                service.data_dir().join(MOVED_MARKER_FILE_NAME),
+                "/new/library\n",
+            )
+            .expect("write moved marker");
+
+            let read = service
+                .list_notes(&NoteFilter::default())
+                .expect_err("moved dir refuses reads");
+            let write = service
+                .update_note(
+                    &note.summary.id,
+                    NotePatch {
+                        pinned: Some(true),
+                        ..NotePatch::default()
+                    },
+                )
+                .expect_err("moved dir refuses writes");
+            for error in [read, write] {
+                let json = error.to_json();
+                assert_eq!(json["error"]["code"], "io");
+                assert_eq!(json["error"]["retryable"], false);
+                assert_eq!(json["error"]["moved_to"], "/new/library");
+                assert!(error.message.contains("moved to /new/library"));
+                assert!(error.message.contains("restart"));
+                assert!(error.message.contains("--data-dir"));
+            }
+        }
+    }
+
+    #[test]
+    fn following_settings_that_still_name_the_old_folder_is_a_final_error() {
+        let home = tempfile::tempdir().expect("home");
+        let dirs = AppDirs::rooted_at(home.path());
+        let service = McpService::open_in(dirs, &ServiceOptions::default(), true).expect("open");
+        std::fs::write(
+            service.data_dir().join(MOVED_MARKER_FILE_NAME),
+            "/new/library\n",
+        )
+        .expect("write moved marker");
+
+        let error = service.info().expect_err("nowhere to follow");
+        assert_eq!(error.kind, ErrorKind::Io);
+        assert!(!error.kind.is_retryable());
+    }
+
+    #[test]
+    fn appending_past_the_size_limit_changes_nothing() {
+        let (_home, service, events) = service();
+        let body = "x".repeat(MAX_TEXT_BYTES as usize - 2);
+        let note = create(&service, &body);
+        taken(&events);
+        let append = |text: &str| {
+            service.append_note(
+                &note.summary.id,
+                &AppendText {
+                    text: text.into(),
+                    ..AppendText::default()
+                },
+            )
+        };
+
+        let error = append("yy").expect_err("separator plus text is one byte over");
+        assert_eq!(error.kind, ErrorKind::InvalidInput);
+        assert!(error.message.contains("too large"));
+        let stored = service.get_note(&note.summary.id).expect("get");
+        assert_eq!(stored.body.len(), body.len());
+        assert_eq!(stored.summary.updated_at, note.summary.updated_at);
+        assert!(taken(&events).is_empty());
+
+        let full = append("y").expect("exactly the limit");
+        assert_eq!(full.note.body.len() as u64, MAX_TEXT_BYTES);
     }
 
     #[test]

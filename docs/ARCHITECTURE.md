@@ -88,7 +88,7 @@ compiled only once.
 | --- | --- |
 | `model` | `NoteId` (UUIDv7, so ids sort by creation time), `Note`, `NoteColor` (six paper colors), `NoteKind` (`Sticky` / `Tile`), `ViewMode` (`Edit` / `Split` / `Preview`), `NoteGeometry` (sanitized so NaN or negative sizes never reach disk), `CategoryName`, `search_notes` and `display_order`. |
 | `storage` | `AppDirs` (platform folders, or everything under one root), the `NoteStore` trait, `InMemoryNoteStore` for tests, `FsNoteStore` (production), `write_atomic`, `remove_file` with `DeleteMode::{Trash, Permanent}`, and `migrate_data_dir`. |
-| `config` | `AppConfig` persisted as JSON. Every field is `#[serde(default)]`, so older files keep loading. `schema_version` tracks the format. Values are clamped (`sanitized`) on load. A malformed file is an error, never a silent reset. |
+| `config` | `AppConfig` persisted as JSON. Every field is `#[serde(default)]`, so older files keep loading. `schema_version` tracks the format. Values are clamped (`sanitized`) on load, and fields are read one by one, so an invalid value resets only itself (the GUI backs the file up first). A file that is not a JSON object, or a non-string `data_dir_override`, is an error, never a silent reset. |
 | `markdown` | `parse_options()` (GFM plus front matter), `derive_title`, `excerpt`, `word_count` (CJK-aware), `toggle_task_checkbox` (a byte-exact edit), `extract_local_images`, and the `format` submodule behind the editor toolbar (`apply_format`, `FormatAction`). |
 | `i18n` | `Locale` (`en`, `zh-TW`, `zh-CN`) and `TextKey`, a compile-time translation table in which every key must name all three translations or the crate does not build. Tags match `gpui-component`'s own locale keys. |
 | `error` | `CoreError`, which carries the offending path for every I/O and JSON failure. |
@@ -101,8 +101,8 @@ compiled only once.
 <data dir>/
 ├── notes/<uuid>.md       Markdown body only, readable by any editor
 ├── meta/<uuid>.json      sidecar: kind, color, geometry, always_on_top, category,
-│                         pinned, tile_open, title_override, created_at, updated_at,
-│                         schema_version
+│                         pinned, tile_open, shaded, title_override, created_at,
+│                         updated_at, body_hash, schema_version
 ├── images/<uuid>.<ext>   pasted or imported images (png, jpg, jpeg, webp, gif, svg)
 ├── categories.json       category names, so empty categories persist
 └── .seeded               first-run marker: the welcome note was handled
@@ -124,16 +124,29 @@ Every file write goes through `storage::write_atomic`:
    a power loss. This is best effort: some network and FUSE filesystems refuse
    it, and Windows has no portable equivalent.
 
+On Unix, new files are private to the user (`0600`), and a replaced file keeps
+the permissions it had.
+
 Around that primitive, `FsNoteStore` adds:
 
 - **Body before sidecar.** A crash between the two writes leaves a note with
   stale or missing metadata, never an orphaned sidecar without its body.
 - **Skip unchanged writes.** Identical content is not rewritten, which keeps
   file timestamps and sync tools quiet.
-- **Self-healing reads.** A missing sidecar is synthesized from file times, and
-  an unparsable one falls back to defaults with a warning. Other I/O errors
-  propagate, so a transient failure never causes the next save to overwrite
-  real metadata with defaults.
+- **Self-healing reads.** A missing sidecar is synthesized from file times. In
+  a damaged one only the fields that do not fit fall back to defaults; one that
+  is not JSON at all is kept as `meta/<uuid>.json.corrupt` when the note is next
+  saved. Other I/O errors propagate, so a transient failure never causes the
+  next save to overwrite real metadata with defaults.
+- **External edits are noticed.** The sidecar stores a hash of the body its
+  `updated_at` belongs to. If the note file holds something else, another
+  program wrote it, and the note loads with a later `updated_at` (the file's
+  modification time, but always past the stored one). Sidecars written before
+  `body_hash` existed gain this with their next save.
+- **Unreadable is not deleted.** `list_all` reports notes that exist but cannot
+  be read (another encoding, a file lock) apart from the readable ones. The GUI
+  keeps showing them as last seen, and the CLI and MCP server fail with the
+  reason instead of "not found".
 - **Crash leftovers are swept.** Temp files older than one hour are removed
   when the store opens. Younger ones may belong to an in-flight write and are
   left alone.
@@ -151,9 +164,10 @@ Around that primitive, `FsNoteStore` adds:
 - **Conservative image clean-up.** `clean_unused_images` moves images that no
   note references to the OS trash, and never touches images written during the
   current session, because the note that references a just-pasted image may
-  not be saved yet.
+  not be saved yet. A note it cannot read or decode stops the whole run.
 - **Safe migration.** `migrate_data_dir` copies `notes/`, `meta/`, `images/`,
-  `categories.json` and `.seeded`, and verifies every file byte for byte. It
+  `categories.json` and `.seeded`, flushes every file to disk (the source is
+  marked as moved right afterwards) and verifies it byte for byte. It
   refuses to copy into the source or one of its subdirectories, or into a
   folder that already holds Floret data. It rolls back on failure and never
   modifies the source (see [Cross-process concurrency](#cross-process-concurrency)
@@ -204,8 +218,12 @@ and the rules below keep the files consistent.
    folder it is read-only in-process and holds a shared `WriterHold` lock on
    the source, so writers elsewhere wait and then fail with `busy`. Once the
    new folder is in use, the old one gets a `.floret-moved` marker naming the
-   new location, and every later operation on it fails with `DataDirMoved`
-   (mapped to `busy`, exit `5`, `retryable: true`).
+   new location, and every later operation on it fails with `DataDirMoved`.
+   A caller that takes the folder from the settings finds the new one by
+   trying again: `floret-mcp` does so by itself, `floret-cli` reports `busy`
+   (exit `5`, `retryable: true`). One started with `--data-dir` would only
+   find the old folder again, so it gets a non-retryable `io` error with
+   `moved_to` instead.
 8. **Tile flags are edge-triggered.** A reload opens or closes tiles only
    for notes whose `tile_open` changed since the previous snapshot, so tiles
    hidden with "hide notes" stay hidden.
@@ -218,8 +236,8 @@ and the rules below keep the files consistent.
   it, not from a later GUI save.
 - **`updated_at` tracks content only.** Category, color, pin, tile and
   geometry changes leave it unchanged, so `--if-unmodified-since` detects
-  body and title edits only; invariant 3 keeps concurrent metadata edits
-  from clobbering each other.
+  body and title edits only (body edits by other programs included);
+  invariant 3 keeps concurrent metadata edits from clobbering each other.
 - **Deleting a note elsewhere discards unsaved text in its open editor.**
 - **Best-effort file watching.** `floret-platform::watcher::DataDirWatcher`
   watches `notes/*.md`, `meta/*.json` and `categories.json` (debounced at

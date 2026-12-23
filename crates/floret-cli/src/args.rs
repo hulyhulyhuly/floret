@@ -10,6 +10,11 @@ const ID_HELP: &str = "Note id: the full UUID or a unique prefix of at least 4 h
 const IF_UNMODIFIED_HELP: &str = "Fail with exit code 4, changing nothing, if the note's content \
      was edited after this RFC 3339 time (its `updated_at` from an earlier read)";
 
+const SEARCH_HELP: &str = "Search query; every clause must match (case-insensitive): words, \
+     \"quoted phrases\", #tag or tag:x, color:gray, is:pinned, is:tile, has:todo|open|done, \
+     cat:x or category:x. A leading - negates (-v excludes notes containing v); quote to search \
+     literally (the quotes must reach floret-cli, e.g. '\"-v\"')";
+
 #[derive(Debug, Parser)]
 #[command(
     name = "floret-cli",
@@ -20,7 +25,8 @@ const IF_UNMODIFIED_HELP: &str = "Fail with exit code 4, changing nothing, if th
         app is told about every change and shows it at once.\n\n\
         Exit codes: 0 success, 1 I/O or internal error, 2 usage or invalid input, \
         3 note/category/task not found or ambiguous id, 4 conflict (--if-unmodified-since), \
-        5 busy (data folder locked or moved; retryable), 6 Floret app is not running.",
+        5 busy (data folder locked or moved; retryable), 6 Floret app is not running. \
+        A library moved away from --data-dir exits 1 instead: pass the new folder.",
     propagate_version = true
 )]
 pub struct Cli {
@@ -101,10 +107,9 @@ pub enum NoteCommand {
         #[arg(long, value_name = "TIME", value_parser = parse_time, help = IF_UNMODIFIED_HELP)]
         if_unmodified_since: Option<DateTime<Utc>>,
     },
-    /// Find notes whose title, body or category contain every word
+    /// Find notes matching a search query
     Search {
-        /// Words to look for (case-insensitive, any order)
-        #[arg(allow_hyphen_values = true)]
+        #[arg(help = SEARCH_HELP, allow_hyphen_values = true)]
         query: String,
         /// Only notes in this category
         #[arg(long, value_name = "NAME")]
@@ -137,8 +142,7 @@ pub struct ListArgs {
     /// Only notes shown as desktop tiles
     #[arg(long)]
     pub tile_open: bool,
-    /// Only notes containing every word of this text
-    #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
+    #[arg(long, value_name = "QUERY", allow_hyphen_values = true, help = SEARCH_HELP)]
     pub search: Option<String>,
     /// Show at most this many notes
     #[arg(long, value_name = "N")]

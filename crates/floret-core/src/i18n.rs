@@ -51,7 +51,8 @@ impl Locale {
     }
 
     /// Best-effort match of an OS or user supplied tag such as `en-US`,
-    /// `zh_TW.UTF-8` or `zh-Hant-HK`. Returns `None` for unsupported languages.
+    /// `zh_TW.UTF-8` or `zh-Hant-HK`. A Chinese script subtag outranks the
+    /// region. Returns `None` for unsupported languages.
     pub fn from_tag(tag: &str) -> Option<Self> {
         let normalized = tag
             .split('.')
@@ -63,7 +64,13 @@ impl Locale {
         match parts.next()? {
             "en" => Some(Self::English),
             "zh" => {
-                let traditional = parts.any(|p| matches!(p, "hant" | "tw" | "hk" | "mo"));
+                // `zh-Hans-HK` reads Simplified, so the region only counts
+                // when no script is named.
+                let script = parts.clone().find(|p| matches!(*p, "hans" | "hant"));
+                let traditional = match script {
+                    Some(script) => script == "hant",
+                    None => parts.any(|p| matches!(p, "tw" | "hk" | "mo")),
+                };
                 Some(if traditional {
                     Self::TraditionalChinese
                 } else {
@@ -465,6 +472,31 @@ mod tests {
         assert_eq!(Locale::from_tag("zh"), Some(Locale::SimplifiedChinese));
         assert_eq!(Locale::from_tag("fr-FR"), None);
         assert_eq!(Locale::resolve(""), Locale::English);
+    }
+
+    #[test]
+    fn chinese_script_outranks_region() {
+        for tag in ["zh-Hans-HK", "zh-Hans-TW", "zh_Hans_MO", "zh-Hans"] {
+            assert_eq!(
+                Locale::from_tag(tag),
+                Some(Locale::SimplifiedChinese),
+                "{tag}"
+            );
+        }
+        for tag in ["zh-Hant-CN", "zh-Hant-SG", "zh-Hant", "zh-HK", "zh-MO"] {
+            assert_eq!(
+                Locale::from_tag(tag),
+                Some(Locale::TraditionalChinese),
+                "{tag}"
+            );
+        }
+        for tag in ["zh-CN", "zh-SG"] {
+            assert_eq!(
+                Locale::from_tag(tag),
+                Some(Locale::SimplifiedChinese),
+                "{tag}"
+            );
+        }
     }
 
     #[test]

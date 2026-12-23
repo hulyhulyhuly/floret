@@ -26,19 +26,24 @@ use crate::model::{Note, NoteColor};
 /// - Top-level YAML front matter `tags:` entries (inline `[a, b]` flow lists,
 ///   multiline `- a` block lists, or scalar / comma-separated values), stripping
 ///   optional surrounding quotes and a leading `#`.
-/// - Inline `#tag` tokens in prose (ASCII and Unicode letters/digits plus `-`,
-///   `_`, `/`), preceded by start-of-line/block, whitespace or opening/CJK
-///   punctuation.
+/// - Inline `#tag` tokens in prose: a Unicode letter or digit followed by any of
+///   letters, digits, combining marks, `-`, `_`, `/`. The `#` must be preceded
+///   by start-of-line/block, whitespace, an opening bracket or quote, CJK
+///   punctuation, or one of `) ] } ! , ;`.
 ///
 /// Explicitly ignored:
 /// - Markdown heading markers (`# Heading`, `## Heading`)
 /// - URL fragments (`https://example.com#frag`, `[link](url#frag)`)
-/// - Hex color codes (`#fff`, `#1a2b3c`, `#12345678`)
-/// - Anything inside fenced/indented code blocks, inline code spans, raw HTML
-///   or math spans.
+/// - Hex color codes of 3, 6 or 8 digits (`#fff`, `#1a2b3c`, `#12345678`). The
+///   4-digit `#RGBA` form is deliberately kept as a tag, because `#cafe`,
+///   `#face` or `#2026` are far more likely to be meant as tags than colors.
+/// - A `#` written as a backslash escape (`\#`) or character reference
+///   (`&#35;`, `&num;`)
+/// - Anything inside fenced/indented code blocks, inline code spans or raw HTML.
+///   Math syntax is not enabled in the parser, so `$...$` is ordinary prose.
 pub fn extract_tags(body: &str) -> Vec<String> {
     match crate::markdown::parse(body) {
-        Some(root) => extract_tags_from_ast(&root),
+        Some(root) => extract_tags_from_ast(&root, body),
         None => Vec::new(),
     }
 }
@@ -158,7 +163,9 @@ impl SearchQuery {
                 Predicate::Tag(target) => {
                     let note_tags = tags.get_or_insert_with(|| {
                         let root = ast.get_or_insert_with(|| crate::markdown::parse(&note.body));
-                        root.as_ref().map(extract_tags_from_ast).unwrap_or_default()
+                        root.as_ref()
+                            .map(|root| extract_tags_from_ast(root, &note.body))
+                            .unwrap_or_default()
                     });
                     note_tags.iter().any(|t| t == target)
                 }
@@ -200,7 +207,9 @@ impl SearchQuery {
 /// If `query` already contains a positive filter matching `tag` (`#tag` or
 /// `tag:tag`, case-insensitively), every matching positive token is removed.
 /// Otherwise `#tag` (or `tag:"..."` when `tag` contains whitespace or cannot
-/// parse as bare `#tag`) is appended.
+/// parse as bare `#tag`) is appended. If the query ends inside an unterminated
+/// quote, the new filter is inserted before that token instead, since anything
+/// appended after it would become part of the quoted text.
 pub fn toggle_tag_in_query(query: &str, tag: &str) -> String {
     let target = normalize_tag_lookup(tag);
     if target.is_empty() {
@@ -210,6 +219,9 @@ pub fn toggle_tag_in_query(query: &str, tag: &str) -> String {
     let tokens = scan_raw_tokens(query);
     let mut kept: Vec<&str> = Vec::with_capacity(tokens.len() + 1);
     let mut removed = false;
+    // Only the last token can be unterminated: an open quote swallows the rest
+    // of the input.
+    let ends_in_quote = tokens.last().is_some_and(|token| token.unterminated);
     for token in tokens {
         let is_matching_positive_tag = matches!(
             parse_clause(token.slice),
@@ -226,18 +238,14 @@ pub fn toggle_tag_in_query(query: &str, tag: &str) -> String {
     }
 
     if removed {
-        kept.join(" ")
-    } else {
-        let formatted = format_tag_token(&target);
-        if kept.is_empty() {
-            formatted
-        } else {
-            let mut out = kept.join(" ");
-            out.push(' ');
-            out.push_str(&formatted);
-            out
-        }
+        return kept.join(" ");
     }
+    let formatted = format_tag_token(&target);
+    // Inserting in front leaves the user's text untouched. Closing the quote
+    // instead would fail after a trailing `\`, which would escape it.
+    let at = kept.len() - usize::from(ends_in_quote);
+    kept.insert(at, &formatted);
+    kept.join(" ")
 }
 
 fn normalize_tag_lookup(tag: &str) -> String {
@@ -261,14 +269,20 @@ fn format_tag_token(tag: &str) -> String {
 
 // ----- Tag extraction from mdast --------------------------------------------
 
-fn extract_tags_from_ast(root: &Node) -> Vec<String> {
+/// `source` must be the text `root` was parsed from.
+fn extract_tags_from_ast(root: &Node, source: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    walk_block_for_tags(root, &mut seen, &mut out);
+    walk_block_for_tags(root, source, &mut seen, &mut out);
     out
 }
 
-fn walk_block_for_tags(node: &Node, seen: &mut HashSet<String>, out: &mut Vec<String>) {
+fn walk_block_for_tags(
+    node: &Node,
+    source: &str,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<String>,
+) {
     match node {
         Node::Yaml(yaml) => extract_yaml_tags(&yaml.value, seen, out),
         // Skip non-prose / metadata / code blocks completely.
@@ -287,7 +301,7 @@ fn walk_block_for_tags(node: &Node, seen: &mut HashSet<String>, out: &mut Vec<St
         | Node::Table(_)
         | Node::TableRow(_) => {
             for child in node.children().into_iter().flatten() {
-                walk_block_for_tags(child, seen, out);
+                walk_block_for_tags(child, source, seen, out);
             }
         }
         // Leaf blocks (Paragraph, Heading, TableCell, etc.): scan inline text
@@ -295,19 +309,27 @@ fn walk_block_for_tags(node: &Node, seen: &mut HashSet<String>, out: &mut Vec<St
         // already been stripped by the Markdown parser.
         leaf => {
             let mut prev_char = None;
-            walk_inline_for_tags(leaf, &mut prev_char, seen, out);
+            walk_inline_for_tags(leaf, source, &mut prev_char, seen, out);
         }
     }
 }
 
 fn walk_inline_for_tags(
     node: &Node,
+    source: &str,
     prev_char: &mut Option<char>,
     seen: &mut HashSet<String>,
     out: &mut Vec<String>,
 ) {
     match node {
-        Node::Text(text) => scan_text_for_tags(&text.value, prev_char, seen, out),
+        Node::Text(text) => {
+            let raw = text
+                .position
+                .as_ref()
+                .map(|p| text_source(source, p.start.offset, p.end.offset))
+                .unwrap_or_default();
+            scan_text_for_tags(&text.value, &escaped_hashes(raw), prev_char, seen, out);
+        }
         Node::Break(_) => *prev_char = Some('\n'),
         // Inline code, links (including GFM autolinks), images, HTML and math
         // are not prose tags; leave a non-boundary marker so adjacent `#foo`
@@ -324,21 +346,96 @@ fn walk_inline_for_tags(
         // forward the boundary character across their inline children.
         other => {
             for child in other.children().into_iter().flatten() {
-                walk_inline_for_tags(child, prev_char, seen, out);
+                walk_inline_for_tags(child, source, prev_char, seen, out);
             }
         }
     }
 }
 
+/// The source of the text node spanning `start..end`.
+///
+/// markdown-rs starts a node that opens with a backslash escape *after* the
+/// backslash. An odd run of backslashes before `start` means one was left out.
+fn text_source(source: &str, start: usize, end: usize) -> &str {
+    let before = source.get(..start).unwrap_or_default();
+    let backslashes = before.len() - before.trim_end_matches('\\').len();
+    source.get(start - backslashes % 2..end).unwrap_or_default()
+}
+
+/// For every `#` that the Markdown `source` of a text node contributes to its
+/// value, in order, records whether it was written as an escape or character
+/// reference.
+///
+/// The parsed value no longer shows this, and its byte offsets drift from the
+/// source after any escape, reference or stripped line prefix. None of those
+/// reorder the `#` characters, so they are matched by ordinal.
+fn escaped_hashes(source: &str) -> Vec<bool> {
+    let mut hashes = Vec::new();
+    let mut rest = source;
+    while let Some(ch) = rest.chars().next() {
+        let mut len = ch.len_utf8();
+        match ch {
+            '#' => hashes.push(false),
+            // Consume the escaped punctuation too, so that in `\\&#35;` the
+            // second backslash does not escape the `&`.
+            '\\' => {
+                if let Some(next) = rest[len..].chars().next()
+                    && next.is_ascii_punctuation()
+                {
+                    if next == '#' {
+                        hashes.push(true);
+                    }
+                    len += next.len_utf8();
+                }
+            }
+            '&' => {
+                if rest.starts_with("&num;") {
+                    hashes.push(true);
+                    len = "&num;".len();
+                } else if let Some((code, reference_len)) = numeric_reference(rest) {
+                    // The `#` of the reference syntax never reaches the value.
+                    if code == u32::from('#') {
+                        hashes.push(true);
+                    }
+                    len = reference_len;
+                }
+            }
+            _ => {}
+        }
+        rest = &rest[len..];
+    }
+    hashes
+}
+
+/// Code point and byte length of a `&#35;` / `&#x23;` reference at the start of
+/// `s`, using the CommonMark digit limits.
+fn numeric_reference(s: &str) -> Option<(u32, usize)> {
+    let body = s.strip_prefix("&#")?;
+    let (digits, radix, max) = match body.strip_prefix(['x', 'X']) {
+        Some(hex) => (hex, 16, 6),
+        None => (body, 10, 7),
+    };
+    let count = digits.find(|c: char| !c.is_digit(radix))?;
+    if !(1..=max).contains(&count) || !digits[count..].starts_with(';') {
+        return None;
+    }
+    let code = u32::from_str_radix(&digits[..count], radix).ok()?;
+    Some((code, s.len() - digits.len() + count + 1))
+}
+
 fn scan_text_for_tags(
     text: &str,
+    escaped: &[bool],
     prev_char: &mut Option<char>,
     seen: &mut HashSet<String>,
     out: &mut Vec<String>,
 ) {
+    let mut escaped = escaped.iter();
     let mut iter = text.char_indices().peekable();
     while let Some((idx, ch)) = iter.next() {
-        if ch == '#' && is_tag_boundary(*prev_char) {
+        // Advance once per `#`, whether or not it can start a tag.
+        let is_escaped = ch == '#' && escaped.next() == Some(&true);
+        if ch == '#' && !is_escaped && is_tag_boundary(*prev_char) {
             let start = idx + '#'.len_utf8();
             if let Some(&(_, first)) = iter.peek()
                 && first.is_alphanumeric()
@@ -374,26 +471,107 @@ fn is_tag_boundary(prev: Option<char>) -> bool {
             c,
             '(' | '['
                 | '{'
+                // ASCII closers and list separators. `. ? :` are left out
+                // because of `this.#field`, `page?#anchor` and `Type::#name`;
+                // quotes because of `"#selector"`.
+                | ')'
+                | ']'
+                | '}'
+                | '!'
+                | ','
+                | ';'
                 | '（'
+                | '）'
                 | '【'
+                | '】'
                 | '「'
+                | '」'
                 | '『'
+                | '』'
                 | '《'
+                | '》'
                 | '〈'
+                | '〉'
                 | '〔'
+                | '〕'
                 | '“'
+                | '”'
                 | '‘'
+                | '’'
                 | '，'
                 | '、'
                 | '：'
                 | '；'
                 | '。'
+                | '！'
+                | '？'
+                | '…'
+                | '・'
         ),
     }
 }
 
+/// Whether `c` may continue a tag (the first character must be alphanumeric).
 fn is_tag_char(c: char) -> bool {
-    c.is_alphanumeric() || matches!(c, '-' | '_' | '/')
+    c.is_alphanumeric() || matches!(c, '-' | '_' | '/') || is_combining_mark(c)
+}
+
+/// Combining marks, without which decomposed accents and Indic or Thai words
+/// would be cut short. `char::is_alphanumeric` covers only the alphabetic vowel
+/// signs, not diacritics, viramas, nuktas or tone marks, and std exposes no
+/// general category.
+///
+/// Covers the common combining blocks. A range may run across letters, digits
+/// and unassigned code points, but never across punctuation or symbols.
+fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{036F}'
+            | '\u{0483}'..='\u{0489}'
+            | '\u{0591}'..='\u{05BD}'
+            | '\u{05BF}'
+            | '\u{05C1}'..='\u{05C2}'
+            | '\u{05C4}'..='\u{05C5}'
+            | '\u{05C7}'
+            | '\u{0610}'..='\u{061A}'
+            | '\u{064B}'..='\u{065F}'
+            | '\u{0670}'
+            | '\u{06D6}'..='\u{06DC}'
+            | '\u{06DF}'..='\u{06E8}'
+            | '\u{06EA}'..='\u{06ED}'
+            | '\u{0900}'..='\u{0963}'
+            | '\u{0981}'..='\u{09E3}'
+            | '\u{09FE}'..='\u{0A75}'
+            | '\u{0A81}'..='\u{0AE3}'
+            | '\u{0AFA}'..='\u{0B63}'
+            | '\u{0B82}'..='\u{0BD7}'
+            | '\u{0C00}'..='\u{0C63}'
+            | '\u{0C81}'..='\u{0C83}'
+            | '\u{0CBC}'..='\u{0D4D}'
+            | '\u{0D57}'..='\u{0D63}'
+            | '\u{0D81}'..='\u{0DF3}'
+            | '\u{0E31}'..='\u{0E3A}'
+            | '\u{0E47}'..='\u{0E4E}'
+            | '\u{0EB1}'..='\u{0ECE}'
+            | '\u{0F18}'..='\u{0F19}'
+            | '\u{0F35}'
+            | '\u{0F37}'
+            | '\u{0F39}'
+            | '\u{0F3E}'..='\u{0F84}'
+            | '\u{0F86}'..='\u{0FBC}'
+            | '\u{0FC6}'
+            | '\u{102B}'..='\u{103E}'
+            | '\u{1056}'..='\u{109D}'
+            | '\u{17B4}'..='\u{17D3}'
+            | '\u{17DD}'
+            | '\u{1AB0}'..='\u{1ACE}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20F0}'
+            | '\u{302A}'..='\u{302F}'
+            | '\u{3099}'..='\u{309A}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
 }
 
 /// Matches CSS hex colors (`#RGB`, `#RRGGBB`, `#RRGGBBAA`) so inline color
@@ -433,18 +611,23 @@ fn extract_yaml_tags(yaml: &str, seen: &mut HashSet<String>, out: &mut Vec<Strin
         let value = rest.trim();
         if let Some(after_open) = value.strip_prefix('[') {
             // Inline flow list `[a, b]` (also supports multiline `[...\n...]`).
-            let mut flow = after_open.to_owned();
+            // Comments are stripped line by line: once joined, a comment would
+            // swallow the items on the following lines.
+            let mut flow = strip_yaml_trailing_comment(after_open).to_owned();
             while !has_unquoted_char(&flow, ']') && i + 1 < lines.len() {
                 i += 1;
                 flow.push(' ');
-                flow.push_str(lines[i].trim());
+                flow.push_str(strip_yaml_trailing_comment(lines[i].trim()));
             }
             let inner = slice_before_unquoted_char(&flow, ']');
             for item in split_unquoted_commas(inner) {
                 push_frontmatter_tag(item, seen, out);
             }
             i += 1;
-        } else if value.is_empty() || value.starts_with('#') {
+        } else if value.is_empty()
+            || (value.starts_with('#')
+                && (!starts_with_hash_tag(value) || block_list_follows(&lines[i + 1..])))
+        {
             // Multiline block list:
             // tags:
             //   - a
@@ -480,6 +663,22 @@ fn extract_yaml_tags(yaml: &str, seen: &mut HashSet<String>, out: &mut Vec<Strin
             i += 1;
         }
     }
+}
+
+fn starts_with_hash_tag(value: &str) -> bool {
+    value
+        .strip_prefix('#')
+        .is_some_and(|rest| rest.starts_with(char::is_alphanumeric))
+}
+
+/// Whether the next significant line is a `- item`, which makes a `#...` value
+/// after `tags:` a comment on a block list rather than a scalar tag.
+fn block_list_follows(lines: &[&str]) -> bool {
+    lines
+        .iter()
+        .map(|line| line.trim())
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .is_some_and(|line| line == "-" || line.starts_with("- ") || line.starts_with("-\t"))
 }
 
 fn push_frontmatter_tag(raw: &str, seen: &mut HashSet<String>, out: &mut Vec<String>) {
@@ -624,12 +823,12 @@ fn split_unquoted_commas(s: &str) -> Vec<&str> {
     parts
 }
 
-/// Strips a trailing `# comment` preceded by whitespace outside quotes (where
-/// `#` is followed by whitespace or end-of-line), while keeping leading or
-/// comma-separated `#tag` tokens intact.
+/// Strips a `# comment` that starts the text or follows whitespace, outside
+/// quotes (where `#` is followed by whitespace or end-of-line), while keeping
+/// leading or comma-separated `#tag` tokens intact.
 fn strip_yaml_trailing_comment(s: &str) -> &str {
     let mut quote: Option<char> = None;
-    let mut prev_space = false;
+    let mut prev_space = true;
     let mut chars = s.char_indices().peekable();
     while let Some((idx, ch)) = chars.next() {
         match quote {
@@ -711,6 +910,8 @@ impl TaskSummary {
 #[derive(Debug, Clone, Copy)]
 struct RawToken<'a> {
     slice: &'a str,
+    /// The input ended inside this token's quotes.
+    unterminated: bool,
 }
 
 fn scan_raw_tokens(raw: &str) -> Vec<RawToken<'_>> {
@@ -760,6 +961,7 @@ fn scan_raw_tokens(raw: &str) -> Vec<RawToken<'_>> {
         }
         tokens.push(RawToken {
             slice: &raw[start..i],
+            unterminated: in_quotes,
         });
     }
 
@@ -1296,5 +1498,196 @@ mod tests {
         assert_eq!(added, "hello tag:\"my tag\"");
         assert!(SearchQuery::parse(&added).has_tag_filter("my tag"));
         assert_eq!(toggle_tag_in_query(&added, "my tag"), "hello");
+    }
+
+    #[test]
+    fn tags_follow_cjk_closing_and_sentence_punctuation() {
+        for prev in "！？）】」』》〉〕”’…・".chars() {
+            let body = format!("前文{prev}#待辦");
+            assert_eq!(extract_tags(&body), vec!["待辦"], "after {prev}");
+        }
+        assert_eq!(extract_tags("太好了！#工作"), vec!["工作"]);
+        assert_eq!(extract_tags("（備註）#待辦"), vec!["待辦"]);
+    }
+
+    #[test]
+    fn tags_follow_selected_ascii_punctuation() {
+        // Closers and list separators end a phrase, so a `#` glued to them is
+        // a new word.
+        for body in [
+            "(note)#todo",
+            "[draft]#todo",
+            "{draft}#todo",
+            "Done!#todo",
+            "first,#todo",
+            "first;#todo",
+        ] {
+            assert_eq!(extract_tags(body), vec!["todo"], "{body}");
+        }
+    }
+
+    #[test]
+    fn ambiguous_prefixes_are_not_tag_boundaries() {
+        for body in [
+            "C#sharp",
+            "issue12#note",
+            "a##b",
+            "example.com/#frag",
+            "?a=1&#frag",
+            "color=#red",
+            "this.#count",
+            "index.html?#top",
+            "Type::#name",
+            "select \"#main\"",
+            "select '#main'",
+            "a>#id",
+            "cafe\u{301}#tag",
+        ] {
+            assert!(extract_tags(body).is_empty(), "{body}");
+        }
+    }
+
+    #[test]
+    fn combining_marks_continue_tags() {
+        // NFD accent, Hindi virama and nukta, Thai, Lao, Khmer, Arabic harakat,
+        // Hebrew points and kana voicing marks.
+        for tag in [
+            "cafe\u{301}",
+            "हिन्दी",
+            "क\u{93c}िताब",
+            "ที่นี่",
+            "ເມືອງ",
+            "ខ្មែរ",
+            "مُحَمَّد",
+            "שָׁלוֹם",
+            "か\u{3099}っこう",
+        ] {
+            let body = format!("see #{tag} now");
+            assert_eq!(extract_tags(&body), vec![tag], "{tag}");
+            let query = format!("#{tag}");
+            assert!(SearchQuery::parse(&query).has_tag_filter(tag), "{tag}");
+            assert!(SearchQuery::parse(&query).matches(&sample_note(&body)));
+            assert_eq!(toggle_tag_in_query("", tag), query);
+        }
+    }
+
+    #[test]
+    fn combining_marks_cannot_start_a_tag_and_punctuation_still_ends_it() {
+        assert!(extract_tags("#\u{301}abc").is_empty());
+        assert!(extract_tags("#\u{94d}").is_empty());
+        // Danda, Thai fongman and Hebrew maqaf sit inside the mark blocks but
+        // are punctuation.
+        assert_eq!(extract_tags("#काम\u{964}"), vec!["काम"]);
+        assert_eq!(extract_tags("#งาน\u{e4f}"), vec!["งาน"]);
+        assert_eq!(extract_tags("#אב\u{5be}גד"), vec!["אב"]);
+    }
+
+    #[test]
+    fn escaped_hashes_are_not_tags() {
+        assert!(extract_tags("請輸入 \\#channel").is_empty());
+        assert!(extract_tags("&#35;dec &#x23;hex &#X0023;upper &num;named").is_empty());
+        assert!(extract_tags("# Title \\#heading").is_empty());
+        // Escapes that open a text node, where the node's position starts one
+        // byte late.
+        assert!(extract_tags("**\\#bold**").is_empty());
+        assert!(extract_tags("\\#start").is_empty());
+        assert!(extract_tags("*a* \\#after ~~\\#old~~").is_empty());
+        assert!(extract_tags("\\\\\\#odd").is_empty());
+        assert_eq!(extract_tags("**\\\\ #kept**"), vec!["kept"]);
+        // An escaped backslash leaves a literal `#` glued to a `\`.
+        assert!(extract_tags("\\\\#tag").is_empty());
+        assert_eq!(extract_tags("\\\\ #tag"), vec!["tag"]);
+        assert!(!SearchQuery::parse("#channel").matches(&sample_note("\\#channel")));
+    }
+
+    #[test]
+    fn escape_detection_survives_offset_drift() {
+        let body =
+            "中文 \\* &amp; \\#一 #二 &#x4E2D; &copy; \\_ \\#three #four &# #five \\&#35;x #six";
+        assert_eq!(extract_tags(body), vec!["二", "four", "five", "six"]);
+
+        // Line prefixes and CRLF are part of the source but not the value.
+        let quoted = "> 引言 \\#a #b\r\n> \\#c #d\r\n\r\n- 項目 \\#e\r\n  #f\r\n";
+        assert_eq!(extract_tags(quoted), vec!["b", "d", "f"]);
+
+        let table = "| a \\| \\#x | #y |\n| - | - |\n| \\#z | \\| #w |\n";
+        assert_eq!(extract_tags(table), vec!["y", "w"]);
+
+        let with_bom = "\u{feff}---\ntags: [fm]\n---\n\n中 \\#no #yes";
+        assert_eq!(extract_tags(with_bom), vec!["fm", "yes"]);
+        assert_eq!(extract_tags("\u{feff}中 \\#no #yes"), vec!["yes"]);
+        assert_eq!(
+            extract_tags("- 中\t\\#no\t#yes\n\n-\t\\#no\t#tab"),
+            vec!["yes", "tab"]
+        );
+    }
+
+    #[test]
+    fn toggling_a_tag_around_an_unterminated_quote() {
+        for typed in [
+            "\"abc",
+            "milk \"abc def ",
+            "-\"abc",
+            "tag:\"my",
+            "\"abc\\",
+            "\"a \\\"b",
+            "\"abc #rust",
+        ] {
+            let on = toggle_tag_in_query(typed, "rust");
+            assert!(SearchQuery::parse(&on).has_tag_filter("rust"), "{on}");
+            assert_eq!(toggle_tag_in_query(&on, "rust"), typed);
+        }
+        assert_eq!(toggle_tag_in_query("a \"b c", "rust"), "a #rust \"b c");
+        // A closed quote still gets the filter appended.
+        assert_eq!(toggle_tag_in_query("\"abc\"", "rust"), "\"abc\" #rust");
+    }
+
+    #[test]
+    fn frontmatter_flow_list_comments_are_stripped_per_line() {
+        assert_eq!(
+            extract_tags("---\ntags: [\na, # first\nb\n]\n---\n"),
+            vec!["a", "b"]
+        );
+        assert_eq!(
+            extract_tags(
+                "---\ntags: [ # open ]\n  # own line, ]\n  a, # ] x\n  b # last\n]\n---\n"
+            ),
+            vec!["a", "b"]
+        );
+        // `#` inside quotes and `#tag` items are not comments.
+        assert_eq!(
+            extract_tags("---\ntags: [\n  \"x # y\",\n  #z, '# w'\n]\n---\n"),
+            vec!["x # y", "z", "w"]
+        );
+    }
+
+    #[test]
+    fn frontmatter_scalar_may_start_with_a_hash_tag() {
+        assert_eq!(
+            extract_tags("---\ntags: #rust, #go\n---\n"),
+            vec!["rust", "go"]
+        );
+        assert_eq!(extract_tags("---\ntags: #rust # note\n---\n"), vec!["rust"]);
+        // Comments on a block list stay comments, with or without a space.
+        for head in ["# comment", "#comment", "#"] {
+            let body = format!("---\ntags: {head}\n\n  # more\n  - a\n---\n");
+            assert_eq!(extract_tags(&body), vec!["a"], "{head}");
+        }
+        assert!(extract_tags("---\ntags: # none yet\ntitle: x\n---\n").is_empty());
+        assert!(extract_tags("---\ntags: #---\n---\n").is_empty());
+    }
+
+    #[test]
+    fn four_digit_hex_looking_words_are_tags() {
+        assert_eq!(
+            extract_tags("#cafe #face #dead #2026 #fffa"),
+            vec!["cafe", "face", "dead", "2026", "fffa"]
+        );
+        assert!(extract_tags("#fff #a1b2c3 #a1b2c3d4").is_empty());
+    }
+
+    #[test]
+    fn dollar_spans_are_ordinary_prose() {
+        assert_eq!(extract_tags("$ #cost $"), vec!["cost"]);
     }
 }

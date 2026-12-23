@@ -164,7 +164,7 @@ fn main() -> ExitCode {
             let notify_mode = NotifyMode::resolve(
                 config.service.home.as_deref(),
                 config.service.data_dir.as_deref(),
-                service.data_dir(),
+                &service.data_dir(),
                 config.no_notify,
                 config.instance_key,
             );

@@ -11,7 +11,7 @@ For prompt-ready operational instructions to give your agent, see [skills/floret
 
 ## 1. Building `floret-mcp` and `floret-cli`
 
-Both `floret-mcp` and `floret-cli` depend only on `floret-core`, `floret-platform` (for single-instance IPC), and standard Rust crates — no GPUI, no WebView, no async runtime, and no display server:
+`floret-mcp` depends on `floret-core` and `floret-platform` (for single-instance IPC); `floret-cli` additionally depends on the `floret-mcp` library for its `mcp` subcommand. Neither needs GPUI, a WebView or a display server, and neither runs an async runtime of its own (on Linux, `floret-platform` does compile a D-Bus stack with an async executor):
 
 ```sh
 cargo build --release -p floret-mcp --bin floret-mcp
@@ -78,7 +78,7 @@ For a read-only or isolated sandbox profile:
   "mcpServers": {
     "floret": {
       "command": "/abs/path/to/floret-mcp",
-      "args": ["--read-only"],
+      "args": ["--read-only", "--no-notify"],
       "env": {
         "FLORET_HOME": "/abs/path/to/floret-sandbox",
         "RUST_LOG": "floret_mcp=info"
@@ -158,26 +158,35 @@ Both `floret-mcp` and `floret-cli` resolve directories identically to the deskto
 Use `FLORET_HOME` or `--home` whenever evaluating an agent or running automated tests so experimental notes never pollute your personal library:
 
 ```sh
-FLORET_HOME="$PWD/.floret-agent" floret-mcp
+FLORET_HOME="$PWD/.floret-agent" floret-mcp --no-notify
 ```
+
+Add `--no-notify` when `FLORET_HOME` is set for the agent but not for the app: notifications would still reach the GUI serving the default library (only an explicit `--home` / `--data-dir` suppresses them automatically).
 
 ---
 
 ## 4. Concurrency Safety
 
-Floret is designed so the desktop GUI, CLI, and MCP server can share one folder without corrupting files or silently clobbering edits:
+Floret is designed so the desktop GUI, CLI, and MCP server can share one folder without corrupting files, and so agents can guard against overwriting each other's or the user's saved edits.
 
-- **Cross-process advisory locking (`.floret.lock`)**: Every read, write, atomic read-modify-write (`update_note`, `append_note`, `open_tile`, `close_tile`), and guarded delete (`delete_note`) acquires `FsNoteStore`'s cross-process advisory lock and checks the `.floret-moved` migration marker. Contended or recently moved libraries fail cleanly with `code: "busy"`, `retryable: true` (CLI exit code `5`).
+**Known limitation:** an editor in the app that holds unsaved text is the last writer: its next save replaces a body change an agent made meanwhile. `if_unmodified_since` only protects against changes saved before the agent's write, not against a later GUI save (see [ARCHITECTURE.md](ARCHITECTURE.md#known-limitations)).
+
+
+- **Cross-process advisory locking (`.floret.lock`)**: Every read, write, atomic read-modify-write (`update_note`, `append_note`, `open_tile`, `close_tile`), and guarded delete (`delete_note`) acquires `FsNoteStore`'s cross-process advisory lock and checks the `.floret-moved` migration marker. A contended library fails cleanly with `code: "busy"`, `retryable: true` (CLI exit code `5`).
+- **Moved libraries**: when the settings chose the data folder, a running MCP server follows the move and retries by itself. With `--data-dir` or `--home` it returns `code: "io"`, `retryable: false` and `moved_to`; restart it (changing the flag if it names the old folder). The CLI resolves the folder on every run, so a move is `busy` (retry), except with `--data-dir`, which is `io` with `moved_to`.
 - **Crash-safe atomic writes**: Every note and metadata write goes to a sibling temp file, is `fsync`ed, and is atomically renamed into place. A reader never sees a half-written file.
 - **Optimistic concurrency (`if_unmodified_since`)**: Every note exposes a full-precision RFC 3339 `updated_at` timestamp. Passing it back as `if_unmodified_since` on `update_note`, `append_note`, `delete_note`, or `floret-cli task toggle` causes the operation to fail without writing (`code: "conflict"`, CLI exit code `4`) if the note's content changed since it was read. The error includes the stored `updated_at` so the agent can re-read, merge, and retry.
 - **Metadata edits preserve `updated_at`**: Filing into a category, recoloring, pinning, or toggling desktop tiles does not bump `updated_at`; only `title` and `body` edits do.
-- **Recoverable deletion**: Deleting through `floret-mcp`, `floret-cli mcp`, or `floret-cli note delete` moves the note to the OS trash/Recycle Bin by default. Permanent deletion (`floret-cli note delete --permanent`) requires the full 36-character UUID rather than a short prefix.
+- **Recoverable deletion**: Deleting through `floret-mcp`, `floret-cli mcp`, or `floret-cli note delete` moves the note to the OS trash/Recycle Bin by default. Permanent deletion (`floret-cli note delete --permanent`) requires a full note UUID (any standard spelling) rather than a short prefix.
 - **Read-only guard**: Starting `floret-mcp --read-only` or `floret-cli mcp --read-only` hides all mutating tools from `tools/list` and rejects any direct write call with `code: "read_only"`.
 - **Live GUI refresh (`NoteNotifier` hook)**: Both standalone `floret-mcp` and `floret-cli mcp` wire Floret's non-electing single-instance IPC notifier by default, forwarding `Reload`, `OpenTile`, `CloseTile`, and `FocusNote` events to a running Floret GUI. Pass `--no-notify` to disable IPC; explicit `--home` or `--data-dir` overrides targeting a non-default library suppress default-app notifications automatically. Library consumers of the `floret-mcp` crate still default to `NoopNotifier` and can inject any custom `NoteNotifier`.
 
 ---
 
 ## 5. CLI vs MCP Capability Matrix
+
+Searching (`search_notes`, `list_notes` `search`, `note search`, `note list --search`) takes a structured query, not a plain word list: words and `"quoted phrases"`, `-` negation, `#tag` / `tag:`, `color:`, `is:pinned|tile`, `has:todo|open|done`, `cat:` / `category:`. So `-v` returns every note **without** `v`; quote it (`"-v"`) to search literally. See [the skill](../skills/floret-notes/SKILL.md#search-syntax) for details. Category names are at most 64 characters.
+
 
 | Capability | `floret-mcp` / `floret-cli mcp` (MCP stdio) | `floret-cli --json` (Shell CLI) |
 | --- | :---: | :---: |
@@ -208,9 +217,9 @@ Both front ends emit `{"error": {"code": "...", "message": "...", "retryable": b
 
 | Code | `retryable` | `floret-cli` Exit | Meaning |
 | --- | :---: | :---: | --- |
-| `io` | `false` | `1` | Filesystem, JSON, or platform directory failure |
+| `io` | `false` | `1` | Filesystem, JSON, or platform directory failure; with `moved_to`, the library moved away from the folder in use |
 | `usage` / `invalid_input` / `read_only` | `false` | `2` | Bad flags, invalid input, oversized body, or `--read-only` |
 | `not_found` / `ambiguous` | `false` | `3` | Missing note/category or ambiguous prefix (includes `candidates`) |
 | `conflict` | `false` | `4` | `if_unmodified_since` guard failed (includes stored `updated_at`) |
-| `busy` | `true` | `5` | Data folder temporarily locked or migrating; retry with backoff |
+| `busy` | `true` | `5` | Data folder temporarily locked or migrating (CLI: also just moved); retry with backoff |
 | `app_not_running` | `false` | `6` | Live Floret desktop instance is not running or not reachable |

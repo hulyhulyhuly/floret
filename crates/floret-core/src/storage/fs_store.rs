@@ -23,7 +23,7 @@ use super::{
 };
 use crate::error::{CoreError, Result};
 use crate::i18n::{Locale, TextKey};
-use crate::model::{CategoryName, Note, NoteColor, NoteGeometry, NoteId, NoteKind};
+use crate::model::{CategoryName, MIN_EDIT_STEP, Note, NoteColor, NoteGeometry, NoteId, NoteKind};
 
 /// Version written into every metadata sidecar, for future migrations.
 const META_SCHEMA_VERSION: u32 = 1;
@@ -59,9 +59,37 @@ struct NoteMeta {
     title_override: Option<String>,
     created_at: Option<DateTime<Utc>>,
     updated_at: Option<DateTime<Utc>>,
+    /// [`body_hash`] of the body `updated_at` belongs to. A different body on
+    /// disk was written by something other than Floret, which did not update
+    /// this file. Absent in sidecars written before the field existed.
+    body_hash: Option<String>,
 }
 
 impl NoteMeta {
+    /// Parses a sidecar, ignoring (with a warning) fields that do not fit: a
+    /// typo in one hand-edited field, or a color a newer version added, must
+    /// not cost the note its category, pin and title. An error means the file
+    /// is not a JSON object at all.
+    fn parse(path: &Path, bytes: &[u8]) -> serde_json::Result<Self> {
+        let bytes = strip_bom(bytes);
+        let strict_error = match serde_json::from_slice(bytes) {
+            Ok(meta) => return Ok(meta),
+            Err(error) => error,
+        };
+        let mut fields: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(bytes)?;
+        // Every field has a default, so an object holding just one of them
+        // parses exactly if that one is valid.
+        fields.retain(|name, value| {
+            let single = serde_json::json!({ name.as_str(): value });
+            serde_json::from_value::<Self>(single)
+                .inspect_err(|error| {
+                    tracing::warn!(path = %path.display(), field = %name, %error, "ignoring invalid note metadata field");
+                })
+                .is_ok()
+        });
+        serde_json::from_value(fields.into()).map_err(|_| strict_error)
+    }
+
     fn from_note(note: &Note, category: &str) -> Self {
         Self {
             schema_version: META_SCHEMA_VERSION,
@@ -77,6 +105,30 @@ impl NoteMeta {
             title_override: note.title_override.clone(),
             created_at: Some(note.created_at),
             updated_at: Some(note.updated_at),
+            body_hash: Some(body_hash(&note.body)),
+        }
+    }
+
+    /// When the content of a note with this sidecar and `body` last changed.
+    ///
+    /// An external edit replaces the note file but not `updated_at` here. The
+    /// file time stands in for it, so the edit counts for sorting and,
+    /// above all, for `--if-unmodified-since`: trusting the stale timestamp
+    /// would let a conditional write overwrite an edit it was meant to
+    /// detect. Sync tools restore old file times, hence at least one step
+    /// past the stored timestamp.
+    fn content_updated_at(&self, body: &str, file_modified: DateTime<Utc>) -> DateTime<Utc> {
+        let Some(stored) = self.updated_at else {
+            return file_modified;
+        };
+        let edited_outside = self
+            .body_hash
+            .as_ref()
+            .is_some_and(|hash| *hash != body_hash(body));
+        if edited_outside {
+            file_modified.max(stored + MIN_EDIT_STEP)
+        } else {
+            stored
         }
     }
 
@@ -93,6 +145,41 @@ impl NoteMeta {
                 tracing::warn!(%id, category = %self.category, "ignoring invalid stored category");
                 None
             }
+        }
+    }
+}
+
+/// A note whose file exists but could not be loaded, e.g. because another
+/// program saved it in a different encoding or keeps it locked.
+#[derive(Debug)]
+pub struct UnreadableNote {
+    pub id: NoteId,
+    pub error: CoreError,
+}
+
+/// Every note of a store; see [`FsNoteStore::list_all`].
+#[derive(Debug, Default)]
+pub struct NoteListing {
+    /// The notes that loaded, ordered by id.
+    pub notes: Vec<Note>,
+    /// The ones that did not. They exist: treating them as deleted would
+    /// close their windows and drop unsaved text.
+    pub unreadable: Vec<UnreadableNote>,
+}
+
+impl NoteListing {
+    /// The ids of every existing note, readable or not.
+    pub fn ids(&self) -> impl Iterator<Item = NoteId> + '_ {
+        let unreadable = self.unreadable.iter().map(|note| note.id);
+        self.notes.iter().map(|note| note.id).chain(unreadable)
+    }
+
+    /// The readable notes, or why `id` could not be read if it is one of the
+    /// others.
+    pub fn into_notes_with(self, id: NoteId) -> Result<Vec<Note>> {
+        match self.unreadable.into_iter().find(|note| note.id == id) {
+            Some(note) => Err(note.error),
+            None => Ok(self.notes),
         }
     }
 }
@@ -115,7 +202,8 @@ impl NoteMeta {
 ///
 /// Reading is self-healing: a note file without a sidecar, or with an
 /// unreadable one, loads with metadata synthesized from file times, and
-/// stray files in the notes directory are skipped with a warning.
+/// stray files in the notes directory are skipped with a warning. A note
+/// edited by another program loads with that edit's time as `updated_at`.
 #[derive(Debug)]
 pub struct FsNoteStore {
     root: PathBuf,
@@ -180,6 +268,10 @@ impl FsNoteStore {
         self.meta_dir().join(format!("{id}.json"))
     }
 
+    fn corrupt_meta_path(&self, id: NoteId) -> PathBuf {
+        self.meta_dir().join(format!("{id}.json.corrupt"))
+    }
+
     fn categories_file(&self) -> PathBuf {
         self.root.join(CATEGORIES_FILE_NAME)
     }
@@ -239,6 +331,27 @@ impl FsNoteStore {
             _dir: dir,
             _local: local,
         })
+    }
+
+    // ----- Reading -----------------------------------------------------
+
+    /// Every note, with the ones that exist but could not be read kept apart
+    /// instead of left out as in [`NoteStore::list`].
+    pub fn list_all(&self) -> Result<NoteListing> {
+        let _guard = self.read_guard()?;
+        let mut listing = NoteListing::default();
+        for id in self.note_ids_unlocked()? {
+            match self.load_unlocked(id) {
+                Ok(note) => listing.notes.push(note),
+                // Deleted by another program since the directory was read.
+                Err(CoreError::NoteNotFound(_)) => {}
+                Err(error) => {
+                    tracing::warn!(%id, %error, "skipping unreadable note");
+                    listing.unreadable.push(UnreadableNote { id, error });
+                }
+            }
+        }
+        Ok(listing)
     }
 
     // ----- Atomic updates ----------------------------------------------
@@ -331,8 +444,9 @@ impl FsNoteStore {
             return Err(CoreError::CategoryExists(new.into_string()));
         }
 
-        // Notes first: if this is interrupted, both names are listed and no
-        // note is lost; the category file is fixed up last.
+        // Notes first: if the process dies here, both names are listed and
+        // no note is lost; the category file is fixed up last. A failed
+        // write puts the notes back, so the rename can be tried again.
         let moved = self.recategorize_unlocked(old, new.as_str())?;
         let mut names = self.read_category_file_unlocked()?;
         match names.iter().position(|name| name.as_str() == old) {
@@ -485,8 +599,8 @@ impl FsNoteStore {
     /// case-insensitively and with or without percent-encoding, links and
     /// reference definitions count, images saved by this store instance are
     /// kept (their note may be unsaved), only files with image extensions
-    /// are touched, and an unreadable note aborts the whole run. Callers
-    /// should flush pending saves first.
+    /// are touched, and an unreadable note (an I/O error or text that is not
+    /// UTF-8) aborts the whole run. Callers should flush pending saves first.
     ///
     /// The write lock is held from the reference scan to the last deletion,
     /// which also blocks [`Self::save_image_bytes`]: an image pasted during
@@ -598,7 +712,7 @@ impl FsNoteStore {
     fn read_meta_unlocked(&self, id: NoteId) -> Result<Option<NoteMeta>> {
         let path = self.meta_path(id);
         match std::fs::read(&path) {
-            Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(bytes) => match NoteMeta::parse(&path, &bytes) {
                 Ok(meta) => Ok(Some(meta)),
                 Err(error) => {
                     tracing::warn!(path = %path.display(), %error, "unreadable note metadata, using defaults");
@@ -622,6 +736,7 @@ impl FsNoteStore {
             tracing::warn!(%id, stored = ?meta.id, "sidecar id does not match file name; using the file name");
         }
         let category = meta.valid_category(id);
+        let updated_at = meta.content_updated_at(&body, times.modified);
         Ok(Note {
             id,
             body,
@@ -635,7 +750,7 @@ impl FsNoteStore {
             shaded: meta.shaded,
             title_override: meta.title_override,
             created_at: meta.created_at.unwrap_or(times.created),
-            updated_at: meta.updated_at.unwrap_or(times.modified),
+            updated_at,
         })
     }
 
@@ -659,7 +774,31 @@ impl FsNoteStore {
     fn write_meta_unlocked(&self, id: NoteId, meta: &NoteMeta) -> Result<()> {
         let path = self.meta_path(id);
         let json = serde_json::to_vec_pretty(meta).map_err(|e| CoreError::json(&path, e))?;
-        write_if_changed(&path, &json)
+        if let Ok(existing) = std::fs::read(&path) {
+            if existing == json {
+                return Ok(());
+            }
+            if !existing.is_empty() && NoteMeta::parse(&path, &existing).is_err() {
+                self.set_aside_corrupt_meta(id, &existing);
+            }
+        }
+        write_atomic(&path, &json)
+    }
+
+    /// Copies a sidecar that is not even a JSON object (say, a hand edit that
+    /// lost a brace) to `<uuid>.json.corrupt` before it is overwritten with
+    /// synthesized metadata, so the user can still recover it. Best effort:
+    /// saving the note matters more.
+    fn set_aside_corrupt_meta(&self, id: NoteId, bytes: &[u8]) {
+        let aside = self.corrupt_meta_path(id);
+        match write_atomic(&aside, bytes) {
+            Ok(()) => {
+                tracing::warn!(path = %aside.display(), "kept a copy of unreadable note metadata");
+            }
+            Err(error) => {
+                tracing::warn!(path = %aside.display(), %error, "could not keep unreadable note metadata");
+            }
+        }
     }
 
     /// Sidecars of existing notes (missing or unreadable ones are skipped).
@@ -673,23 +812,31 @@ impl FsNoteStore {
         Ok(metas)
     }
 
-    /// Moves every note in category `from` to `to`. `updated_at` is left
-    /// alone: filing a note elsewhere is not an edit of its content.
+    /// Moves every note in category `from` to `to`, or none if a sidecar
+    /// cannot be written. `updated_at` is left alone: filing a note elsewhere
+    /// is not an edit of its content.
     fn recategorize_unlocked(&self, from: &str, to: &str) -> Result<usize> {
-        let mut moved = 0;
+        let mut moved: Vec<(NoteId, NoteMeta)> = Vec::new();
         for (id, mut meta) in self.metas_unlocked()? {
-            if meta
-                .valid_category(id)
-                .is_some_and(|name| name.as_str() == from)
-            {
-                meta.schema_version = META_SCHEMA_VERSION;
-                meta.id = Some(id);
-                meta.category = to.to_owned();
-                self.write_meta_unlocked(id, &meta)?;
-                moved += 1;
+            let Some(category) = meta.valid_category(id).filter(|name| name.as_str() == from)
+            else {
+                continue;
+            };
+            meta.schema_version = META_SCHEMA_VERSION;
+            meta.id = Some(id);
+            meta.category = to.to_owned();
+            if let Err(error) = self.write_meta_unlocked(id, &meta) {
+                for (id, mut meta) in moved {
+                    meta.category = category.as_str().to_owned();
+                    if let Err(error) = self.write_meta_unlocked(id, &meta) {
+                        tracing::warn!(%id, %error, "could not move a note back to its category");
+                    }
+                }
+                return Err(error);
             }
+            moved.push((id, meta));
         }
-        Ok(moved)
+        Ok(moved.len())
     }
 
     fn categories_unlocked(&self) -> Result<Vec<CategoryName>> {
@@ -712,7 +859,7 @@ impl FsNoteStore {
     fn read_category_file_unlocked(&self) -> Result<Vec<CategoryName>> {
         let path = self.categories_file();
         let raw: Vec<String> = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+            Ok(bytes) => serde_json::from_slice(strip_bom(&bytes)).unwrap_or_else(|error| {
                 tracing::warn!(path = %path.display(), %error, "unreadable category list, rebuilding it");
                 Vec::new()
             }),
@@ -751,8 +898,10 @@ impl FsNoteStore {
             return Err(CoreError::NoteNotFound(id));
         }
         remove_file(&note_path, mode)?;
-        if let Err(error) = remove_if_exists(&meta_path) {
-            tracing::warn!(path = %meta_path.display(), %error, "note deleted but its sidecar could not be removed");
+        for path in [meta_path, self.corrupt_meta_path(id)] {
+            if let Err(error) = remove_if_exists(&path) {
+                tracing::warn!(path = %path.display(), %error, "note deleted but its sidecar could not be removed");
+            }
         }
         Ok(())
     }
@@ -777,7 +926,10 @@ impl FsNoteStore {
                 continue;
             }
             let bytes = std::fs::read(&path).map_err(|e| CoreError::io(&path, e))?;
-            for image in crate::markdown::extract_local_images(&String::from_utf8_lossy(&bytes)) {
+            // Not lossily: in a file another program saved as UTF-16, no
+            // reference would be recognized and its images would be removed.
+            let body = decode_body(&path, bytes)?;
+            for image in crate::markdown::extract_local_images(&body) {
                 let file = &image[IMAGES_DIR_NAME.len() + 1..];
                 referenced.insert(file.to_lowercase());
                 referenced.insert(percent_decode(file).to_lowercase());
@@ -789,18 +941,10 @@ impl FsNoteStore {
 
 impl NoteStore for FsNoteStore {
     /// All readable notes ordered by id. A note that fails to load is
-    /// skipped with a warning so one damaged file cannot hide all others.
+    /// skipped with a warning so one damaged file cannot hide all others;
+    /// [`FsNoteStore::list_all`] tells those from deleted ones.
     fn list(&self) -> Result<Vec<Note>> {
-        let _guard = self.read_guard()?;
-        let ids = self.note_ids_unlocked()?;
-        let mut notes = Vec::with_capacity(ids.len());
-        for id in ids {
-            match self.load_unlocked(id) {
-                Ok(note) => notes.push(note),
-                Err(error) => tracing::warn!(%id, %error, "skipping unreadable note"),
-            }
-        }
-        Ok(notes)
+        Ok(self.list_all()?.notes)
     }
 
     fn load(&self, id: NoteId) -> Result<Note> {
@@ -1024,6 +1168,24 @@ fn normalize_category(raw: &str) -> Result<Option<CategoryName>> {
     } else {
         CategoryName::new(raw).map(Some)
     }
+}
+
+/// `bytes` without the UTF-8 byte-order mark some editors add, which a JSON
+/// parser rejects.
+fn strip_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix("\u{feff}".as_bytes()).unwrap_or(bytes)
+}
+
+/// Fingerprint of a note body (64-bit FNV-1a, in hex) to notice edits made
+/// by other programs. It is stored on disk, so it must never change between
+/// versions; std's hashers do not promise that. It is no security feature.
+fn body_hash(body: &str) -> String {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let hash = body.bytes().fold(OFFSET_BASIS, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(PRIME)
+    });
+    format!("{hash:016x}")
 }
 
 /// UTF-8 text without a leading byte-order mark (editors such as Notepad
@@ -1307,6 +1469,7 @@ mod tests {
             "title_override",
             "created_at",
             "updated_at",
+            "body_hash",
         ] {
             assert!(keys.contains(&key), "sidecar lacks {key}");
         }
@@ -1395,6 +1558,170 @@ mod tests {
         );
         // A self-healed note can always be saved back.
         store.save(&loaded_foreign).expect("save healed note");
+    }
+
+    #[test]
+    fn one_invalid_sidecar_field_does_not_cost_the_others() {
+        let (_dir, store) = store();
+        let mut note = note_in("body", "Work");
+        note.pinned = true;
+        note.color = NoteColor::Blue;
+        note.title_override = Some("Kept".into());
+        store.save(&note).expect("save");
+
+        let path = store.meta_path(note.id);
+        let json = std::fs::read_to_string(&path).expect("read");
+        // A color of a newer version, a hand-edit typo and a BOM.
+        let edited = json
+            .replace(r#""color": "blue""#, r#""color": "teal""#)
+            .replace(r#""shaded": false"#, r#""shaded": "no""#);
+        assert_ne!(edited, json);
+        std::fs::write(&path, format!("\u{feff}{edited}")).expect("write");
+
+        let expected = Note {
+            color: NoteColor::default(),
+            ..note.clone()
+        };
+        assert_eq!(store.load(note.id).expect("load"), expected);
+
+        // ...and writing the note again makes nothing worse.
+        store
+            .update_note(note.id, |note| {
+                note.always_on_top = true;
+                Ok::<_, CoreError>(true)
+            })
+            .expect("update");
+        let reloaded = store.load(note.id).expect("reload");
+        assert_eq!(reloaded.category, "Work");
+        assert!(reloaded.pinned && reloaded.always_on_top);
+        assert_eq!(reloaded.title_override.as_deref(), Some("Kept"));
+        assert_eq!(reloaded.created_at, note.created_at);
+        assert!(!store.corrupt_meta_path(note.id).exists());
+    }
+
+    #[test]
+    fn category_list_with_a_bom_keeps_empty_categories() {
+        let (_dir, store) = store();
+        store.create_category("Empty").expect("create");
+        let path = store.categories_file();
+        let json = std::fs::read_to_string(&path).expect("read");
+        std::fs::write(&path, format!("\u{feff}{json}")).expect("write");
+        store.create_category("Second").expect("create");
+        assert_eq!(category_names(&store), ["Empty", "Second"]);
+    }
+
+    #[test]
+    fn an_unparsable_sidecar_is_kept_when_it_is_overwritten() {
+        let (_dir, store) = store();
+        let note = Note::new("body");
+        store.save(&note).expect("save");
+        let broken = r#"{ "category": "Work", "#;
+        std::fs::write(store.meta_path(note.id), broken).expect("break");
+
+        store
+            .update_note(note.id, |note| {
+                note.pinned = true;
+                Ok::<_, CoreError>(true)
+            })
+            .expect("update");
+        assert!(store.load(note.id).expect("load").pinned);
+        let aside = store.corrupt_meta_path(note.id);
+        assert_eq!(std::fs::read_to_string(&aside).expect("aside"), broken);
+
+        store
+            .delete(note.id, DeleteMode::Permanent)
+            .expect("delete");
+        assert!(!aside.exists());
+    }
+
+    #[test]
+    fn an_external_edit_moves_updated_at_forward() {
+        let (_dir, store) = store();
+        let mut note = Note::new("original");
+        note.updated_at = Utc
+            .with_ymd_and_hms(2024, 1, 2, 3, 4, 5)
+            .single()
+            .expect("date");
+        store.save(&note).expect("save");
+        assert_eq!(
+            store.load(note.id).expect("load").updated_at,
+            note.updated_at,
+            "Floret's own write is not an external edit, whatever the file time"
+        );
+
+        // An editor: new content, new file time.
+        let path = store.note_path(note.id);
+        std::fs::write(&path, "edited outside").expect("edit");
+        let mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        set_mtime(&path, mtime);
+        let edited = store.load(note.id).expect("load");
+        assert_eq!(edited.updated_at, DateTime::<Utc>::from(mtime));
+        assert_eq!(store.load(note.id).expect("again"), edited, "stable");
+
+        // A sync tool that restores an old file time.
+        set_mtime(&path, SystemTime::UNIX_EPOCH);
+        let synced = store.load(note.id).expect("load");
+        assert!(synced.updated_at > note.updated_at);
+
+        // Changing metadata adopts the edit without looking like a new one.
+        let (stored, _) = store
+            .update_note(note.id, |note| {
+                note.pinned = true;
+                Ok::<_, CoreError>(true)
+            })
+            .expect("update");
+        assert_eq!(stored.updated_at, synced.updated_at);
+        set_mtime(&path, mtime);
+        assert_eq!(
+            store.load(note.id).expect("load").updated_at,
+            synced.updated_at
+        );
+    }
+
+    #[test]
+    fn sidecars_without_a_body_hash_keep_their_timestamp() {
+        let (_dir, store) = store();
+        let note = Note::new("body");
+        store.save(&note).expect("save");
+        let path = store.meta_path(note.id);
+        let mut legacy: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("json");
+        legacy.as_object_mut().expect("object").remove("body_hash");
+        std::fs::write(&path, serde_json::to_vec(&legacy).expect("json")).expect("write");
+        assert_eq!(store.load(note.id).expect("load"), note);
+    }
+
+    #[test]
+    fn body_hash_is_a_fixed_part_of_the_format() {
+        // Published FNV-1a test vectors.
+        assert_eq!(body_hash(""), "cbf29ce484222325");
+        assert_eq!(body_hash("a"), "af63dc4c8601ec8c");
+        assert_eq!(body_hash("foobar"), "85944171f73967e8");
+    }
+
+    #[test]
+    fn unreadable_notes_are_listed_apart_from_deleted_ones() {
+        let (_dir, store) = store();
+        let good = Note::new("good");
+        let bad = Note::new("bad");
+        store.save(&good).expect("save");
+        store.save(&bad).expect("save");
+        // UTF-16, as `>` in Windows PowerShell writes it.
+        std::fs::write(store.note_path(bad.id), b"\xff\xfeb\0a\0d\0").expect("write");
+
+        let listing = store.list_all().expect("list");
+        assert_eq!(listing.ids().collect::<Vec<_>>(), vec![good.id, bad.id]);
+        assert_eq!(listing.notes, vec![good.clone()]);
+        assert!(matches!(
+            listing.into_notes_with(bad.id),
+            Err(CoreError::Io { .. })
+        ));
+        let notes = store
+            .list_all()
+            .expect("list")
+            .into_notes_with(good.id)
+            .expect("readable");
+        assert_eq!(notes, store.list().expect("list"));
     }
 
     #[test]
@@ -2032,6 +2359,65 @@ mod tests {
                 .expect("clean"),
             0
         );
+    }
+
+    #[test]
+    fn clean_up_refuses_to_guess_what_an_undecodable_note_references() {
+        let (_dir, store) = store();
+        let image = store.images_dir().join("x.png");
+        std::fs::write(&image, b"png").expect("image");
+        let utf16: Vec<u8> = "\u{feff}![](images/x.png)"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        std::fs::write(store.note_path(NoteId::new()), utf16).expect("note");
+
+        assert!(
+            store
+                .clean_unused_images_with(DeleteMode::Permanent)
+                .is_err()
+        );
+        assert!(image.exists());
+    }
+
+    #[test]
+    fn a_failed_category_rename_moves_no_note() {
+        let (_dir, store) = store();
+        let first = note_in("first", "Old");
+        let second = note_in("second", "Old");
+        store.save(&first).expect("save");
+        store.save(&second).expect("save");
+
+        // A read-only sidecar stands in for a file another program locks.
+        // On Unix that takes a directory in its place.
+        let blocked = store.meta_path(second.id);
+        let sidecar = std::fs::read(&blocked).expect("read");
+        let block = |on: bool| {
+            #[cfg(windows)]
+            {
+                let mut permissions = std::fs::metadata(&blocked).expect("meta").permissions();
+                permissions.set_readonly(on);
+                std::fs::set_permissions(&blocked, permissions).expect("permissions");
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = if on { 0o500 } else { 0o700 };
+                std::fs::set_permissions(store.meta_dir(), std::fs::Permissions::from_mode(mode))
+                    .expect("permissions");
+            }
+        };
+        block(true);
+        let result = store.rename_category("Old", "New");
+        block(false);
+        // Root ignores file modes; nothing to test then.
+        if result.is_err() {
+            assert_eq!(category_names(&store), ["Old"]);
+            assert_eq!(std::fs::read(&blocked).expect("read"), sidecar);
+            assert_eq!(store.load(first.id).expect("load").category, "Old");
+            assert_eq!(store.rename_category("Old", "New").expect("retry"), 2);
+        }
+        assert_eq!(category_names(&store), ["New"]);
     }
 
     #[test]

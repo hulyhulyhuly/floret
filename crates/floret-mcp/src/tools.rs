@@ -53,6 +53,15 @@ const DESTRUCTIVE_ANNOTATIONS: ToolAnnotations = ToolAnnotations {
 const COLOR_ENUM: [&str; 6] = ["yellow", "green", "blue", "pink", "purple", "gray"];
 const LAYER_ENUM: [&str; 3] = ["normal", "always-on-top", "desktop"];
 
+/// The query language of [`floret_core::search`], as agents need to know it:
+/// without this, searching for `-v` silently means "everything without v".
+const SEARCH_SYNTAX: &str = "Structured query; every clause must match (case-insensitive). \
+    Words and \"quoted phrases\" match text in the title, body or category. A leading - negates \
+    any clause (-draft, -#tag). Filters: #tag or tag:x, color:gray, is:pinned, is:tile, \
+    has:todo (any task), has:open, has:done, cat:x or category:\"my x\" (cat:\"\" is \
+    uncategorized). Quote to search literally: \"-v\" finds the text -v, while -v excludes \
+    every note containing v.";
+
 /// Returns the tool catalog for `tools/list`.
 ///
 /// When `service.is_read_only()` is true, only read-only tools are advertised.
@@ -389,7 +398,7 @@ fn read_only_tools() -> Vec<ToolDefinition> {
                     },
                     "search": {
                         "type": "string",
-                        "description": "Case-insensitive keyword filter; every whitespace-separated word must match title, body, or category."
+                        "description": SEARCH_SYNTAX
                     },
                     "limit": {
                         "type": "integer",
@@ -403,14 +412,14 @@ fn read_only_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "search_notes",
-            description: "Search notes whose title, body, or category contain every whitespace-separated word in `query` (case-insensitive, any order).",
+            description: "Search notes with a structured query (see `query`); every clause must match.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Words to search for (case-insensitive, all words must match)."
+                        "description": SEARCH_SYNTAX
                     },
                     "category": {
                         "type": "string",
@@ -664,6 +673,35 @@ mod tests {
         assert_eq!(refused["isError"], true);
         let payload = decode_tool_payload(&refused);
         assert_eq!(payload["error"]["code"], "read_only");
+    }
+
+    #[test]
+    fn a_leading_hyphen_negates_unless_quoted() {
+        let (_home, service) = test_service(false);
+        for body in ["run it with -v", "vanilla", "milk"] {
+            call(
+                &service,
+                json!({"name": "create_note", "arguments": {"body": body}}),
+            )
+            .expect("create");
+        }
+        let found = |tool: &str, key: &str, query: &str| -> Vec<String> {
+            let result = call(
+                &service,
+                json!({"name": tool, "arguments": { (key): query }}),
+            )
+            .expect("call");
+            decode_tool_payload(&result)["notes"]
+                .as_array()
+                .expect("notes")
+                .iter()
+                .map(|note| note["title"].as_str().expect("title").to_owned())
+                .collect()
+        };
+        for (tool, key) in [("search_notes", "query"), ("list_notes", "search")] {
+            assert_eq!(found(tool, key, "-v"), ["milk"]);
+            assert_eq!(found(tool, key, "\"-v\""), ["run it with -v"]);
+        }
     }
 
     #[test]

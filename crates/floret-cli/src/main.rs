@@ -54,8 +54,7 @@ fn parse_cli(args: &[OsString]) -> Result<Cli, ExitCode> {
         Ok(cli) => Ok(cli),
         Err(error) => {
             if !error.use_stderr() {
-                output::stdout(&error.render().to_string());
-                return Err(ExitCode::SUCCESS);
+                return Err(print_output(&error.render().to_string(), wants_json));
             }
             if wants_json {
                 let err = CliError::usage(error.to_string().trim().to_owned());
@@ -77,6 +76,7 @@ fn run_parsed(cli: Cli, stdin: &mut impl Read, stdin_is_tty: bool) -> ExitCode {
         return report_error(&error, json_mode);
     }
 
+    let pinned_data_dir = cli.data_dir.is_some();
     let outcome = Context::open(
         cli.home.as_deref(),
         cli.data_dir.as_deref(),
@@ -86,19 +86,24 @@ fn run_parsed(cli: Cli, stdin: &mut impl Read, stdin_is_tty: bool) -> ExitCode {
     .and_then(|ctx| commands::run(cli.command, &ctx, stdin));
 
     match outcome {
-        Ok(CommandOutput::Raw(raw)) => {
-            output::stdout(&raw);
-            ExitCode::SUCCESS
+        Ok(CommandOutput::Raw(raw)) => print_output(&raw, json_mode),
+        Ok(CommandOutput::Report(report)) if json_mode => {
+            print_output(&output::json_text(&report.json), json_mode)
         }
-        Ok(CommandOutput::Report(report)) => {
-            if json_mode {
-                output::stdout(&output::json_text(&report.json));
-            } else {
-                output::stdout(&report.text);
-            }
-            ExitCode::SUCCESS
-        }
+        Ok(CommandOutput::Report(report)) => print_output(&report.text, json_mode),
+        Err(error) if pinned_data_dir => report_error(&error.with_pinned_data_dir(), json_mode),
         Err(error) => report_error(&error, json_mode),
+    }
+}
+
+/// Writes a successful run's output; failing to is the run failing.
+fn print_output(text: &str, json_mode: bool) -> ExitCode {
+    match output::stdout(text) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            let error = CliError::new(ErrorKind::Io, format!("failed to write output: {error}"));
+            report_error(&error, json_mode)
+        }
     }
 }
 

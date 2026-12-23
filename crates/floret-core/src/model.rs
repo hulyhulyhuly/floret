@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::str::FromStr;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -37,6 +37,10 @@ impl NoteId {
         hex
     }
 }
+
+/// How far an edit moves [`Note::updated_at`] at the very least, so two
+/// versions of a note never carry the same timestamp.
+pub(crate) const MIN_EDIT_STEP: TimeDelta = TimeDelta::milliseconds(1);
 
 /// Fewest hex digits [`resolve_note_id`] accepts as an id prefix.
 pub const NOTE_ID_PREFIX_MIN_LEN: usize = 4;
@@ -466,8 +470,11 @@ impl Note {
         self.touch();
     }
 
+    /// Marks the content as edited now. The timestamp always moves forward,
+    /// even if the clock was set back since the last edit: optimistic
+    /// concurrency checks compare it and would miss the edit otherwise.
     pub fn touch(&mut self) {
-        self.updated_at = Utc::now();
+        self.updated_at = Utc::now().max(self.updated_at + MIN_EDIT_STEP);
     }
 }
 

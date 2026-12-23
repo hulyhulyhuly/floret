@@ -31,7 +31,9 @@ use std::sync::RwLock;
 use crate::error::{CoreError, Result};
 use crate::model::{Note, NoteId};
 
-pub use fs_store::{FsNoteStore, WriterHold, is_safe_image_file_name, read_bounded};
+pub use fs_store::{
+    FsNoteStore, NoteListing, UnreadableNote, WriterHold, is_safe_image_file_name, read_bounded,
+};
 pub use migrate::migrate_data_dir;
 
 /// Directory of note bodies, relative to the data directory.
@@ -220,6 +222,10 @@ pub(crate) fn write_lock<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_,
 /// crosses filesystems. On Unix the directory is synced after the rename, so
 /// the new directory entry (not just the file contents) survives a power
 /// loss; Windows offers no portable way to sync a directory.
+///
+/// A new file is private to the user on Unix (mode `0600`, as notes should
+/// be); replacing a file keeps the permissions it had, so a shared library
+/// or an export over a public file stays readable to the same people.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = path
         .parent()
@@ -234,6 +240,12 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         .map_err(|e| CoreError::io(dir, e))?;
     tmp.write_all(bytes)
         .map_err(|e| CoreError::io(tmp.path(), e))?;
+    #[cfg(unix)]
+    if let Ok(existing) = std::fs::metadata(path)
+        && let Err(error) = tmp.as_file().set_permissions(existing.permissions())
+    {
+        tracing::debug!(path = %path.display(), %error, "could not keep file permissions");
+    }
     tmp.as_file()
         .sync_all()
         .map_err(|e| CoreError::io(tmp.path(), e))?;
@@ -335,6 +347,29 @@ mod tests {
             .expect("read_dir")
             .count();
         assert_eq!(leftovers, 1, "temp files must not be left behind");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_keeps_the_permissions_of_a_replaced_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let mode = |path: &Path| {
+            std::fs::metadata(path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("note.md");
+        write_atomic(&target, b"new").expect("create");
+        assert_eq!(mode(&target), 0o600, "new files are private");
+
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o664)).expect("chmod");
+        write_atomic(&target, b"replaced").expect("replace");
+        assert_eq!(mode(&target), 0o664);
+        assert_eq!(std::fs::read(&target).expect("read"), b"replaced");
     }
 
     #[test]

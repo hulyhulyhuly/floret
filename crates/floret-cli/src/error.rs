@@ -69,6 +69,9 @@ pub struct CliError {
     details: Map<String, Value>,
 }
 
+/// Detail naming where a moved library went.
+const MOVED_TO: &str = "moved_to";
+
 pub type CliResult<T> = Result<T, CliError>;
 
 impl CliError {
@@ -108,6 +111,17 @@ impl CliError {
         error
     }
 
+    /// For a run whose `--data-dir` names the folder the library moved out
+    /// of: running it again cannot succeed, unlike a run that follows the
+    /// settings.
+    pub fn with_pinned_data_dir(mut self) -> Self {
+        if let Some(to) = self.details.get(MOVED_TO).and_then(Value::as_str) {
+            self.message = format!("the library moved to {to}; pass the new folder to --data-dir");
+            self.kind = ErrorKind::Io;
+        }
+        self
+    }
+
     /// `{"error": {"code": ..., "message": ..., "retryable": ..., ...details}}`.
     pub fn to_json(&self) -> Value {
         let mut error = Map::new();
@@ -145,7 +159,13 @@ impl From<CoreError> for CliError {
             | CoreError::Trash { .. }
             | CoreError::Migration(_) => ErrorKind::Io,
         };
-        Self::new(kind, error.to_string())
+        let mut failure = Self::new(kind, error.to_string());
+        if let CoreError::DataDirMoved { to, .. } = &error {
+            failure
+                .details
+                .insert(MOVED_TO.into(), json!(to.display().to_string()));
+        }
+        failure
     }
 }
 
@@ -214,6 +234,25 @@ mod tests {
             .kind,
             ErrorKind::Busy
         );
+    }
+
+    #[test]
+    fn a_moved_library_is_only_retryable_when_the_settings_are_followed() {
+        let moved = || {
+            CliError::from(CoreError::DataDirMoved {
+                from: "/old".into(),
+                to: "/new".into(),
+            })
+        };
+        assert!(moved().kind.is_retryable());
+        let pinned = moved().with_pinned_data_dir();
+        assert_eq!(pinned.kind.exit_code(), 1);
+        assert_eq!(pinned.to_json()["error"]["retryable"], false);
+        assert_eq!(pinned.to_json()["error"]["moved_to"], "/new");
+        assert!(pinned.message.contains("--data-dir"));
+
+        let busy = CliError::from(CoreError::DataDirBusy).with_pinned_data_dir();
+        assert_eq!(busy.kind, ErrorKind::Busy);
     }
 
     #[test]

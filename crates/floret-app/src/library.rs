@@ -85,8 +85,20 @@ impl NoteLibrary {
 
     /// Re-reads everything from disk, e.g. after an external change, and
     /// reports whether anything in the library changed.
+    ///
+    /// A note that exists but cannot be read right now (saved by another
+    /// program in a different encoding, or locked by it) stays as last seen.
+    /// Dropping it would look like a deletion: its tile would close and its
+    /// editor would discard unsaved text.
     pub fn reload(&mut self) -> Result<bool> {
-        let mut notes = self.store.list()?;
+        let listing = self.store.list_all()?;
+        let mut notes = listing.notes;
+        notes.extend(
+            listing
+                .unreadable
+                .iter()
+                .filter_map(|unreadable| self.note(unreadable.id).cloned()),
+        );
         notes.sort_by(display_order);
         let categories = self.store.list_categories()?;
         let changed = notes != self.notes || categories != self.categories;
@@ -915,6 +927,29 @@ mod tests {
             (stored.kind, stored.always_on_top),
             (NoteKind::Sticky, true)
         );
+    }
+
+    #[test]
+    fn reload_keeps_a_note_that_is_only_unreadable() {
+        let (_dir, mut library) = library();
+        let note = library
+            .create_note("# Local #tag", "", NoteColor::Yellow)
+            .expect("create");
+        let path = library.store().note_path(note.id);
+
+        // Another program saved it as UTF-16.
+        std::fs::write(&path, b"\xff\xfeb\0a\0d\0").expect("write");
+        assert!(!library.reload().expect("reload"));
+        assert_eq!(library.note(note.id), Some(&note), "as last seen");
+        assert!(
+            library.update_body(note.id, "typed here").is_err(),
+            "an undecodable file is never overwritten"
+        );
+
+        // A deleted one does go away.
+        std::fs::remove_file(&path).expect("delete");
+        assert!(library.reload().expect("reload"));
+        assert_eq!(library.note(note.id), None);
     }
 
     #[test]

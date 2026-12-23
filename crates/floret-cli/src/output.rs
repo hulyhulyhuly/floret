@@ -2,7 +2,8 @@
 //!
 //! All output goes through [`stdout`] and [`stderr`], which, unlike
 //! `println!`, never panic: a closed pipe (`floret-cli note list | head -1`)
-//! just ends the output.
+//! just ends the output. Any other failure to write stdout is reported, so a
+//! full disk never passes off a truncated file as a successful run.
 
 use std::io::{self, Write};
 
@@ -16,18 +17,21 @@ use crate::args::Layer;
 use crate::error::rfc3339;
 
 /// Writes `text` to stdout as is.
-pub fn stdout(text: &str) {
-    write_ignoring_closed_pipe(&mut io::stdout().lock(), text);
+pub fn stdout(text: &str) -> io::Result<()> {
+    write_ignoring_closed_pipe(&mut io::stdout().lock(), text)
 }
 
 /// Writes `text` to stderr as is.
 pub fn stderr(text: &str) {
-    write_ignoring_closed_pipe(&mut io::stderr().lock(), text);
+    // Nothing sensible remains to report a failed write to.
+    let _ = write_ignoring_closed_pipe(&mut io::stderr().lock(), text);
 }
 
-fn write_ignoring_closed_pipe(out: &mut impl Write, text: &str) {
-    // Nothing sensible remains to report a failed write to.
-    let _ = out.write_all(text.as_bytes()).and_then(|()| out.flush());
+fn write_ignoring_closed_pipe(out: &mut impl Write, text: &str) -> io::Result<()> {
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Err(error) if error.kind() != io::ErrorKind::BrokenPipe => Err(error),
+        _ => Ok(()),
+    }
 }
 
 /// Pretty JSON plus a newline.
@@ -304,6 +308,30 @@ mod tests {
     use floret_core::model::NoteKind;
 
     use super::*;
+
+    struct Failing(io::ErrorKind);
+
+    impl Write for Failing {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(self.0.into())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(self.0.into())
+        }
+    }
+
+    #[test]
+    fn only_a_closed_pipe_is_ignored() {
+        let mut closed = Failing(io::ErrorKind::BrokenPipe);
+        assert!(write_ignoring_closed_pipe(&mut closed, "text").is_ok());
+        let mut full = Failing(io::ErrorKind::StorageFull);
+        let error = write_ignoring_closed_pipe(&mut full, "text").expect_err("reported");
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        // A buffered writer only fails when flushed.
+        let mut buffered = io::BufWriter::new(Failing(io::ErrorKind::StorageFull));
+        assert!(write_ignoring_closed_pipe(&mut buffered, "text").is_err());
+    }
 
     #[test]
     fn summaries_describe_notes_for_scripts() {

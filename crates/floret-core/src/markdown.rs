@@ -312,6 +312,11 @@ fn count_words(text: &str) -> usize {
 /// Characters that form a word on their own: Han ideographs (all extension
 /// blocks), kana and bopomofo.
 fn is_standalone_word_char(c: char) -> bool {
+    // Voiced sound marks belong to the kana before them (NFD `が` is one
+    // word), and the double hyphen and middle dot are punctuation.
+    if matches!(c, '\u{3099}'..='\u{309C}' | '\u{30A0}' | '\u{30FB}') {
+        return false;
+    }
     matches!(c,
         '\u{3005}' | '\u{3007}'          // 々 iteration mark, 〇 ideographic zero
         | '\u{3040}'..='\u{30FF}'        // Hiragana, Katakana
@@ -332,6 +337,8 @@ fn is_standalone_word_char(c: char) -> bool {
 fn is_word_separator(c: char) -> bool {
     match c {
         '\u{2018}' | '\u{2019}' => false,
+        // ゠ and ・ sit inside the Katakana block.
+        '\u{30A0}' | '\u{30FB}' => true,
         '\u{2000}'..='\u{206F}' | '\u{3000}'..='\u{303F}' => true,
         '\u{FF00}'..='\u{FFEF}' => !c.is_alphanumeric(),
         _ => false,
@@ -594,6 +601,16 @@ mod tests {
         assert_eq!(word_count("ひらがな カタカナ"), 8);
         assert_eq!(word_count("한국어 단어"), 2, "Hangul is space-delimited");
         assert_eq!(word_count("𠀀𠀁"), 2, "supplementary-plane ideographs");
+    }
+
+    #[test]
+    fn word_count_skips_kana_punctuation_and_voiced_marks() {
+        assert_eq!(word_count("・ ゠"), 0);
+        assert_eq!(word_count("ア・イ゠ウ"), 3);
+        assert_eq!(word_count("abc・def"), 2);
+        assert_eq!(word_count("か\u{3099}"), 1, "NFD が");
+        assert_eq!(word_count("は\u{309A}"), 1, "NFD ぱ");
+        assert_eq!(word_count("\u{3099} \u{309A} \u{309B} \u{309C}"), 0);
     }
 
     #[test]

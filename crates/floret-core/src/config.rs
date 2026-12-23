@@ -4,6 +4,7 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use crate::error::{CoreError, Result};
 use crate::i18n::{Locale, TextKey};
@@ -179,24 +180,84 @@ impl Default for AppConfig {
     }
 }
 
+/// The field naming the data folder, as listed in [`LoadedConfig::ignored`].
+pub const DATA_DIR_OVERRIDE: &str = "data_dir_override";
+
+/// A loaded [`AppConfig`] and what could not be taken over from the file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadedConfig {
+    pub config: AppConfig,
+    /// Dotted names (`theme`, `hotkeys.new_note`) of the fields that fell back
+    /// to their defaults. Saving `config` loses what the file said for them.
+    pub ignored: Vec<String>,
+}
+
 impl AppConfig {
     /// Loads the config, returning defaults when the file does not exist yet.
-    /// A malformed file is an error rather than silently reset, so user
-    /// settings are never discarded without the caller deciding to.
+    /// A file that is not a JSON object is an error rather than silently
+    /// reset, so user settings are never discarded without the caller deciding
+    /// to.
+    ///
+    /// Fields are read one by one: an unusable value (wrong type, or an enum
+    /// value from a newer version) costs only that field, which falls back to
+    /// its default with a warning. The exception is `data_dir_override`: a
+    /// value that is not a string is an error, because using the default
+    /// folder instead would make the user's notes appear to be gone.
     ///
     /// The result is [`sanitized`](Self::sanitized): hand-edited values out of
     /// range are clamped instead of reaching the UI.
     pub fn load(path: &Path) -> Result<Self> {
+        Self::load_reporting(path).map(|loaded| loaded.config)
+    }
+
+    /// Like [`load`](Self::load), also naming the fields that were dropped, for
+    /// callers that may overwrite the file.
+    pub fn load_reporting(path: &Path) -> Result<LoadedConfig> {
         match std::fs::read(path) {
-            Ok(bytes) => serde_json::from_slice::<Self>(&bytes)
-                .map(|config| config.sanitized())
-                .map_err(|e| CoreError::json(path, e)),
+            Ok(bytes) => Self::parse(&bytes).map_err(|e| CoreError::json(path, e)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 tracing::info!(path = %path.display(), "no config file yet, using defaults");
-                Ok(Self::default())
+                Ok(LoadedConfig {
+                    config: Self::default(),
+                    ignored: Vec::new(),
+                })
             }
             Err(e) => Err(CoreError::io(path, e)),
         }
+    }
+
+    fn parse(bytes: &[u8]) -> serde_json::Result<LoadedConfig> {
+        // Some Windows editors prepend a BOM, which JSON does not allow.
+        let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+        let mut input: Map<String, Value> = serde_json::from_slice(bytes)?;
+
+        if input
+            .get(DATA_DIR_OVERRIDE)
+            .is_some_and(|dir| !dir.is_null() && !dir.is_string())
+        {
+            return Err(serde::de::Error::custom(
+                "data_dir_override must be a string or null",
+            ));
+        }
+        fit_integer_settings(&mut input);
+
+        // Starting from the serialized defaults covers every field, present
+        // and future, without listing them here.
+        let mut merged = serde_json::to_value(Self::default())?;
+        let mut ignored = Vec::new();
+        overlay(&mut merged, &mut Vec::new(), input, &mut ignored);
+
+        let config = serde_json::from_value::<Self>(merged)?;
+        let sanitized = config.sanitized();
+        if config.data_dir_override.is_some() && sanitized.data_dir_override.is_none() {
+            // Dropped for being relative. The library then opens elsewhere,
+            // which the user must hear about.
+            ignored.push(DATA_DIR_OVERRIDE.to_owned());
+        }
+        Ok(LoadedConfig {
+            config: sanitized,
+            ignored,
+        })
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -251,6 +312,74 @@ impl AppConfig {
 
 fn clamp_to<T: Ord + Copy>(value: T, range: &RangeInclusive<T>) -> T {
     value.clamp(*range.start(), *range.end())
+}
+
+/// Rounds and clamps hand-edited numbers that the integer field types cannot
+/// hold (negative, fractional, too large), so that they are treated like any
+/// other out-of-range value instead of being reset.
+fn fit_integer_settings(input: &mut Map<String, Value>) {
+    fn widen<T: Copy + Into<u64>>(range: &RangeInclusive<T>) -> RangeInclusive<u64> {
+        (*range.start()).into()..=(*range.end()).into()
+    }
+    for (key, range) in [
+        ("font_size", widen(&FONT_SIZE_RANGE)),
+        ("tab_indent_size", widen(&TAB_INDENT_SIZE_RANGE)),
+        ("auto_save_delay_ms", AUTO_SAVE_DELAY_MS_RANGE),
+    ] {
+        if let Some(value) = input.get_mut(key)
+            && let Some(number) = value.as_f64()
+        {
+            // The cast saturates, so nothing wraps around before the clamp.
+            *value = clamp_to(number.round() as u64, &range).into();
+        }
+    }
+}
+
+/// Copies the values of `input` into the object at `path` inside `config`, one
+/// key at a time, keeping each only if the result still deserializes. Objects
+/// such as `hotkeys` are merged the same way, so one bad entry does not take
+/// its neighbors with it. Unknown keys are skipped.
+fn overlay(
+    config: &mut Value,
+    path: &mut Vec<String>,
+    input: Map<String, Value>,
+    ignored: &mut Vec<String>,
+) {
+    fn slot<'a>(config: &'a mut Value, path: &[String]) -> Option<&'a mut Value> {
+        path.iter()
+            .try_fold(config, |value, key| value.get_mut(key))
+    }
+
+    for (key, value) in input {
+        path.push(key);
+        let problem = match (slot(config, path).map(|s| s.is_object()), value) {
+            (None, _) => None,
+            (Some(true), Value::Object(inner)) => {
+                overlay(config, path, inner, ignored);
+                None
+            }
+            // Serde would also read a struct from an array, by position.
+            (Some(true), _) => Some("expected an object".to_owned()),
+            (Some(false), value) => {
+                let previous = slot(config, path).map(|s| std::mem::replace(s, value));
+                match AppConfig::deserialize(&*config) {
+                    Ok(_) => None,
+                    Err(error) => {
+                        if let (Some(slot), Some(previous)) = (slot(config, path), previous) {
+                            *slot = previous;
+                        }
+                        Some(error.to_string())
+                    }
+                }
+            }
+        };
+        if let Some(error) = problem {
+            let field = path.join(".");
+            tracing::warn!(%field, %error, "invalid setting; using its default");
+            ignored.push(field);
+        }
+        path.pop();
+    }
 }
 
 /// A UI scale the interface can use: a non-finite value becomes
@@ -449,6 +578,209 @@ mod tests {
             AppConfig::load(&path),
             Err(CoreError::Json { .. })
         ));
+    }
+
+    fn load_text(contents: &str) -> Result<LoadedConfig> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, contents).expect("write");
+        AppConfig::load_reporting(&path)
+    }
+
+    /// Every field set away from its default. Deliberately without
+    /// `..Default::default()`: a new field must be added here.
+    fn fully_customized() -> AppConfig {
+        AppConfig {
+            schema_version: CONFIG_SCHEMA_VERSION + 1,
+            locale: Some(Locale::TraditionalChinese),
+            theme: ThemePreference::Dark,
+            launch_at_login: true,
+            default_note_color: NoteColor::Blue,
+            hotkeys: HotkeyConfig {
+                new_note: Some("Alt+N".into()),
+                toggle_notes: None,
+                toggle_main: Some("Alt+M".into()),
+            },
+            close_to_tray: false,
+            default_view_mode: ViewMode::Preview,
+            font_size: 18,
+            tab_indent_size: 4,
+            auto_save: false,
+            auto_save_delay_ms: 1200,
+            tile_render_markdown: false,
+            tile_double_click_to_edit: false,
+            tile_opacity: 0.75,
+            render_raw_html: false,
+            data_dir_override: Some(absolute_dir()),
+            ui_scale: 1.35,
+            ui_font_family: Some("Noto Sans TC".into()),
+            editor_font_family: Some("JetBrains Mono".into()),
+        }
+    }
+
+    #[test]
+    fn every_field_is_read_from_disk() {
+        let config = fully_customized();
+        let json = serde_json::to_value(&config).expect("serialize");
+        let defaults = serde_json::to_value(AppConfig::default()).expect("serialize");
+        let fields = json.as_object().expect("object");
+        let default_fields = defaults.as_object().expect("object");
+        assert!(
+            fields.keys().eq(default_fields.keys()),
+            "a field missing from the serialized defaults is never loaded"
+        );
+        for (key, value) in fields {
+            assert_ne!(value, &defaults[key], "{key} must differ from its default");
+        }
+        for (key, value) in json["hotkeys"].as_object().expect("object") {
+            assert_ne!(value, &defaults["hotkeys"][key], "hotkeys.{key}");
+        }
+
+        let loaded = load_text(&json.to_string()).expect("load");
+        assert_eq!(loaded.ignored, Vec::<String>::new());
+        assert_eq!(loaded.config, config);
+    }
+
+    #[test]
+    fn one_bad_field_keeps_all_the_others() {
+        let json = serde_json::to_value(fully_customized()).expect("serialize");
+        let defaults = serde_json::to_value(AppConfig::default()).expect("serialize");
+        for key in json.as_object().expect("object").keys() {
+            if key == "data_dir_override" {
+                continue;
+            }
+            let mut broken = json.clone();
+            broken[key] = serde_json::json!([{}]);
+            let loaded = load_text(&broken.to_string()).expect("load");
+            assert_eq!(loaded.ignored, [key.as_str()]);
+
+            let mut expected = json.clone();
+            expected[key] = defaults[key].clone();
+            let expected: AppConfig = serde_json::from_value(expected).expect("parse");
+            assert_eq!(loaded.config, expected, "{key}");
+        }
+    }
+
+    #[test]
+    fn unknown_enum_values_fall_back_to_the_default() {
+        let loaded = load_text(
+            r#"{"theme": "Dark", "default_view_mode": "kanban", "locale": "fr",
+                "default_note_color": "teal", "font_size": 18}"#,
+        )
+        .expect("load");
+        let mut ignored = loaded.ignored;
+        ignored.sort();
+        assert_eq!(
+            ignored,
+            ["default_note_color", "default_view_mode", "locale", "theme"]
+        );
+        assert_eq!(
+            loaded.config,
+            AppConfig {
+                font_size: 18,
+                ..AppConfig::default()
+            }
+        );
+    }
+
+    #[test]
+    fn a_bad_hotkey_keeps_its_neighbors() {
+        let loaded = load_text(
+            r#"{"hotkeys": {"new_note": 5, "toggle_notes": "Alt+H", "toggle_main": null},
+                "close_to_tray": false}"#,
+        )
+        .expect("load");
+        assert_eq!(loaded.ignored, ["hotkeys.new_note"]);
+        assert_eq!(
+            loaded.config.hotkeys.new_note,
+            HotkeyConfig::default().new_note
+        );
+        assert_eq!(loaded.config.hotkeys.toggle_notes.as_deref(), Some("Alt+H"));
+        assert!(!loaded.config.close_to_tray);
+
+        for bad in ["null", r#"["Alt+N"]"#, r#""Alt+N""#] {
+            let loaded = load_text(&format!(r#"{{"hotkeys": {bad}}}"#)).expect("load");
+            assert_eq!(loaded.ignored, ["hotkeys"], "{bad}");
+            assert_eq!(loaded.config.hotkeys, HotkeyConfig::default(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn unrepresentable_integers_are_clamped_and_rounded() {
+        let cases = [
+            ("-1", 10, 2, 150),
+            ("-2.5", 10, 2, 150),
+            ("300", 32, 8, 300),
+            ("70000", 32, 8, 5000),
+            ("1e30", 32, 8, 5000),
+        ];
+        for (raw, font_size, tab_indent_size, auto_save_delay_ms) in cases {
+            let loaded = load_text(&format!(
+                r#"{{"font_size": {raw}, "tab_indent_size": {raw}, "auto_save_delay_ms": {raw}}}"#
+            ))
+            .expect("load");
+            assert!(loaded.ignored.is_empty(), "{raw}: {:?}", loaded.ignored);
+            assert_eq!(loaded.config.font_size, font_size, "{raw}");
+            assert_eq!(loaded.config.tab_indent_size, tab_indent_size, "{raw}");
+            assert_eq!(
+                loaded.config.auto_save_delay_ms, auto_save_delay_ms,
+                "{raw}"
+            );
+        }
+        let loaded = load_text(
+            r#"{"font_size": 14.5, "tab_indent_size": 3.4, "auto_save_delay_ms": 800.6}"#,
+        )
+        .expect("load");
+        assert!(loaded.ignored.is_empty());
+        assert_eq!(loaded.config.font_size, 15);
+        assert_eq!(loaded.config.tab_indent_size, 3);
+        assert_eq!(loaded.config.auto_save_delay_ms, 801);
+    }
+
+    #[test]
+    fn every_integer_setting_accepts_negative_numbers() {
+        let defaults = serde_json::to_value(AppConfig::default()).expect("serialize");
+        for (key, value) in defaults.as_object().expect("object") {
+            // The schema version is not a setting and has no range.
+            if key == "schema_version" || !value.is_u64() {
+                continue;
+            }
+            let loaded = load_text(&format!(r#"{{"{key}": -1}}"#)).expect("load");
+            assert!(loaded.ignored.is_empty(), "{key} is not clamped");
+        }
+    }
+
+    #[test]
+    fn a_leading_bom_is_skipped() {
+        let loaded = load_text("\u{feff}{\"font_size\": 18}").expect("load");
+        assert!(loaded.ignored.is_empty());
+        assert_eq!(loaded.config.font_size, 18);
+    }
+
+    #[test]
+    fn a_data_dir_override_of_the_wrong_type_is_an_error() {
+        for bad in ["5", "true", r#"["/notes"]"#, r#"{"path": "/notes"}"#] {
+            let result = load_text(&format!(r#"{{"data_dir_override": {bad}}}"#));
+            assert!(matches!(result, Err(CoreError::Json { .. })), "{bad}");
+        }
+        let loaded = load_text(r#"{"data_dir_override": null}"#).expect("load");
+        assert_eq!(loaded.config.data_dir_override, None);
+        assert!(loaded.ignored.is_empty());
+
+        // A relative folder is not used either, and that is reported.
+        let loaded = load_text(r#"{"data_dir_override": "notes"}"#).expect("load");
+        assert_eq!(loaded.config.data_dir_override, None);
+        assert_eq!(loaded.ignored, [DATA_DIR_OVERRIDE]);
+    }
+
+    #[test]
+    fn a_top_level_that_is_not_an_object_is_an_error() {
+        for bad in ["", "[]", "null", "5", r#""text""#, "{} trailing"] {
+            assert!(
+                matches!(load_text(bad), Err(CoreError::Json { .. })),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
