@@ -66,6 +66,25 @@ git tag --delete v1.0.1
 Never do that after the release is published, because people already have those
 files. Make a new version instead.
 
+## When GitHub has no Mac free
+
+Now and then GitHub has no free Mac with Apple silicon (`macos-latest`). A job that
+needs one is cancelled after 15 minutes of waiting. *Re-run failed jobs* asks again.
+If that does not help, let these jobs use the Macs with an Intel processor, which
+are less in demand:
+
+```sh
+gh variable set MACOS_RUNNER --body macos-15-intel
+gh variable delete MACOS_RUNNER    # back to the usual ones
+```
+
+This applies to new runs: the checks of pull requests, and the package for Apple
+silicon. An Intel Mac can build that package but not start it, which the workflow
+says in a warning. So rehearse such a release, and try the package of the rehearsal
+on a Mac with Apple silicon before you set the tag.
+
+The variable has to name one of GitHub's own machines, never a self-hosted one.
+
 ## Checking afterwards
 
 - The [latest release](https://github.com/hulyhulyhuly/floret/releases/latest) is

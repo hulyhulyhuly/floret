@@ -128,7 +128,8 @@ jobs:
   build:
     name: package (${{ matrix.package }})
     needs: version
-    runs-on: ${{ matrix.runner }}
+    # MACOS_RUNNER: see "When GitHub has no Mac free" in docs/RELEASING.md.
+    runs-on: ${{ matrix.package == 'macos-arm64' && vars.MACOS_RUNNER || matrix.runner }}
     timeout-minutes: 90
     permissions:
       contents: read
@@ -144,7 +145,9 @@ jobs:
             runner: macos-latest
             target: aarch64-apple-darwin
           - package: macos-x64
-            runner: macos-latest
+            # With an Intel processor, so that the programs run as they will on
+            # the computers they are for.
+            runner: macos-15-intel
             target: x86_64-apple-darwin
           # Old on purpose: a program needs at least the glibc it was linked
           # with, and distributions since 2022 have this one or a newer one.
@@ -188,12 +191,13 @@ jobs:
         shell: pwsh
         run: ./.github/scripts/test-windows-packages.ps1 -Folder package -Version $env:VERSION
 
-      # The x64 programs run here too, through Rosetta. `expect` is a function
-      # because `set -e` ignores a failing [[ ]] in the old Bash of macOS.
+      # `expect` is a function because `set -e` ignores a failing [[ ]] in the old
+      # Bash of macOS.
       - name: Test the app and the disk image (macOS)
         if: runner.os == 'macOS'
         env:
           PACKAGE: ${{ matrix.package }}
+          ARCH: ${{ matrix.package == 'macos-arm64' && 'arm64' || 'x86_64' }}
         run: |
           expect() {
             if [[ $1 != "$2" ]]; then
@@ -201,10 +205,20 @@ jobs:
               exit 1
             fi
           }
+          can_start=true
+          if [[ $ARCH == arm64 && $(uname -m) == x86_64 ]]; then
+            can_start=false
+            echo "::warning::This Mac has an Intel processor and cannot start $PACKAGE. Try the package on a Mac with Apple silicon."
+          fi
           check() {
             codesign --verify --deep --strict "$1"
-            expect "$("$1/Contents/MacOS/floret" --version)" "floret $VERSION"
-            expect "$("$1/Contents/MacOS/floret-cli" --version)" "floret-cli $VERSION"
+            local program
+            for program in floret floret-cli; do
+              expect "$(lipo -archs "$1/Contents/MacOS/$program")" "$ARCH"
+              if $can_start; then
+                expect "$("$1/Contents/MacOS/$program" --version)" "$program $VERSION"
+              fi
+            done
           }
           unpacked=$(mktemp -d)
           tar -xzf "package/floret-$VERSION-$PACKAGE.app.tar.gz" -C "$unpacked"
