@@ -212,7 +212,7 @@ the files, under *Assets*. `<version>` stands for its number, such as `1.0.0`.
 
 | Your computer | File |
 | --- | --- |
-| Windows 10 or newer, 64-bit (x64) | `floret-<version>-windows-x64-setup.exe` (installer) or `floret-<version>-windows-x64.zip` (portable) |
+| Windows 10 version 1703 or newer, 64-bit (x64) | `floret-<version>-windows-x64-setup.exe` (installer) or `floret-<version>-windows-x64.zip` (portable) |
 | Mac with Apple silicon (M1 or newer), macOS 12 or newer | `floret-<version>-macos-arm64.dmg` |
 | Mac with an Intel processor, macOS 12 or newer | `floret-<version>-macos-x64.dmg` |
 | Linux on a 64-bit PC (x64) | `floret-<version>-linux-x64.tar.gz` |
