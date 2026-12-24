@@ -1,0 +1,65 @@
+# Changelog
+
+What changed in Floret, for the people who use it. The format is based on
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+The section of a version is also the text of its release on GitHub.
+
+## [Unreleased]
+
+## [1.0.0] - 2026-12-25
+
+The first release. Floret keeps your notes as Markdown files on your own disk, and
+shows them where you need them: in a main window, in small windows for quick
+notes, or as paper tiles on the desktop. It runs on Windows, macOS and Linux.
+
+### Added
+
+**Writing**
+
+- Edit, split and preview modes. The preview follows while you type.
+- GitHub's Markdown: tables, task lists, alerts such as `> [!NOTE]`, and code
+  blocks with colors.
+- Task boxes that you can tick in the preview, and a count of finished tasks for
+  each note.
+- A toolbar and keyboard shortcuts for formatting, and images pasted from the
+  clipboard.
+- Notes are saved while you type.
+
+**On the desktop**
+
+- Any note can be a tile on the desktop, in one of six paper colors and as
+  see-through as you like.
+- Tiles roll up to their title, can be edited in place, and come back where they
+  were after a restart. On Windows and macOS they can stay on top of other
+  windows or lie beneath them.
+- Quick notes from the tray, or with a shortcut that works in every program (on
+  Linux only under X11).
+
+**Finding things**
+
+- Search with phrases, exclusions and filters, for example for open tasks.
+- Categories, `#tags` in the text, and pinned notes at the top.
+- A command palette (`Ctrl+J`, or `Cmd+J` on macOS) that jumps to any note or
+  command.
+
+**Your files**
+
+- Every note is a plain Markdown file that other programs can read and change.
+  Floret shows such changes at once.
+- Earlier versions of each note, to bring back a text that was overwritten.
+- Deleted notes go to the trash of your system.
+- Import and export of Markdown, and a notes folder that you can move.
+- No account and no telemetry.
+
+**Around it**
+
+- English, Traditional Chinese and Simplified Chinese; light and dark; a text and
+  interface size from 75 % to 200 %; your own fonts.
+- Start at login, an icon in the tray, and shortcuts that you can change.
+- `floret-cli`, a command line for scripts, with an MCP server that lets AI tools
+  work with your notes.
+
+[Unreleased]: https://github.com/hulyhulyhuly/floret/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/hulyhulyhuly/floret/releases/tag/v1.0.0

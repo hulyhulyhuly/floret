@@ -1,0 +1,391 @@
+name: Release
+
+# Builds, tests, signs and publishes a version. docs/RELEASING.md has the steps
+# around it.
+#
+# A pushed tag makes a release. A run by hand is a rehearsal: the same jobs
+# without the last one, and the files stay with the run as the artifact `release`.
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+
+# Every job asks for what it needs. Jobs that build what users will run, see the
+# secret or may write use only GitHub's own actions, and no cache, because other
+# workflow runs can write to that.
+permissions: {}
+
+# Two runs for one version would fight over the same release. The groups in
+# ci.yml have other names, or a run would wait for itself.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  version:
+    name: version and changelog
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          # All of main, to look for the tagged commit in it.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Read the version
+        id: version
+        run: |
+          version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml)
+          if [[ ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error file=Cargo.toml::\"$version\" is not a version this workflow can release"
+            exit 1
+          fi
+          prerelease=false
+          if [[ $version == *-* ]]; then prerelease=true; fi
+          {
+            echo "version=$version"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
+          echo "Floret $version (prerelease: $prerelease)"
+
+      - name: Check the tag
+        if: github.event_name == 'push'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if [[ $GITHUB_REF_NAME != "v$VERSION" ]]; then
+            echo "::error file=Cargo.toml::The tag is $GITHUB_REF_NAME, but Cargo.toml has version $VERSION"
+            exit 1
+          fi
+          # Pull requests are squashed, so a tag set on their branch would
+          # release a commit that main does not have.
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_REF_NAME is not on main"
+            exit 1
+          fi
+
+      - name: Take the release notes from the changelog
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          section() {
+            awk -v heading="## [$1]" '
+              index($0, heading) == 1 { found = 1; next }
+              /^## / || /^\[[^]]+\]: / { found = 0 }
+              found
+            ' CHANGELOG.md
+          }
+          notes=$(section "$VERSION")
+          # 1.0.0-rc.1 may use the section of 1.0.0, which it is a preview of.
+          if [[ -z ${notes//[[:space:]]/} ]]; then notes=$(section "${VERSION%%-*}"); fi
+          if [[ -z ${notes//[[:space:]]/} ]]; then
+            echo "::error file=CHANGELOG.md::There is no section for $VERSION, or it is empty"
+            exit 1
+          fi
+          # GitHub shows every line break of a release text, so lines that only
+          # continue a paragraph or list item are joined. Code blocks stay.
+          printf '%s\n' "$notes" | awk '
+            /^ *```/ { code = !code }
+            !code && line !~ /^ *(#|```|$)/ && $0 !~ /^ *([-*+>|#]|[0-9]+\.|```|$)/ {
+              sub(/^ +/, "")
+              line = line " " $0
+              next
+            }
+            NR > 1 { print line }
+            { line = $0 }
+            END { print line }
+          ' | tee release-notes.md
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-notes
+          path: release-notes.md
+          if-no-files-found: error
+          retention-days: 7
+
+  checks:
+    name: CI
+    needs: version
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    name: package (${{ matrix.package }})
+    needs: version
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    strategy:
+      # Report every platform's result instead of stopping at the first failure.
+      fail-fast: false
+      matrix:
+        include:
+          - package: windows-x64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+          - package: macos-arm64
+            runner: macos-latest
+            target: aarch64-apple-darwin
+          - package: macos-x64
+            runner: macos-latest
+            target: x86_64-apple-darwin
+          # Old on purpose: a program needs at least the glibc it was linked
+          # with, and distributions since 2022 have this one or a newer one.
+          - package: linux-x64
+            runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      # The same packages as LINUX_BUILD_DEPS in ci.yml, which explains them.
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libfontconfig-dev libfreetype-dev \
+            libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
+
+      - name: Install Rust
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add --toolchain stable "$TARGET"
+
+      - name: Build the packages
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          cargo xtask package --target "$TARGET" --out package
+          ls -l package
+          # A changed lock file means other dependencies than the tagged ones.
+          git diff --exit-code -- Cargo.lock
+
+      - name: Test the zip and the installer (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./.github/scripts/test-windows-packages.ps1 -Folder package -Version $env:VERSION
+
+      # The x64 programs run here too, through Rosetta. `expect` is a function
+      # because `set -e` ignores a failing [[ ]] in the old Bash of macOS.
+      - name: Test the app and the disk image (macOS)
+        if: runner.os == 'macOS'
+        env:
+          PACKAGE: ${{ matrix.package }}
+        run: |
+          expect() {
+            if [[ $1 != "$2" ]]; then
+              echo "::error::Expected '$2', got '$1'"
+              exit 1
+            fi
+          }
+          check() {
+            codesign --verify --deep --strict "$1"
+            expect "$("$1/Contents/MacOS/floret" --version)" "floret $VERSION"
+            expect "$("$1/Contents/MacOS/floret-cli" --version)" "floret-cli $VERSION"
+          }
+          unpacked=$(mktemp -d)
+          tar -xzf "package/floret-$VERSION-$PACKAGE.app.tar.gz" -C "$unpacked"
+          check "$unpacked/Floret.app"
+
+          image=$(mktemp -d)
+          hdiutil attach -readonly -nobrowse -mountpoint "$image" "package/floret-$VERSION-$PACKAGE.dmg"
+          trap 'hdiutil detach -force "$image"' EXIT
+          check "$image/Floret.app"
+          expect "$(readlink "$image/Applications")" /Applications
+
+      - name: Test the archive (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          expect() {
+            if [[ $1 != "$2" ]]; then
+              echo "::error::Expected '$2', got '$1'"
+              exit 1
+            fi
+          }
+          unpacked=$(mktemp -d)
+          tar -xzf "package/floret-$VERSION-linux-x64.tar.gz" -C "$unpacked"
+          expect "$("$unpacked/floret/bin/floret" --version)" "floret $VERSION"
+          expect "$("$unpacked/floret/bin/floret-cli" --version)" "floret-cli $VERSION"
+          test -x "$unpacked/floret/install.sh"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package-${{ matrix.package }}
+          path: package/*
+          if-no-files-found: error
+          retention-days: 7
+          # The packages are compressed already.
+          compression-level: 0
+
+  # The only job that sees the update key. It may not write to the repository,
+  # and `publish`, which may, does not see the key.
+  sign:
+    name: checksums and update manifest
+    needs: [version, checks, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: package-*
+          path: release
+          merge-multiple: true
+
+      - name: Check that exactly the expected packages are there
+        run: |
+          for package in \
+            windows-x64-setup.exe windows-x64.zip \
+            macos-arm64.dmg macos-arm64.app.tar.gz \
+            macos-x64.dmg macos-x64.app.tar.gz \
+            linux-x64.tar.gz
+          do
+            echo "floret-$VERSION-$package"
+          done | LC_ALL=C sort > "$RUNNER_TEMP/expected"
+          find release -mindepth 1 -printf '%P\n' | LC_ALL=C sort > "$RUNNER_TEMP/actual"
+          diff -u "$RUNNER_TEMP/expected" "$RUNNER_TEMP/actual"
+
+      # A step of its own, so that the key is not there while dependencies are
+      # compiled and run their build scripts.
+      - name: Build xtask
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo build --locked -p xtask
+
+      - name: Write and sign the update manifest
+        env:
+          FLORET_UPDATE_KEY: ${{ secrets.FLORET_UPDATE_KEY }}
+        run: |
+          if [[ -n $FLORET_UPDATE_KEY ]]; then
+            cargo xtask manifest --dir release
+            test -s release/latest.json
+            test -s release/latest.json.sig
+          elif [[ $GITHUB_EVENT_NAME == push ]]; then
+            echo "::error::The environment 'release' has no secret FLORET_UPDATE_KEY. Without it, no installed Floret could update to this version."
+            exit 1
+          else
+            echo "::warning::Not signed: FLORET_UPDATE_KEY is missing, so this rehearsal has no latest.json and latest.json.sig."
+          fi
+
+      - name: Write the checksums
+        run: |
+          cd release
+          sums=$(sha256sum -- *)
+          printf '%s\n' "$sums" | tee SHA256SUMS
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release
+          path: release/*
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  # Lets anyone check with `gh attestation verify` that a file was built by this
+  # workflow, and from which commit.
+  attest:
+    name: build provenance
+    needs: sign
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release
+          path: release
+
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: release/*
+
+  publish:
+    name: publish
+    if: github.event_name == 'push'
+    needs: [version, sign, attest]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+      VERSION: ${{ needs.version.outputs.version }}
+      PRERELEASE: ${{ needs.version.outputs.prerelease }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release
+          path: release
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-notes
+
+      # Installed copies look for updates in the latest release. A draft is never
+      # that, so they cannot meet a release that is still being uploaded.
+      - name: Create a draft with all files
+        run: |
+          case $(gh release view "$TAG" --json isDraft --jq .isDraft 2> /dev/null || true) in
+            true)
+              echo "Replacing the draft of an earlier attempt"
+              gh release delete "$TAG" --yes
+              ;;
+            false)
+              echo "::error::$TAG is published already. Release a new version instead of changing it."
+              exit 1
+              ;;
+          esac
+          gh release create "$TAG" --draft --verify-tag \
+            --prerelease="$PRERELEASE" \
+            --title "Floret $VERSION" \
+            --notes-file release-notes.md \
+            release/*
+
+      - name: Publish it if every file has arrived
+        run: |
+          (cd release && stat --format '%s %n' -- *) | LC_ALL=C sort > expected
+          gh release view "$TAG" --json assets --jq '.assets[] | "\(.size) \(.name)"' \
+            | LC_ALL=C sort > actual
+          diff -u expected actual
+
+          if [[ $PRERELEASE == true ]]; then
+            gh release edit "$TAG" --draft=false --prerelease --latest=false
+          else
+            gh release edit "$TAG" --draft=false --latest
+          fi
+          gh release view "$TAG" --json url --jq '"Published: " + .url' | tee -a "$GITHUB_STEP_SUMMARY"
