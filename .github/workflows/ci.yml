@@ -83,7 +83,7 @@ jobs:
           # shellcheck disable=SC2086 # Unquoted, to get one argument per package.
           sudo apt-get install -y --no-install-recommends $LINUX_BUILD_DEPS
 
-      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: dtolnay/rust-toolchain@1.120.0
 
       - uses: Swatinem/rust-cache@v2
         with:
