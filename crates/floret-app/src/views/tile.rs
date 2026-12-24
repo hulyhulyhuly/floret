@@ -17,9 +17,11 @@
 //! the note is clicked.
 //!
 //! Lifecycle: geometry is saved shortly after every move or resize and again
-//! when the window closes or the app quits. Closing a tile un-marks it
-//! (`Note::tile_open`); quitting and hiding the notes keep it marked so it
-//! reopens at launch or when the notes are shown ([`restore_tile_window`]).
+//! when the window closes or the app quits. A tile left squeezed below the
+//! unshaded minimum is rolled up or grown back once the resize has settled.
+//! Closing a tile un-marks it (`Note::tile_open`); quitting and hiding the
+//! notes keep it marked so it reopens at launch or when the notes are shown
+//! ([`restore_tile_window`]).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -37,8 +39,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Bounds, Context, Entity, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, KeyContext, MouseButton, MouseDownEvent,
+    AnyElement, App, AppContext as _, AsyncWindowContext, Bounds, Context, Entity, FocusHandle,
+    Focusable, InteractiveElement as _, IntoElement, KeyContext, MouseButton, MouseDownEvent,
     ParentElement as _, Pixels, Render, SharedString, Size, StatefulInteractiveElement as _,
     Styled as _, Subscription, Task, Window, WindowBackgroundAppearance, WindowBounds,
     WindowOptions, div, point, px, size,
@@ -164,22 +166,55 @@ fn needs_resize(current: Size<Pixels>, target: Size<Pixels>) -> bool {
         || (f32::from(current.height) - f32::from(target.height)).abs() > 1.
 }
 
+/// Whether an unshaded tile at `window_height` is squeezed below its minimum,
+/// which the OS allows because its minimum is the rolled-up height.
+fn is_collapsed(window_height: f32, scale: f32) -> bool {
+    window_height < f32::from(tile_unshaded_min_size(scale).height) - 2.
+}
+
+/// What to do with a tile the user left collapsed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CollapseFix {
+    /// It was dragged to about the header height, which reads as rolling up.
+    RollUp,
+    /// Only part of the body was squeezed away: give the minimum back.
+    Grow,
+}
+
+fn collapse_fix(window_height: f32, scale: f32) -> Option<CollapseFix> {
+    let shaded = f32::from(shaded_tile_height(scale));
+    let min = f32::from(tile_unshaded_min_size(scale).height);
+    is_collapsed(window_height, scale).then(|| {
+        if window_height <= (shaded + min) / 2. {
+            CollapseFix::RollUp
+        } else {
+            CollapseFix::Grow
+        }
+    })
+}
+
 /// Geometry to persist for `note` when its window reports `window` bounds.
 ///
 /// While shaded, `note.geometry_from_window` keeps the stored unshaded height
 /// so moving or widening a rolled-up tile never clobbers it. While an
 /// asynchronous unshade resize is still settling (`pending_unshade_height`),
 /// that restored height is likewise protected against stale header-height
-/// callbacks.
+/// callbacks. A collapsed height is never stored as the unshaded one either.
 fn persistable_geometry(
     note: &Note,
     window: NoteGeometry,
     pending_unshade_height: Option<f32>,
+    scale: f32,
 ) -> NoteGeometry {
     if note.shaded {
         note.geometry_from_window(window)
     } else if let Some(height) = pending_unshade_height {
         NoteGeometry { height, ..window }
+    } else if is_collapsed(window.height, scale) {
+        NoteGeometry {
+            height: note.geometry.height,
+            ..window
+        }
     } else {
         window
     }
@@ -197,6 +232,36 @@ const OPAQUE_THRESHOLD: f32 = 0.995;
 /// desktop must be sent back down whenever it loses focus. Other platforms
 /// keep the window level.
 const REAPPLY_DESKTOP_LAYER_ON_BLUR: bool = cfg!(target_os = "windows");
+
+/// Which window layer was last asked for, and whether it needs a second try.
+#[derive(Debug, Default)]
+struct LayerState {
+    /// The layer last sent to the window, so hints are only re-sent on change.
+    applied: Option<WindowLayer>,
+    /// Applying `applied` failed once and has not been tried again.
+    retry: bool,
+}
+
+impl LayerState {
+    fn begin(&mut self, layer: WindowLayer) {
+        self.applied = Some(layer);
+        self.retry = false;
+    }
+
+    /// A failed attempt at `layer`; one that was itself a retry is final.
+    fn failed(&mut self, layer: WindowLayer, was_retry: bool) {
+        if !was_retry && self.applied == Some(layer) {
+            self.retry = true;
+        }
+    }
+
+    /// The layer to try again now, if any; asking uses the retry up.
+    fn take_retry(&mut self) -> Option<WindowLayer> {
+        std::mem::take(&mut self.retry)
+            .then_some(self.applied)
+            .flatten()
+    }
+}
 
 /// Shows `note_id` as a tile, focusing it if it is already shown, and
 /// remembers that it is open.
@@ -234,9 +299,9 @@ fn open_tile(note_id: NoteId, activate: bool, cx: &mut App) {
         window_background: background_appearance(opacity),
         ..title_bar_window_options(scale)
     };
-    if !note.tile_open {
-        state.update(cx, |state, cx| state.set_note_tile_open(note_id, true, cx));
-    }
+    // Unconditionally: a close that is still waiting to be saved must not win
+    // over this. Nothing is written if the note is marked open already.
+    state.update(cx, |state, cx| state.set_note_tile_open(note_id, true, cx));
     open_in_slot_with(
         WindowSlot::Tile(note_id),
         options,
@@ -350,8 +415,7 @@ pub struct TileView {
     app: Entity<AppState>,
     note_id: NoteId,
     capabilities: WindowCapabilities,
-    /// The native layer last applied, so hints are only re-sent on change.
-    applied_layer: Option<WindowLayer>,
+    layer: LayerState,
     /// Whether the window is currently sized for a rolled-up tile.
     applied_shaded: bool,
     /// Stored unshaded height while an asynchronous unshade resize is settling,
@@ -431,7 +495,7 @@ impl TileView {
             app,
             note_id,
             capabilities: WindowCapabilities::current(),
-            applied_layer: None,
+            layer: LayerState::default(),
             applied_shaded: shaded,
             pending_unshade_height: None,
             translucent,
@@ -471,8 +535,8 @@ impl TileView {
                 state.config().ui_scale,
             )
         };
-        if self.applied_layer != Some(layer) {
-            self.apply_layer(layer, window, cx);
+        if self.layer.applied != Some(layer) {
+            self.apply_layer(layer, false, window, cx);
         }
         if title != self.window_title {
             window.set_window_title(&title);
@@ -503,21 +567,32 @@ impl TileView {
     /// Applies `layer` to the native window right after the current update:
     /// the native calls make the system message the window synchronously,
     /// which GPUI cannot handle mid-update (see `floret_platform::window_ext`).
-    fn apply_layer(&mut self, layer: WindowLayer, window: &mut Window, cx: &mut Context<Self>) {
-        // Remembered even if applying fails: retrying on every notification
-        // would only repeat the failure.
-        self.applied_layer = Some(layer);
+    fn apply_layer(
+        &mut self,
+        layer: WindowLayer,
+        is_retry: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Remembered before applying: retrying on every notification would
+        // only repeat a failure. One retry waits for the next activation.
+        self.layer.begin(layer);
         let hints = WindowHints {
             layer,
             // Tiles live on the desktop, not in the taskbar (where supported).
             skip_taskbar: self.capabilities.skip_taskbar,
             click_through: false,
         };
-        cx.spawn_in(window, async move |_, cx| {
+        cx.spawn_in(window, async move |this, cx| {
+            let failed = |cx: &mut AsyncWindowContext| {
+                this.update(cx, |this, _| this.layer.failed(layer, is_retry))
+                    .ok();
+            };
             let handle = match cx.update(|window, _| window_ext::raw_handle(window)) {
                 Ok(Ok(handle)) => handle,
                 Ok(Err(error)) => {
                     tracing::warn!(%error, ?layer, "tile window has no native handle");
+                    failed(cx);
                     return;
                 }
                 Err(_) => return, // The window closed meanwhile.
@@ -527,6 +602,7 @@ impl TileView {
             // this call, so the window is still alive.
             if let Err(error) = unsafe { window_ext::apply_hints_to_raw_handle(handle, &hints) } {
                 tracing::warn!(%error, ?layer, "tile window hints not applied");
+                failed(cx);
             }
         })
         .detach();
@@ -567,11 +643,13 @@ impl TileView {
         if window.is_window_active() && window.focused(cx).is_none() {
             window.focus(&self.focus_handle, cx);
         }
-        if REAPPLY_DESKTOP_LAYER_ON_BLUR
+        if let Some(layer) = self.layer.take_retry() {
+            self.apply_layer(layer, true, window, cx);
+        } else if REAPPLY_DESKTOP_LAYER_ON_BLUR
             && !window.is_window_active()
-            && self.applied_layer == Some(WindowLayer::Desktop)
+            && self.layer.applied == Some(WindowLayer::Desktop)
         {
-            self.apply_layer(WindowLayer::Desktop, window, cx);
+            self.apply_layer(WindowLayer::Desktop, false, window, cx);
         }
     }
 
@@ -618,30 +696,56 @@ impl TileView {
 
     fn on_bounds_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw = window_geometry(window);
-        let (stored, geometry) = {
+        let (stored, geometry, collapsed) = {
             let state = self.app.read(cx);
             let Some(note) = state.note(self.note_id) else {
                 return;
             };
+            let scale = state.config().ui_scale;
             if let Some(target_height) = self.pending_unshade_height {
-                let shaded_height = f32::from(shaded_tile_height(state.config().ui_scale));
+                let shaded_height = f32::from(shaded_tile_height(scale));
                 if note.shaded || unshade_resize_settled(raw.height, target_height, shaded_height) {
                     self.pending_unshade_height = None;
                 }
             }
-            let geometry = persistable_geometry(note, raw, self.pending_unshade_height);
-            (note.geometry, geometry)
+            let geometry = persistable_geometry(note, raw, self.pending_unshade_height, scale);
+            let collapsed = !note.shaded
+                && self.pending_unshade_height.is_none()
+                && is_collapsed(raw.height, scale);
+            (note.geometry, geometry, collapsed)
         };
-        if stored == geometry {
-            self.pending_geometry = None;
+        self.pending_geometry = (stored != geometry).then_some(geometry);
+        if self.pending_geometry.is_none() && !collapsed {
             self.save_geometry = None;
             return;
         }
-        self.pending_geometry = Some(geometry);
-        self.save_geometry = Some(cx.spawn(async move |this, cx| {
+        // Restarted by every change, so it runs once a drag has come to rest.
+        self.save_geometry = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(GEOMETRY_SAVE_DELAY).await;
-            this.update(cx, |this, cx| this.flush_geometry(cx)).ok();
+            this.update_in(cx, |this, window, cx| {
+                this.flush_geometry(cx);
+                this.fix_collapsed(window, cx);
+            })
+            .ok();
         }));
+    }
+
+    /// Rolls up or grows back a tile the user resized below its minimum. Only
+    /// called once the bounds have settled, so it does not fight the drag.
+    fn fix_collapsed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_unshade_height.is_some() || self.is_shaded(cx) {
+            return;
+        }
+        let scale = self.app.read(cx).config().ui_scale;
+        let bounds = window_geometry(window);
+        match collapse_fix(bounds.height, scale) {
+            Some(CollapseFix::RollUp) => self.set_shaded(true, window, cx),
+            Some(CollapseFix::Grow) => window.resize(size(
+                window.viewport_size().width,
+                tile_unshaded_min_size(scale).height,
+            )),
+            None => {}
+        }
     }
 
     fn flush_geometry(&mut self, cx: &mut App) {
@@ -1186,7 +1290,7 @@ impl Render for TileView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.refresh_source(cx);
         let Some(note) = self.app.read(cx).note(self.note_id).cloned() else {
-            // Deleted: `AppState::delete_note` is closing this window.
+            // Deleted: `AppState` is closing this window.
             return div().into_any_element();
         };
         let palette = note_palette_for(note.color, cx);
@@ -1346,7 +1450,7 @@ mod tests {
             width: 360.0,
             height: 36.0,
         };
-        let saved = persistable_geometry(&note, moved_shaded, None);
+        let saved = persistable_geometry(&note, moved_shaded, None, 1.0);
         assert_eq!(
             saved,
             NoteGeometry {
@@ -1373,7 +1477,7 @@ mod tests {
         let shaded_h = f32::from(shaded_tile_height(1.0));
         assert!(!unshade_resize_settled(36.0, 240.0, shaded_h));
         assert_eq!(
-            persistable_geometry(&note, moved_shaded, Some(240.0)),
+            persistable_geometry(&note, moved_shaded, Some(240.0), 1.0),
             NoteGeometry {
                 x: 80.0,
                 y: 120.0,
@@ -1388,7 +1492,55 @@ mod tests {
             width: 360.0,
             height: 280.0,
         };
-        assert_eq!(persistable_geometry(&note, expanded, None), expanded);
+        assert_eq!(persistable_geometry(&note, expanded, None, 1.0), expanded);
+    }
+
+    #[test]
+    fn a_collapsed_unshaded_tile_is_fixed_and_never_stored() {
+        assert_eq!(collapse_fix(36.0, 1.0), Some(CollapseFix::RollUp));
+        assert_eq!(collapse_fix(78.0, 1.0), Some(CollapseFix::RollUp));
+        assert_eq!(collapse_fix(79.0, 1.0), Some(CollapseFix::Grow));
+        assert_eq!(collapse_fix(117.0, 1.0), Some(CollapseFix::Grow));
+        // Rounding at fractional DPI is not a collapse.
+        assert_eq!(collapse_fix(119.0, 1.0), None);
+        assert_eq!(collapse_fix(120.0, 1.0), None);
+        // The thresholds follow the UI scale.
+        assert_eq!(collapse_fix(53.0, 1.5), Some(CollapseFix::RollUp));
+        assert_eq!(collapse_fix(150.0, 1.5), Some(CollapseFix::Grow));
+
+        let mut note = Note::new("body");
+        note.geometry.height = 240.0;
+        let squeezed = NoteGeometry {
+            x: 5.0,
+            y: 6.0,
+            width: 320.0,
+            height: 36.0,
+        };
+        assert_eq!(
+            persistable_geometry(&note, squeezed, None, 1.0),
+            NoteGeometry {
+                height: 240.0,
+                ..squeezed
+            }
+        );
+    }
+
+    #[test]
+    fn a_failed_layer_is_retried_once() {
+        let mut layer = LayerState::default();
+        assert_eq!(layer.take_retry(), None);
+
+        layer.begin(WindowLayer::AlwaysOnTop);
+        layer.failed(WindowLayer::AlwaysOnTop, false);
+        assert_eq!(layer.take_retry(), Some(WindowLayer::AlwaysOnTop));
+        layer.begin(WindowLayer::AlwaysOnTop);
+        layer.failed(WindowLayer::AlwaysOnTop, true);
+        assert_eq!(layer.take_retry(), None);
+
+        // A late failure of a layer since replaced changes nothing.
+        layer.begin(WindowLayer::Normal);
+        layer.failed(WindowLayer::AlwaysOnTop, false);
+        assert_eq!(layer.take_retry(), None);
     }
 
     #[test]

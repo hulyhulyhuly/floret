@@ -11,6 +11,8 @@ use std::process::ExitCode;
 
 /// Starts without showing the main window; launch-at-login entries pass it.
 pub const HIDDEN_FLAG: &str = "--hidden";
+/// Relocates every app folder, as `FLORET_HOME` does.
+pub const HOME_FLAG: &str = "--home";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliAction {
@@ -21,6 +23,8 @@ pub enum CliAction {
         /// Stay in the tray (and on restored tiles) instead of opening the
         /// main window; see [`HIDDEN_FLAG`].
         hidden: bool,
+        /// See [`HOME_FLAG`].
+        home: Option<PathBuf>,
     },
     PrintVersion,
     PrintHelp,
@@ -30,6 +34,8 @@ pub enum CliAction {
 pub enum CliError {
     #[error("unrecognized argument {0:?}")]
     UnknownArgument(String),
+    #[error("{0} needs a folder")]
+    MissingValue(&'static str),
     #[error("unexpected extra argument {0:?}: only one file can be opened")]
     ExtraArgument(String),
 }
@@ -42,15 +48,39 @@ pub enum CliError {
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliAction, CliError> {
     let mut open_file: Option<PathBuf> = None;
     let mut hidden = false;
+    let mut home: Option<PathBuf> = None;
     let mut options_ended = false;
+    let mut args = args.into_iter();
+    let folder = |value: Option<OsString>| {
+        value
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .ok_or(CliError::MissingValue(HOME_FLAG))
+    };
 
-    for arg in args {
+    while let Some(arg) = args.next() {
         if !options_ended {
             match arg.to_str() {
                 Some("-V" | "--version") => return Ok(CliAction::PrintVersion),
                 Some("-h" | "--help") => return Ok(CliAction::PrintHelp),
                 Some(HIDDEN_FLAG) => {
                     hidden = true;
+                    continue;
+                }
+                Some(HOME_FLAG) => {
+                    let value = args
+                        .next()
+                        .filter(|value| !value.as_encoded_bytes().starts_with(b"-"));
+                    home = Some(folder(value)?);
+                    continue;
+                }
+                Some(flag)
+                    if flag
+                        .strip_prefix(HOME_FLAG)
+                        .is_some_and(|rest| rest.starts_with('=')) =>
+                {
+                    let value = &flag[HOME_FLAG.len() + 1..];
+                    home = Some(folder(Some(value.into()))?);
                     continue;
                 }
                 Some("--") => {
@@ -74,7 +104,11 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliAction, CliE
         }
         open_file = Some(PathBuf::from(arg));
     }
-    Ok(CliAction::Run { open_file, hidden })
+    Ok(CliAction::Run {
+        open_file,
+        hidden,
+        home,
+    })
 }
 
 /// What `main` does after the command line is handled.
@@ -84,6 +118,7 @@ pub enum Invocation {
     Gui {
         open_file: Option<PathBuf>,
         hidden: bool,
+        home: Option<PathBuf>,
     },
     /// The command line was answered on the console; exit with this code.
     Exit(ExitCode),
@@ -119,8 +154,16 @@ struct Reply {
 /// The GUI request, or the console reply to print instead.
 fn reply_to(parsed: Result<CliAction, CliError>) -> Result<Invocation, Reply> {
     let (text, is_error, exit_code) = match parsed {
-        Ok(CliAction::Run { open_file, hidden }) => {
-            return Ok(Invocation::Gui { open_file, hidden });
+        Ok(CliAction::Run {
+            open_file,
+            hidden,
+            home,
+        }) => {
+            return Ok(Invocation::Gui {
+                open_file,
+                hidden,
+                home,
+            });
         }
         Ok(CliAction::PrintVersion) => (version_text(), false, 0),
         Ok(CliAction::PrintHelp) => (help_text(), false, 0),
@@ -148,6 +191,7 @@ pub fn help_text() -> String {
          Options:\n  \
            {hidden}       Start in the tray without opening the main window\n                 \
            (used by Launch at Login; ignored when FILE is given)\n  \
+           {home} <DIR>   Keep config, notes and images under DIR (like FLORET_HOME)\n  \
            -h, --help     Print help and exit\n  \
            -V, --version  Print version and exit\n\n\
          If Floret is already running, the running instance is activated (and\n\
@@ -158,6 +202,7 @@ pub fn help_text() -> String {
         version = version_text(),
         description = env!("CARGO_PKG_DESCRIPTION"),
         hidden = HIDDEN_FLAG,
+        home = HOME_FLAG,
     )
 }
 
@@ -183,6 +228,7 @@ mod tests {
         CliAction::Run {
             open_file: file.map(PathBuf::from),
             hidden: false,
+            home: None,
         }
     }
 
@@ -190,6 +236,7 @@ mod tests {
         CliAction::Run {
             open_file: file.map(PathBuf::from),
             hidden: true,
+            home: None,
         }
     }
 
@@ -253,6 +300,33 @@ mod tests {
     }
 
     #[test]
+    fn home_takes_a_folder() {
+        let with_home = |file: Option<&str>| CliAction::Run {
+            open_file: file.map(PathBuf::from),
+            hidden: false,
+            home: Some(PathBuf::from("My Notes")),
+        };
+        assert_eq!(parse_strs(&["--home", "My Notes"]), Ok(with_home(None)));
+        assert_eq!(
+            parse_strs(&["--home=My Notes", "a.md"]),
+            Ok(with_home(Some("a.md")))
+        );
+        for bad in [
+            &["--home"][..],
+            &["--home="],
+            &["--home", ""],
+            &["--home", "--hidden"],
+        ] {
+            assert_eq!(
+                parse_strs(bad),
+                Err(CliError::MissingValue(HOME_FLAG)),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(parse_strs(&["--", "--home"]), Ok(run_with(Some("--home"))));
+    }
+
+    #[test]
     fn unknown_and_extra_arguments_are_rejected() {
         assert_eq!(
             parse_strs(&["--bogus"]),
@@ -306,14 +380,22 @@ mod tests {
         let invocation = reply_to(parse_strs(&["--hidden", "note.md"])).expect("gui");
         assert!(matches!(
             invocation,
-            Invocation::Gui { open_file: Some(ref path), hidden: true } if path == &PathBuf::from("note.md")
+            Invocation::Gui { open_file: Some(ref path), hidden: true, home: None } if path == &PathBuf::from("note.md")
         ));
     }
 
     #[test]
     fn help_mentions_every_flag() {
         let help = help_text();
-        for flag in ["--help", "--version", "-h", "-V", "[FILE]", HIDDEN_FLAG] {
+        for flag in [
+            "--help",
+            "--version",
+            "-h",
+            "-V",
+            "[FILE]",
+            HIDDEN_FLAG,
+            HOME_FLAG,
+        ] {
             assert!(help.contains(flag), "missing {flag}");
         }
         assert!(help.starts_with(&version_text()));

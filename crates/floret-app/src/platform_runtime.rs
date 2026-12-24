@@ -7,7 +7,8 @@
 //! main thread drains them ([`start_platform_event_pump`]) and hands each one
 //! to [`crate::commands`].
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 
@@ -20,24 +21,47 @@ use floret_platform::hotkey::{HotkeyAction, HotkeyActionMap, HotkeyRegistry, pol
 use floret_platform::single_instance::{InstanceMessage, NativeInstanceGuard};
 use floret_platform::tray::{
     IconImage, TrayCommand, TrayHandle, TrayMenuEntry, TraySpec, default_floret_icon,
-    poll_menu_commands, poll_tray_clicks,
+    host_available, poll_menu_commands, poll_tray_clicks, surface_is_dark,
 };
 use floret_platform::watcher::DataDirWatcher;
-use gpui_kit::{App, BorrowAppContext as _, Global};
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::{App, BorrowAppContext as _, Global, WindowAppearance};
 
 /// How often OS event channels are drained. Short enough that tray clicks
 /// and shortcuts feel immediate, long enough to cost nothing while idle.
 const PUMP_INTERVAL: Duration = Duration::from_millis(50);
 
+/// Pump ticks between looks at the OS appearance (about a second): it rarely
+/// changes, and without a window there is no observer to announce it.
+const APPEARANCE_CHECK_TICKS: u32 = 20;
+
+/// How long a hidden start waits for a tray host before showing the main
+/// window: at login the desktop panel may register some seconds after us.
+const TRAY_HOST_GRACE: Duration = Duration::from_secs(15);
+const TRAY_HOST_POLL: Duration = Duration::from_millis(500);
+
+/// The relocated app folder to write into the login entry, if any.
+static PORTABLE_HOME: OnceLock<Option<PathBuf>> = OnceLock::new();
+
 /// The OS handles; a GPUI global so they live exactly as long as the app.
 pub struct PlatformRuntime {
     tray: Option<TrayHandle>,
+    /// The variant the tray shows, chosen by the surface it sits on.
     tray_dark: bool,
+    /// The variant of the application (Dock) icon, chosen by Floret's theme.
+    app_icon_dark: bool,
+    /// Whether the last icon update failed. It is retried about every second,
+    /// which must not fill the log.
+    icon_update_failing: bool,
+    /// The OS appearance at the last check.
+    system_appearance: WindowAppearance,
     hotkeys: Option<HotkeyRegistry>,
     hotkey_map: HotkeyActionMap,
     /// Open [`suspend_hotkeys`] calls; shortcuts are registered only at 0.
     hotkeys_suspended: usize,
     instance_messages: Option<Receiver<InstanceMessage>>,
+    /// Files the OS asked a running app to open (macOS open-URLs events).
+    opened_files: Receiver<PathBuf>,
     /// Holding the guard keeps this process the primary instance.
     _instance_guard: Option<NativeInstanceGuard>,
     /// Watches the active data folder for external edits (editors, Git, sync,
@@ -64,22 +88,32 @@ pub struct HotkeyFailure {
     pub error: String,
 }
 
+/// Where requests from outside this process arrive.
+pub struct Inbox {
+    /// Held by the primary instance.
+    pub instance_guard: Option<NativeInstanceGuard>,
+    pub instance_messages: Option<Receiver<InstanceMessage>>,
+    /// Files from macOS open-URLs events.
+    pub opened_files: Receiver<PathBuf>,
+}
+
 /// Creates the tray and shortcut registry and installs the runtime global.
 ///
 /// Must run inside `Application::run` (see `floret_platform`'s threading
 /// rule). Neither the tray nor shortcuts are essential: failures are logged
 /// and the app runs without them.
 pub fn install(
-    instance_guard: Option<NativeInstanceGuard>,
-    instance_messages: Option<Receiver<InstanceMessage>>,
+    inbox: Inbox,
     locale: Locale,
     hotkey_config: &HotkeyConfig,
     data_dir: &Path,
     is_dark: bool,
     cx: &mut App,
 ) {
-    let tray = build_tray(locale, is_dark);
-    apply_app_icon(is_dark);
+    let system_appearance = cx.window_appearance();
+    let tray_dark = surface_is_dark(is_dark_appearance(system_appearance));
+    let tray = build_tray(locale, tray_dark);
+    let app_icon = set_app_icon_variant(is_dark).inspect_err(warn_about_icon);
     let hotkeys = HotkeyRegistry::new()
         .inspect_err(|error| tracing::warn!(%error, "global shortcuts are unavailable"))
         .ok();
@@ -90,12 +124,17 @@ pub fn install(
     let data_watcher = start_data_watcher(data_dir);
     cx.set_global(PlatformRuntime {
         tray,
-        tray_dark: is_dark,
+        tray_dark,
+        // A failed update leaves the other variant recorded, so it is retried.
+        app_icon_dark: is_dark == app_icon.is_ok(),
+        icon_update_failing: app_icon.is_err(),
+        system_appearance,
         hotkeys,
         hotkey_map,
         hotkeys_suspended: 0,
-        instance_messages,
-        _instance_guard: instance_guard,
+        instance_messages: inbox.instance_messages,
+        opened_files: inbox.opened_files,
+        _instance_guard: inbox.instance_guard,
         data_watcher,
     });
     for failure in apply_hotkeys(hotkey_config, cx) {
@@ -128,11 +167,35 @@ fn start_data_watcher(dir: &Path) -> Option<DataDirWatcher> {
         .ok()
 }
 
-/// Whether a tray icon exists, i.e. whether the app stays reachable with
-/// every window closed.
+/// Whether a tray icon is on screen, i.e. whether the app stays reachable
+/// with every window closed. Asked anew each time: a desktop panel can come
+/// and go while Floret runs.
 pub fn tray_active(cx: &App) -> bool {
+    tray_built(cx) && host_available()
+}
+
+/// Whether a tray icon was created, shown by a host or not.
+pub fn tray_built(cx: &App) -> bool {
     cx.try_global::<PlatformRuntime>()
         .is_some_and(|runtime| runtime.tray.is_some())
+}
+
+/// Gives a tray host [`TRAY_HOST_GRACE`] to appear and calls `give_up` if
+/// none does.
+pub fn await_tray_host(cx: &mut App, give_up: impl FnOnce(&mut App) + 'static) {
+    cx.spawn(async move |cx| {
+        let polls = TRAY_HOST_GRACE.as_millis() / TRAY_HOST_POLL.as_millis();
+        for _ in 0..polls {
+            cx.background_executor().timer(TRAY_HOST_POLL).await;
+            let found = cx.background_executor().spawn(async { host_available() });
+            if found.await {
+                return;
+            }
+        }
+        tracing::info!("no tray appeared; showing the main window");
+        cx.update(give_up);
+    })
+    .detach();
 }
 
 /// Rebuilds the tray so its menu shows `locale`. Menu labels cannot be
@@ -150,30 +213,71 @@ pub fn relocalize_tray(locale: Locale, cx: &mut App) {
     });
 }
 
-/// Switches the system tray icon and (on macOS) the Dock icon to match the
-/// active light/dark theme mode. No-ops when the appearance has not changed.
+/// Matches the (macOS) Dock icon to the theme mode `is_dark` and the tray
+/// icon to the shell surface. Only what changed, or failed before, is set.
 pub fn sync_appearance_icons(is_dark: bool, cx: &mut App) {
     if !cx.has_global::<PlatformRuntime>() {
         return;
     }
+    let tray_dark = surface_is_dark(is_dark_appearance(cx.window_appearance()));
     cx.update_global::<PlatformRuntime, _>(|runtime, _| {
-        if runtime.tray_dark == is_dark {
-            return;
+        let mut failure = None;
+        if runtime.app_icon_dark != is_dark {
+            match set_app_icon_variant(is_dark) {
+                Ok(()) => runtime.app_icon_dark = is_dark,
+                Err(error) => failure = Some(error),
+            }
         }
-        runtime.tray_dark = is_dark;
-        apply_app_icon(is_dark);
-        if let Some(tray) = &runtime.tray
-            && let Err(error) = tray.set_icon(&tray_icon_for_mode(is_dark))
+        if runtime.tray_dark != tray_dark {
+            let updated = runtime
+                .tray
+                .as_ref()
+                .map_or(Ok(()), |tray| tray.set_icon(&tray_icon_for_mode(tray_dark)));
+            match updated {
+                Ok(()) => runtime.tray_dark = tray_dark,
+                Err(error) => failure = Some(error),
+            }
+        }
+        if let Some(error) = &failure
+            && !runtime.icon_update_failing
         {
-            tracing::warn!(%error, is_dark, "failed to update tray icon for theme change");
+            warn_about_icon(error);
         }
+        runtime.icon_update_failing = failure.is_some();
     });
 }
 
-fn apply_app_icon(is_dark: bool) {
-    if let Err(error) = app_icon::set_app_icon(crate::assets::brand_icon_bytes(is_dark)) {
-        tracing::warn!(%error, is_dark, "failed to update application icon");
+fn is_dark_appearance(appearance: WindowAppearance) -> bool {
+    matches!(
+        appearance,
+        WindowAppearance::Dark | WindowAppearance::VibrantDark
+    )
+}
+
+/// Follows the OS also while no window is open: the "System" theme of the
+/// tiles and the icons.
+fn follow_system_appearance(cx: &mut App) {
+    if !cx.has_global::<PlatformRuntime>() {
+        return;
     }
+    let appearance = cx.window_appearance();
+    let changed = cx.update_global::<PlatformRuntime, _>(|runtime, _| {
+        std::mem::replace(&mut runtime.system_appearance, appearance) != appearance
+    });
+    if changed && let Some(state) = crate::state::FloretAppGlobal::try_state(cx) {
+        let config = state.read(cx).config().clone();
+        crate::theme::sync_theme(&config, Some(appearance), cx);
+    }
+    // The tray surface has a setting of its own on some systems.
+    sync_appearance_icons(cx.theme().is_dark(), cx);
+}
+
+fn set_app_icon_variant(is_dark: bool) -> floret_platform::Result<()> {
+    app_icon::set_app_icon(crate::assets::brand_icon_bytes(is_dark))
+}
+
+fn warn_about_icon(error: &PlatformError) {
+    tracing::warn!(%error, "could not update an icon; trying again in the background");
 }
 
 /// Registers the configured global shortcuts, replacing earlier ones.
@@ -238,6 +342,14 @@ pub fn resume_hotkeys(cx: &mut App) {
             "global shortcut not registered"
         );
     }
+}
+
+/// Whether the OS currently holds `action`'s shortcut; `None` when that says
+/// nothing, because shortcuts are unavailable or suspended for recording.
+pub fn hotkey_registered(action: HotkeyAction, cx: &App) -> Option<bool> {
+    let runtime = cx.try_global::<PlatformRuntime>()?;
+    let registry = runtime.hotkeys.as_ref()?;
+    (runtime.hotkeys_suspended == 0).then(|| registry.binding(action).is_some())
 }
 
 /// Whether global shortcuts can be registered at all on this system.
@@ -322,31 +434,115 @@ fn failure(accelerator: Option<&str>, error: &PlatformError) -> HotkeyFailure {
     }
 }
 
-/// Adds or removes the launch-at-login entry for the running executable
-/// (the AppImage file, not its temporary mount, when run as one).
-/// The entry starts Floret hidden ([`crate::cli::HIDDEN_FLAG`]): logging in
-/// should restore tiles and the tray icon, not pop the main window up.
+/// Records the relocated app folder (`--home` / `FLORET_HOME`, absolute) for
+/// the login entry; a login session has neither. Call once at startup.
+pub fn set_portable_home(home: Option<PathBuf>) {
+    if PORTABLE_HOME.set(home).is_err() {
+        tracing::warn!("the portable folder was already recorded");
+    }
+}
+
+/// Adds or removes the launch-at-login entry, as the user just chose.
 pub fn sync_autostart(enabled: bool) -> anyhow::Result<()> {
-    let entry = autostart_entry(floret_platform::autostart::launch_executable()?);
+    // Removing needs no arguments, so an unwritable folder name cannot
+    // stand in the way.
+    let home = PORTABLE_HOME.get().and_then(Option::as_deref);
+    let entry = current_autostart_entry(home.filter(|_| enabled))?;
     NativeAutostart::new().set_enabled(&entry, enabled)?;
     Ok(())
 }
 
-fn autostart_entry(executable: std::path::PathBuf) -> AutostartEntry {
-    AutostartEntry {
+/// Points the existing entry at the running executable without re-enabling
+/// one that was switched off outside Floret.
+pub fn repair_autostart() -> anyhow::Result<()> {
+    let entry = current_autostart_entry(PORTABLE_HOME.get().and_then(Option::as_deref))?;
+    NativeAutostart::new().refresh(&entry)?;
+    Ok(())
+}
+
+fn current_autostart_entry(home: Option<&Path>) -> anyhow::Result<AutostartEntry> {
+    // The AppImage file, not its temporary mount, when run as one.
+    autostart_entry(floret_platform::autostart::launch_executable()?, home)
+}
+
+/// The entry starts Floret hidden ([`crate::cli::HIDDEN_FLAG`]): logging in
+/// should restore tiles and the tray icon, not pop the main window up.
+fn autostart_entry(executable: PathBuf, home: Option<&Path>) -> anyhow::Result<AutostartEntry> {
+    let mut args = vec![crate::cli::HIDDEN_FLAG.to_owned()];
+    if let Some(home) = home {
+        let home = home.to_str().ok_or_else(|| {
+            anyhow::anyhow!(
+                "the Floret home folder {} is not valid Unicode",
+                home.display()
+            )
+        })?;
+        args.extend([crate::cli::HOME_FLAG.to_owned(), home.to_owned()]);
+    }
+    Ok(AutostartEntry {
         app_id: floret_core::APP_ID.to_owned(),
         display_name: floret_core::APP_NAME.to_owned(),
         executable,
-        args: vec![crate::cli::HIDDEN_FLAG.to_owned()],
+        args,
+    })
+}
+
+/// The local files among the URLs of an open-URLs event; other schemes and
+/// hosts are ignored.
+pub fn file_paths_from_urls(urls: &[String]) -> Vec<PathBuf> {
+    urls.iter()
+        .filter_map(|url| {
+            let path = file_url_path(url);
+            if path.is_none() {
+                tracing::warn!(url, "ignoring a URL that is not a local file");
+            }
+            path
+        })
+        .collect()
+}
+
+fn file_url_path(url: &str) -> Option<PathBuf> {
+    let (scheme, rest) = url.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("file") {
+        return None;
     }
+    let slash = rest.find('/')?;
+    let (host, path) = rest.split_at(slash);
+    if !(host.is_empty() || host.eq_ignore_ascii_case("localhost")) {
+        return None;
+    }
+    // A literal `?` or `#` in a file name arrives percent-encoded.
+    let path = path.split(['?', '#']).next()?;
+    percent_decode(path).map(PathBuf::from)
+}
+
+/// `None` for a malformed escape, a NUL or a result that is not UTF-8.
+fn percent_decode(text: &str) -> Option<String> {
+    let mut bytes = text.bytes();
+    let mut decoded = Vec::with_capacity(text.len());
+    while let Some(byte) = bytes.next() {
+        if byte != b'%' {
+            decoded.push(byte);
+            continue;
+        }
+        let mut digit = || char::from(bytes.next()?).to_digit(16);
+        let value = digit()? * 16 + digit()?;
+        decoded.push(u8::try_from(value).ok().filter(|&value| value != 0)?);
+    }
+    String::from_utf8(decoded).ok()
 }
 
 /// Starts the main-thread loop that drains OS events every
 /// [`PUMP_INTERVAL`]; it ends with the app.
 pub fn start_platform_event_pump(cx: &mut App) {
     cx.spawn(async move |cx| {
+        let mut ticks = 0;
         loop {
             cx.background_executor().timer(PUMP_INTERVAL).await;
+            ticks += 1;
+            if ticks >= APPEARANCE_CHECK_TICKS {
+                ticks = 0;
+                cx.update(follow_system_appearance);
+            }
             let events = cx.update(drain_events);
             if events.is_empty() {
                 continue;
@@ -391,6 +587,12 @@ fn drain_events(cx: &mut App) -> Vec<PlatformEvent> {
                 }
             }
         }
+        events.extend(
+            runtime
+                .opened_files
+                .try_iter()
+                .map(|path| PlatformEvent::Instance(InstanceMessage::OpenFile(path))),
+        );
         if runtime
             .data_watcher
             .as_ref()
@@ -444,7 +646,7 @@ mod tests {
 
     #[test]
     fn autostart_entry_starts_hidden() {
-        let entry = autostart_entry(std::path::PathBuf::from("floret"));
+        let entry = autostart_entry(PathBuf::from("floret"), None).expect("entry");
         assert_eq!(entry.args, [crate::cli::HIDDEN_FLAG]);
         assert_eq!(entry.app_id, floret_core::APP_ID);
         // The flag the entry passes must parse back as a hidden start.
@@ -453,8 +655,48 @@ mod tests {
             parsed,
             Ok(crate::cli::CliAction::Run {
                 open_file: None,
-                hidden: true
+                hidden: true,
+                home: None,
             })
+        );
+    }
+
+    #[test]
+    fn autostart_entry_keeps_the_portable_folder() {
+        let home = Path::new("/media/usb/My Notes");
+        let entry = autostart_entry(PathBuf::from("floret"), Some(home)).expect("entry");
+        let parsed = crate::cli::parse(entry.args.iter().map(std::ffi::OsString::from));
+        assert_eq!(
+            parsed,
+            Ok(crate::cli::CliAction::Run {
+                open_file: None,
+                hidden: true,
+                home: Some(home.to_path_buf()),
+            })
+        );
+    }
+
+    #[test]
+    fn open_urls_become_local_paths() {
+        let urls = [
+            "file:///Users/me/My%20Notes/%E8%8A%B1%23.md",
+            "FILE://localhost/tmp/a.md",
+            "file://server/share/b.md",
+            "https://example.com/c.md",
+            "floret://note",
+            "file:///tmp/bad%zz.md",
+            "file:///tmp/cut%2",
+            "file:///tmp/nul%00.md",
+            "file:///tmp/latin1%FF.md",
+            "not a url",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            file_paths_from_urls(&urls),
+            [
+                PathBuf::from("/Users/me/My Notes/\u{82b1}#.md"),
+                PathBuf::from("/tmp/a.md"),
+            ]
         );
     }
 

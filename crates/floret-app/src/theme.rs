@@ -185,7 +185,7 @@ pub fn resolve_mode(preference: ThemePreference, appearance: WindowAppearance) -
 }
 
 /// Applies the configured theme to the global gpui-kit theme: the light or
-/// dark mode, the matching system tray icon, then the UI scale and fonts
+/// dark mode, the matching application icons, then the UI scale and fonts
 /// ([`apply_appearance`]).
 ///
 /// With [`ThemePreference::System`] the mode follows `window_appearance`

@@ -26,14 +26,19 @@ floret/
 ├── Cargo.toml              workspace, shared dependency versions, lints, profiles
 ├── rust-toolchain.toml     stable + rustfmt + clippy
 ├── crates/
-│   ├── floret-core/        lib: domain model, storage, config, i18n, Markdown helpers
-│   ├── floret-platform/    lib: tray, hotkeys, autostart, single instance, locale, window hints
-│   │   └── tests/          end-to-end single-instance tests over the real OS transport
+│   ├── floret-core/        lib: domain model, storage, config, i18n, search, Markdown helpers
+│   ├── floret-platform/    lib: tray, hotkeys, autostart, single instance, file watcher, window hints
+│   │   └── tests/          single-instance and file-watcher tests against the real OS
 │   ├── floret-cli/         bin `floret-cli`: GUI-free CLI for scripts and AI agents
 │   │   └── tests/          end-to-end binary tests (JSON, exit codes, optimistic locks, IPC)
+│   ├── floret-mcp/         lib + bin `floret-mcp`: GUI-free stdio MCP server
+│   │   └── tests/          end-to-end JSON-RPC tests over the binary's stdin and stdout
 │   └── floret-app/         bin `floret`: GPUI application
-└── docs/
-    └── ARCHITECTURE.md     this file
+├── docs/
+│   ├── AGENT_GUIDE.md      MCP client setup and the CLI / MCP capability matrix
+│   └── ARCHITECTURE.md     this file
+└── skills/
+    └── floret-notes/       Agent Skill for working with a library through CLI or MCP
 ```
 
 ## Dependency graph
@@ -42,6 +47,7 @@ floret/
 flowchart TD
     app["floret-app<br/>bin: floret"]
     cli["floret-cli<br/>bin: floret-cli"]
+    mcp["floret-mcp<br/>lib + bin: floret-mcp"]
     core["floret-core<br/>GUI-free domain, storage, i18n"]
     platform["floret-platform<br/>OS integration boundary"]
 
@@ -50,7 +56,7 @@ flowchart TD
     appio["rfd · arboard · image"]
     clap["clap"]
     persist["serde · serde_json · uuid · chrono<br/>tempfile · trash · dirs"]
-    osapi["tray-icon (ksni on Linux) · global-hotkey<br/>raw-window-handle · windows-sys · objc2"]
+    osapi["tray-icon (ksni on Linux) · global-hotkey · notify<br/>raw-window-handle · windows-sys · objc2"]
 
     app --> core
     app --> platform
@@ -60,6 +66,9 @@ flowchart TD
     cli --> core
     cli --> platform
     cli --> clap
+    cli --> mcp
+    mcp --> core
+    mcp --> platform
     core --> md
     core --> persist
     platform --> osapi
@@ -89,7 +98,9 @@ compiled only once.
 | `model` | `NoteId` (UUIDv7, so ids sort by creation time), `Note`, `NoteColor` (six paper colors), `NoteKind` (`Sticky` / `Tile`), `ViewMode` (`Edit` / `Split` / `Preview`), `NoteGeometry` (sanitized so NaN or negative sizes never reach disk), `CategoryName`, `search_notes` and `display_order`. |
 | `storage` | `AppDirs` (platform folders, or everything under one root), the `NoteStore` trait, `InMemoryNoteStore` for tests, `FsNoteStore` (production), `write_atomic`, `remove_file` with `DeleteMode::{Trash, Permanent}`, and `migrate_data_dir`. |
 | `config` | `AppConfig` persisted as JSON. Every field is `#[serde(default)]`, so older files keep loading. `schema_version` tracks the format. Values are clamped (`sanitized`) on load, and fields are read one by one, so an invalid value resets only itself (the GUI backs the file up first). A file that is not a JSON object, or a non-string `data_dir_override`, is an error, never a silent reset. |
-| `markdown` | `parse_options()` (GFM plus front matter), `derive_title`, `excerpt`, `word_count` (CJK-aware), `toggle_task_checkbox` (a byte-exact edit), `extract_local_images`, and the `format` submodule behind the editor toolbar (`apply_format`, `FormatAction`). |
+| `search` | `SearchQuery` (the search syntax shared by the sidebar, the CLI and the MCP server), `extract_tags` and `collect_tags` for inline `#tag` and front matter `tags:`, and `toggle_tag_in_query`. |
+| `fuzzy` | `fuzzy_score`, the dependency-free subsequence matcher behind the command palette. |
+| `markdown` | `parse_options()` (GFM plus front matter), `derive_title`, `excerpt`, `word_count` (CJK-aware), `list_tasks`, `task_progress`, `toggle_task_checkbox` (a byte-exact edit), `extract_local_images`, and the `format` submodule behind the editor toolbar (`apply_format`, `FormatAction`). |
 | `i18n` | `Locale` (`en`, `zh-TW`, `zh-CN`) and `TextKey`, a compile-time translation table in which every key must name all three translations or the crate does not build. Tags match `gpui-component`'s own locale keys. |
 | `error` | `CoreError`, which carries the offending path for every I/O and JSON failure. |
 
@@ -157,7 +168,7 @@ Around that primitive, `FsNoteStore` adds:
 - **In-process and cross-process serialization.** An in-process `RwLock`
   layered with a cross-process advisory file lock on `<data dir>/.floret.lock`
   (shared locks for reads, exclusive locks for writes) serializes mutations
-  across both threads and processes (`floret` and `floret-cli`), so
+  across both threads and processes (`floret`, `floret-cli` and `floret-mcp`), so
   read-modify-write cycles (categories, optimistic concurrency updates, image
   clean-up) cannot interleave. `.floret.lock` holds no data and is ignored by
   migration.
@@ -175,9 +186,9 @@ Around that primitive, `FsNoteStore` adds:
 
 ## Cross-process concurrency
 
-`floret` and any number of `floret-cli` processes may use one data folder at
-the same time. There is no server: each process opens its own `FsNoteStore`,
-and the rules below keep the files consistent.
+`floret` and any number of `floret-cli` and `floret-mcp` processes may use one
+data folder at the same time. There is no server: each process opens its own
+`FsNoteStore`, and the rules below keep the files consistent.
 
 ### Invariants
 
@@ -191,9 +202,9 @@ and the rules below keep the files consistent.
    within or across processes.
 2. **Bounded waits.** A conflicting holder is waited for at most
    `DATA_DIR_LOCK_TIMEOUT` (10 s); then the operation fails with
-   `CoreError::DataDirLocked` and changes nothing (`floret-cli` reports
-   `busy`, exit `5`, `retryable: true`). Locks are held for milliseconds, so
-   only a stopped or hung process triggers this.
+   `CoreError::DataDirLocked` and changes nothing (`floret-cli` and the MCP
+   server report `busy` with `retryable: true`; the CLI exits with `5`). Locks
+   are held for milliseconds, so only a stopped or hung process triggers this.
 3. **Read-modify-write on disk, never on a cache.** `update_note`, `delete_if`,
    category operations and image clean-up re-read the files after taking the
    exclusive lock. The GUI's `NoteLibrary::modify` applies each field-level
@@ -205,15 +216,16 @@ and the rules below keep the files consistent.
 4. **Atomic files.** `write_atomic` (temp file, fsync, rename; body before
    sidecar) means readers in any process see a complete old or new version.
 5. **Notifications are hints; the disk is the truth.** After a successful
-   write, `floret-cli` sends a best-effort `InstanceMessage` (`reload`,
-   `open_tile`, `close_tile`, `focus_note`). `gui_notified: true` means
-   delivered, not processed. A GUI that misses a notification shows stale
-   data until its next reload, but invariant 3 keeps it from overwriting
-   newer data. Consecutive IPC notifications arriving in the same 50 ms pump
-   tick are coalesced into a single disk reload.
-6. **The CLI never joins the election.** `notify_running_primary` only
-   connects to the primary's socket or pipe: it returns `false` at once when
-   nothing listens and gives up after `DEFAULT_NOTIFY_TIMEOUT` (3 s).
+   write, `floret-cli` and the MCP server send a best-effort
+   `InstanceMessage` (`reload`, `open_tile`, `close_tile`, `focus_note`).
+   `gui_notified: true` means delivered, not processed. A GUI that misses a
+   notification shows stale data until its next reload, but invariant 3 keeps
+   it from overwriting newer data. Consecutive IPC notifications arriving in
+   the same 50 ms pump tick are coalesced into a single disk reload.
+6. **The CLI and MCP server never join the election.**
+   `notify_running_primary` only connects to the primary's socket or pipe: it
+   returns `false` at once when nothing listens and gives up after
+   `DEFAULT_NOTIFY_TIMEOUT` (3 s).
 7. **A moving library refuses writers.** While the GUI copies the data
    folder it is read-only in-process and holds a shared `WriterHold` lock on
    the source, so writers elsewhere wait and then fail with `busy`. Once the
@@ -232,22 +244,23 @@ and the rules below keep the files consistent.
 
 - **Body edits are last-writer-wins against an editor with unsaved text.**
   The editor's next save replaces a concurrent body change made elsewhere.
-  `--if-unmodified-since` only protects a CLI write from changes made before
-  it, not from a later GUI save.
+  `--if-unmodified-since` (`if_unmodified_since` in MCP) only protects a write
+  from changes made before it, not from a later GUI save.
 - **`updated_at` tracks content only.** Category, color, pin, tile and
   geometry changes leave it unchanged, so `--if-unmodified-since` detects
   body and title edits only (body edits by other programs included);
   invariant 3 keeps concurrent metadata edits from clobbering each other.
 - **Deleting a note elsewhere discards unsaved text in its open editor.**
 - **Best-effort file watching.** `floret-platform::watcher::DataDirWatcher`
-  watches `notes/*.md`, `meta/*.json` and `categories.json` (debounced at
-  250 ms) so edits made by external editors, Git, Syncthing, or
-  `floret-cli --no-notify` appear automatically without disrupting dirty
-  editors (`NoteLibrary::reload` skips UI notifications when the disk state
-  matches the cache, suppressing churn from Floret's own writes). On
-  filesystems or environments where OS file watching is unavailable (such as
-  some network mounts), IPC notifications and restarts still serve as
-  fallback.
+  watches `notes/*.md`, `meta/*.json` and `categories.json` (debounced at 250
+  ms, but never held back for more than 2 s by continuing writes, and
+  re-established if the data folder is removed or replaced) so edits made by
+  external editors, Git, Syncthing, or `floret-cli --no-notify` appear
+  automatically without disrupting dirty editors (`NoteLibrary::reload` skips
+  UI notifications when the disk state matches the cache, suppressing churn
+  from Floret's own writes). On filesystems or environments where OS file
+  watching is unavailable (such as some network mounts), IPC notifications and
+  restarts still serve as fallback.
 - **Advisory locking only.** Other tools ignore `.floret.lock`. Where it
   cannot be created or the filesystem cannot lock (some network mounts),
   Floret logs one warning and runs without cross-process exclusion.
@@ -265,11 +278,11 @@ implementation.
 | Module | Windows | macOS | Linux |
 | --- | --- | --- | --- |
 | `autostart` | Value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` | `~/Library/LaunchAgents/<label>.plist` launchd job | `$XDG_CONFIG_HOME/autostart/<app_id>.desktop` |
-| `console` | `AttachConsole(ATTACH_PARENT_PROCESS)` right before CLI output, when the process has no usable stdout or stderr. A GUI-subsystem release build can then still print `--help` and `--version` to the terminal that launched it. | No-op: the process inherits its terminal | No-op |
+| `console` | `AttachConsole(ATTACH_PARENT_PROCESS)` right before CLI output, when the process has no usable stdout (a redirected stderr is kept). A GUI-subsystem release build can then still print `--help` and `--version` to the terminal that launched it. | No-op: the process inherits its terminal | No-op |
 | `hotkey` | `global-hotkey` (`RegisterHotKey`) | `global-hotkey` (Carbon hotkeys) | `global-hotkey` with X11 key grabs. Under Wayland it works only for XWayland-focused windows. |
-| `locale` | `GetUserPreferredUILanguages`, then `GetUserDefaultLocaleName`, then POSIX variables | POSIX variables if a terminal set them, else `NSLocale.preferredLanguages` | `LC_ALL` → `LC_MESSAGES` → `LANG`, then the `LANGUAGE` list |
+| `locale` | `GetUserPreferredUILanguages`, then `GetUserDefaultLocaleName`, then POSIX variables | POSIX variables if a terminal set them, else `NSLocale.preferredLanguages` | The `LANGUAGE` list, then the first set of `LC_ALL`, `LC_MESSAGES` and `LANG`; nothing if that one is `C`, `POSIX` or unset |
 | `single_instance` | Session-local named mutex (`Local\<key>`) elects the primary; messages travel over a named pipe whose name carries the session id | `flock` on `<dir>/<key>.lock` elects the primary; messages travel over a Unix socket `<dir>/<key>.sock` | Same as macOS, with `<dir>` = `$XDG_RUNTIME_DIR` or the temp dir |
-| `tray` | Notification-area icon | Menu-bar status item | StatusNotifierItem over D-Bus through tray-icon's `ksni` backend (pure Rust, no GTK main loop needed) |
+| `tray` | Notification-area icon | Menu-bar status item | StatusNotifierItem over D-Bus through tray-icon's `ksni` backend (pure Rust, no GTK main loop needed); `zbus` asks whether a host shows it |
 | `watcher` | `notify` (`ReadDirectoryChangesW`), 250 ms debounce over `notes/*.md`, `meta/*.json` and `categories.json` | `notify` (`macos_fsevent` via pure-Rust `objc2`), same filter & debounce | `notify` (`inotify`, `EventKindMask::CORE`), same filter & debounce |
 | `window_ext` | `SetWindowPos` with `HWND_TOPMOST` / `HWND_NOTOPMOST` / `HWND_BOTTOM`, `WS_EX_TOOLWINDOW` to skip the taskbar, `WS_EX_TRANSPARENT \| WS_EX_LAYERED` for click-through | Window level (normal, floating, or just above Finder's desktop icons so tiles stay clickable), `ignoresMouseEvents`, and collection behavior (desktop tiles join all Spaces and stay put in Mission Control) | Only the default hints are accepted. Every other hint returns `PlatformError::Unsupported`. |
 
@@ -283,11 +296,30 @@ Notes on the less obvious parts:
   single-instance listener uses an `mpsc` channel. `floret-platform` exposes
   non-blocking drains (`poll_menu_commands`, `poll_tray_clicks`,
   `poll_hotkey_events`), so nothing ever calls into GPUI from a foreign thread.
+- **A tray icon is not necessarily visible.** The `ksni` backend creates one
+  even when no StatusNotifierItem host exists (stock GNOME), so
+  `tray::host_available` asks the session bus whether
+  `org.kde.StatusNotifierWatcher` is owned and has a registered host. It is
+  asked when needed, cached for a second and bounded to 200 ms, and no answer
+  means no tray. A `--hidden` start waits up to 15 seconds for a host, since a
+  panel may start after Floret at login.
+- **Tray icon contrast.** The tray variant follows the surface the icon sits
+  on (`tray::surface_is_dark`), not Floret's theme: `SystemUsesLightTheme` on
+  Windows, the system appearance on macOS, a dark bar on GNOME.
+- **Autostart repair keeps the user's switch.** Startup only calls
+  `Autostart::refresh`, which updates the command and leaves an entry disabled
+  by Task Manager (`StartupApproved\Run`) or a desktop tool (`Hidden`,
+  `X-GNOME-Autostart-enabled`) disabled. Only the Settings toggle re-enables.
+- **Desktop id.** `DESKTOP_ID` (`dev.floret.Floret`) is the window `app_id`
+  and the icon name on Linux. It is not `floret_core::APP_ID`, which names data
+  folders, the IPC key and the autostart entry.
 - **Single-instance wire format.** Each message is one compact JSON
   `InstanceMessage` per line: `activate`, `new_note`, `open_file`, `reload`,
   `open_tile`, `close_tile` or `focus_note`. The serialized names are pinned by
   a test and may only be extended, because an updated binary may talk to an
-  older primary. Non-electing clients (`floret-cli`) use
+  older primary. A file path that is not valid Unicode is sent as raw OS units
+  (`open_file_bytes` or `open_file_wide`), which an older primary skips.
+  Non-electing clients (`floret-cli`, `floret-mcp`) use
   `notify_running_primary` to deliver notifications without participating in
   primary election. The primary bounds every connection in size and time, and
   both election primitives are released by the kernel when a process dies, so a
@@ -310,6 +342,24 @@ Notes on the less obvious parts:
   Tests that do touch the OS stay isolated: a scratch `HKCU` key that is
   deleted on drop, temp directories, and a fake hotkey backend.
 
+## `floret-mcp`: the MCP server
+
+A synchronous, GUI-free server that speaks line-delimited JSON-RPC 2.0 over
+stdio, with no async runtime. It is both a library, which `floret-cli mcp`
+runs, and the standalone `floret-mcp` binary. Stdout carries only protocol
+messages; logs go to stderr.
+
+| Module | Responsibility |
+| --- | --- |
+| `backend` | `McpService`, the note operations behind every tool and resource, with the same folder resolution, validation and optimistic-concurrency rules as `floret-cli`. It reports changes through a `NoteNotifier`. |
+| `tools` | Tool schemas and dispatch onto `McpService`. `--read-only` exposes only the read-only tools. |
+| `resources` | The `floret://notes` index and `floret://notes/{id}` note bodies. |
+| `protocol`, `server` | JSON-RPC framing, MCP wire types and the stdio loop. |
+| `output`, `error`, `note_id` | JSON shapes and error codes matching `floret-cli --json`, and short-id resolution. |
+
+See [AGENT_GUIDE.md](AGENT_GUIDE.md) for client setup and the capability
+matrix.
+
 ## `floret-app`: the GPUI application
 
 ### Module map
@@ -317,27 +367,29 @@ Notes on the less obvious parts:
 | Module | Responsibility |
 | --- | --- |
 | `main` | Parse the CLI → elect the single instance (a secondary forwards its intent and exits) → start GPUI → `start()` wires everything in dependency order. |
-| `cli` | Argument parsing that finishes before any GUI exists: `[FILE]`, `--hidden`, `-h`/`--help`, `-V`/`--version`, `--`. |
+| `cli` | Argument parsing that finishes before any GUI exists: `[FILE]`, `--hidden`, `--home`, `-h`/`--help`, `-V`/`--version`, `--`. |
 | `state` | `AppState` (an `Entity`: dirs, config, locale, library, selection, view mode, search, category filter and `WindowRegistry`), the `FloretAppGlobal` global that holds it, `AppEvent`, `WindowSlot` and `TileLayer`. |
 | `library` | `NoteLibrary`, a write-through cache over `FsNoteStore`: disk first, then cache, so the UI never shows a state that failed to persist. It is GPUI-free and unit-tested. |
+| `pending` | `PendingChanges`: texts and tile states the store could not take (a folder being moved, a held lock, a full disk) and whose window is gone. `AppState` retries them every 5 seconds and before quitting; an editor that opens such a note gets its text back. |
 | `commands` | Global action fallbacks, routing of `AppEvent::RequestOpen*` to window openers, the window lifecycle (close to tray or quit) and dispatch of OS events. |
-| `platform_runtime` | Owns the `TrayHandle`, `HotkeyRegistry` and instance receiver as a GPUI global. A main-thread loop drains the OS channels every 50 ms and hands each `PlatformEvent` to `commands`. It also keeps autostart in sync. |
+| `platform_runtime` | Owns the `TrayHandle`, `HotkeyRegistry`, instance receiver and the macOS open-URLs receiver as a GPUI global. A main-thread loop drains the OS channels every 50 ms and hands each `PlatformEvent` to `commands`; about once a second it also follows the OS appearance, so icons and the "System" theme update with no window open. It also owns the `DataDirWatcher` that triggers a reload after external edits, and keeps autostart in sync. |
 | `markdown_plugins` | `floret_markdown_extensions` (front matter, optional raw HTML and a GitHub Alerts `block_surface` for each of the five kinds), `PreparedMarkdown` (maps preview checkbox clicks back to task indices), and the local image resolver. |
 | `actions` | GPUI actions and `SHORTCUTS`, the single table of in-app key bindings: `register_keybindings`, the Settings cheat sheet and the toolbar tooltips all read it. Keys use the `secondary-` modifier (⌘ on macOS, Ctrl elsewhere) and are scoped by key context: `FloretMain`, `FloretTile` (plus `FloretTileView` while not editing inline), `FloretQuickNote`, `FloretEditor`, or none for app-wide commands. Tests check every binding on Windows, macOS and Linux against each other and against gpui-component's text-input keys. |
 | `keycaps` | Pure, per-OS display of bindings: `⇧⌘T` on macOS, `Ctrl+Shift+T` elsewhere, used by tooltips (`Bold (Ctrl+B)`) and key caps. |
 | `theme` | `NotePalette` per `NoteColor` × light/dark (the "floral stationery" palette) and theme-mode sync with the OS appearance. |
 | `text` | App-only UI strings (`AppText`), with the same compile-time completeness rule as `floret_core::i18n`. |
 | `assets` | `FloretAssets`: `gpui-kit`'s component icons plus an explicit list of extra Lucide icons embedded via `icon_assets!`. |
+| `test_app` | Tests only: the app on a temp data folder in GPUI's headless test platform. |
 | `views` | One `open_*` function per window kind. Each is idempotent: a window that is already open is focused, not duplicated. |
 
 ### Windows
 
 | View | File | Slot | Notes |
 | --- | --- | --- | --- |
-| `MainWindow` | `views/main_window.rs` | `Main` | Sidebar (search, categories, pinned-first list), editor and preview workspace, status bar with word count and save state. |
+| `MainWindow` | `views/main_window.rs` | `Main` | Sidebar (search, categories, tag filter, pinned-first list with task progress), editor and preview workspace, status bar with word count and save state. Hosts the command palette (`views/command_palette.rs`) as an overlay. |
 | `NoteEditorPane` | `views/editor.rs` | — | Shared by the main window and quick notes: debounced auto-save, formatting toolbar, image paste. |
 | `MarkdownPreviewPane` | `views/preview.rs` | — | Renders whatever source its host pushes, so Split mode updates while you type. |
-| `TileView` | `views/tile.rs` | `Tile(NoteId)` | Desktop tile: layer toggles, opacity, inline editing on double-click, and geometry saved shortly after each move or resize. |
+| `TileView` | `views/tile.rs` | `Tile(NoteId)` | Desktop tile: layer toggles, opacity, task progress badge, roll-up to the header bar, inline editing on double-click, and geometry saved shortly after each move or resize. |
 | `QuickNoteView` | `views/notepad.rs` | `QuickNote` (several allowed) | Capture window. It drops its note on close if nothing was written. |
 | `SettingsView` | `views/settings.rs` | `Settings` | Pages: General, Appearance, Editor, Desktop Tiles, Shortcuts, Storage. |
 | `AboutView` | `views/about.rs` | `About` | Version, license, source link and the Floral Notepaper credit. |
@@ -395,12 +447,13 @@ flowchart LR
    fails, Floret logs a warning and starts anyway: two windows are better than
    none.
 4. Start GPUI with `FloretAssets` and run `start()`:
-   `gpui_kit::init` → key bindings → `AppDirs` (or `FLORET_HOME`) → config →
+   `gpui_kit::init` → key bindings → `AppDirs` (or `--home` / `FLORET_HOME`) → config →
    locale → `FsNoteStore` and `NoteLibrary` → the welcome note on first run →
    component locale and theme → repair the autostart entry if enabled →
    `AppState` global → `commands::install` → `platform_runtime::install` and
    the event pump → restore open tiles → open the main window unless the start
-   is hidden and a tray or tile keeps Floret reachable.
+   is hidden and a tray or tile keeps Floret reachable (a hidden start first
+   gives a tray host time to appear).
 
 ### Markdown rendering pipeline
 
@@ -411,7 +464,8 @@ flowchart LR
    rewritten, and the stored note is never modified.
 3. Task item offsets are recorded, so a `TaskToggleEvent` from `TextView` maps
    back to the index that `floret_core::markdown::toggle_task_checkbox`
-   expects.
+   expects. Front matter is replaced by as many line breaks as it has bytes:
+   it does not show, and every offset after it stays right.
 4. `TextView::markdown(...)` renders with `floret_markdown_extensions(raw_html)`
    and `.selectable(true)`, so text can be copied across blocks. Code blocks
    are highlighted by syntect (the `syntect` feature of `gpui-kit`).
@@ -441,12 +495,18 @@ flowchart LR
 
 ### TeX math as an optional `MarkdownPlugin`
 
-Math is out of scope for v0.1, but the renderer is ready for it, and adding it
-does not touch the core rendering path:
+Math is out of scope for v0.1, but the renderer is ready for it:
 
 - `gpui-base` (under `gpui-component`) already parses `$…$` and `$$…$$` into
-  mdast `InlineMath` and `Math` nodes. When no plugin claims those nodes, it
-  flattens them back to their literal source, which is today's behavior.
+  mdast `InlineMath` and `Math` nodes, whether or not a plugin is registered.
+  An unclaimed `InlineMath` node stays literal source text (if it contains
+  Markdown markup, that text is parsed as ordinary prose instead). An unclaimed
+  `Math` node, from `$$` fences on their own lines, renders as a code block
+  holding the source without the fences.
+- `floret_core::markdown::parse_options()` does not enable the math constructs,
+  so core and the preview can already disagree about the inside of a `$$`
+  block: a task list there counts as tasks in core but shows as code in the
+  preview.
 - `gpui_kit::component::text::MarkdownPlugin` is the hook. A plugin implements
   `name()`, `is_block()`, `parse()` (claim the `Node::Math` or
   `Node::InlineMath` it can render), and `render()` for blocks or
@@ -461,11 +521,9 @@ A sketch of the change:
    `MarkdownExtensions::plugin(...)` behind `#[cfg(feature = "math")]`, and
    bump `parser_revision` so cached parses are invalidated.
 3. Turn on `constructs.math_text` and `constructs.math_flow` in
-   `floret_core::markdown::parse_options()` under the same feature. Once math
-   nodes are claimed, the renderer no longer sees, for example, a task list
-   inside a `$$` block. Core has to parse the same way so that titles,
-   excerpts, word counts and task indices keep matching what the preview
-   shows.
+   `floret_core::markdown::parse_options()`, so that titles, excerpts, word
+   counts and task counts match what the preview shows. The renderer parses
+   math with or without the feature, so this does not need to be gated.
 4. Add a GPUI-free test in `floret-core` for task indices and titles around
    math blocks.
 
@@ -487,24 +545,37 @@ A sketch of the change:
 
 - `floret-core`: storage round-trips, crash and leftover handling, migration,
   config sanitizing, Markdown helpers and formatting actions, and i18n
-  completeness, all on temp directories.
+  completeness, search and tag parsing and fuzzy scoring. Tests that touch
+  files use temp directories.
 - `floret-platform`: pure format renderers, accelerator parsing, hotkey
   rebinding against a fake backend, tray menu ids and icon decoding, locale
   tag selection and window-hint styles (real `HWND`s on Windows). The
   integration tests in `tests/single_instance.rs` run election and messaging
   end to end over the real OS transport (named mutex and pipe, or `flock` and
-  Unix socket), each with its own random key.
+  Unix socket), each with its own random key. `tests/watcher.rs` runs the file
+  watcher against real temp directories.
+- `floret-cli`: argument and output handling, plus `tests/cli.rs`, which runs
+  the binary against temporary libraries and a test primary instance.
+- `floret-mcp`: protocol, tools, resources and the service, plus
+  `tests/stdio_e2e.rs`, which drives the binary over its stdin and stdout.
 - `floret-app`: CLI parsing, `NoteLibrary`, `WindowRegistry`, `TileLayer`,
   Markdown preview preparation and task mapping, the shortcut table (parsing
   and conflicts on every desktop OS), key-cap formatting, sidebar keyboard
-  navigation, and the shortcut recorder.
+  navigation, and the shortcut recorder. What happens *between* a view and the
+  state (does typed text survive closing the window, a failed save, a folder
+  move?) is tested in real windows on GPUI's headless test platform; see
+  `test_app`.
 
-No test opens a window, a tray icon or a D-Bus connection, so the suite runs
-headless. [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) runs
+No test opens a visible window or a tray icon, or talks to the user's session
+bus, so the suite needs no display (the Linux tray-host tests start a private
+`dbus-daemon` and skip without one). [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) runs
 `cargo fmt --check` once, then on Windows, macOS and Linux it runs
 `cargo clippy --workspace --all-targets -- -D warnings`,
-`cargo test --workspace` and `cargo build --release --bin floret`, all with
-`--locked`.
+`cargo test --workspace` and a release build of `floret`, `floret-cli` and
+`floret-mcp`, all with `--locked`. A separate Ubuntu job runs
+`cargo check --workspace --all-targets --locked` on Rust 1.100, the
+`rust-version` declared in the root `Cargo.toml`. To save CI minutes it runs
+only on pushes to `main` and on manual dispatch, not on pull requests.
 
 ### Linux build dependencies
 

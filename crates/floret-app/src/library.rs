@@ -15,6 +15,8 @@ use floret_core::search::{SearchQuery, collect_tags};
 use floret_core::storage::{DeleteMode, FsNoteStore, NoteStore as _};
 use floret_core::{CoreError, Result};
 
+use crate::pending::PendingChanges;
+
 /// Sidebar category selection.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub enum CategoryFilter {
@@ -62,6 +64,8 @@ pub struct NoteLibrary {
     /// [`CoreError::DataDirBusy`] instead (editors keep such text unsaved and
     /// retry later).
     read_only: bool,
+    /// Changes that could not be written and that no window holds any more.
+    pending: PendingChanges,
 }
 
 impl NoteLibrary {
@@ -73,6 +77,7 @@ impl NoteLibrary {
             categories: Vec::new(),
             tags: Vec::new(),
             read_only: false,
+            pending: PendingChanges::default(),
         };
         library.reload()?;
         Ok(library)
@@ -220,8 +225,18 @@ impl NoteLibrary {
         self.set_pinned(id, !pinned)
     }
 
+    /// While the store is busy the flag is kept and written by
+    /// [`Self::save_pending`]; the error is still returned.
     pub fn set_tile_open(&mut self, id: NoteId, open: bool) -> Result<bool> {
-        self.modify(id, |note| replace(&mut note.tile_open, open))
+        self.pending.drop_tile_open(id);
+        let result = self.modify(id, |note| replace(&mut note.tile_open, open));
+        if matches!(
+            result,
+            Err(CoreError::DataDirBusy | CoreError::DataDirLocked(_))
+        ) {
+            self.pending.keep_tile_open(id, open);
+        }
+        result
     }
 
     pub fn set_shaded(&mut self, id: NoteId, shaded: bool) -> Result<bool> {
@@ -265,9 +280,105 @@ impl NoteLibrary {
     pub fn delete_note(&mut self, id: NoteId, mode: DeleteMode) -> Result<()> {
         self.ensure_writable()?;
         self.store.delete(id, mode)?;
-        self.notes.retain(|note| note.id != id);
-        self.refresh_tags();
+        self.forget_note(id);
         Ok(())
+    }
+
+    /// Permanently deletes a note nobody wrote anything in; `Ok(false)` if it
+    /// has text or a title. The note on disk decides, not the cache, so text
+    /// another process just added is never deleted.
+    pub fn delete_note_if_blank(&mut self, id: NoteId) -> Result<bool> {
+        if self.pending.has_body(id) || !self.require(id)?.is_blank() {
+            return Ok(false);
+        }
+        self.ensure_writable()?;
+        let deleted = self.store.delete_if(id, DeleteMode::Permanent, |stored| {
+            if stored.is_blank() {
+                Ok(())
+            } else {
+                Err(BlankDeleteError::HasContent)
+            }
+        });
+        match deleted {
+            Ok(()) => {
+                self.forget_note(id);
+                Ok(true)
+            }
+            Err(BlankDeleteError::HasContent) => Ok(false),
+            Err(BlankDeleteError::Store(error)) => Err(error),
+        }
+    }
+
+    // ----- Pending changes -----------------------------------------------
+
+    /// Keeps `body`, which could not be saved, until [`Self::save_pending`]
+    /// can write it or an editor takes it back. `false` if the note is gone:
+    /// a deleted note is never brought back by leftover text.
+    pub fn keep_unsaved_body(&mut self, id: NoteId, body: String) -> bool {
+        let exists = self.note(id).is_some();
+        if exists {
+            self.pending.keep_body(id, body);
+        }
+        exists
+    }
+
+    /// Hands unsaved text to an editor that opens the note.
+    pub fn take_unsaved_body(&mut self, id: NoteId) -> Option<String> {
+        self.pending.take_body(id)
+    }
+
+    /// Whether a save would go ahead at once; see
+    /// [`FsNoteStore::accepts_writes`].
+    pub fn accepts_writes(&self) -> bool {
+        !self.read_only && self.store.accepts_writes()
+    }
+
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// Tries to write every pending change and reports whether the library
+    /// changed. What fails again stays pending; what belongs to a deleted
+    /// note is dropped.
+    pub fn save_pending(&mut self) -> bool {
+        let (bodies, tiles) = self.pending.drain();
+        let mut changed = false;
+        for (id, body) in bodies {
+            match self.update_body(id, &body) {
+                Ok(written) => changed |= written,
+                Err(CoreError::NoteNotFound(_)) => {
+                    tracing::warn!(%id, "dropping unsaved text of a deleted note");
+                }
+                Err(error) => {
+                    tracing::debug!(%id, %error, "unsaved text still cannot be written");
+                    self.pending.keep_body(id, body);
+                }
+            }
+        }
+        for (id, open) in tiles {
+            match self.set_tile_open(id, open) {
+                Ok(written) => changed |= written,
+                // Kept again by `set_tile_open` if the store is still busy.
+                Err(error) => tracing::debug!(%id, %error, "tile state not saved"),
+            }
+        }
+        changed
+    }
+
+    /// Takes over what `previous` could not save, for notes this library has
+    /// too (moving the data folder copies them with their ids).
+    pub fn adopt_pending(&mut self, previous: &mut Self) {
+        let (bodies, tiles) = previous.pending.drain();
+        for (id, body) in bodies {
+            if !self.keep_unsaved_body(id, body) {
+                tracing::warn!(%id, "dropping unsaved text of a note in another data folder");
+            }
+        }
+        for (id, open) in tiles {
+            if self.note(id).is_some() {
+                self.pending.keep_tile_open(id, open);
+            }
+        }
     }
 
     // ----- Categories ----------------------------------------------------
@@ -337,6 +448,12 @@ impl NoteLibrary {
         self.note(id).ok_or(CoreError::NoteNotFound(id))
     }
 
+    fn forget_note(&mut self, id: NoteId) {
+        self.notes.retain(|note| note.id != id);
+        self.pending.drop_note(id);
+        self.refresh_tags();
+    }
+
     /// Applies `change` to the note *as stored on disk*, under the store's
     /// exclusive lock ([`FsNoteStore::update_note`]), then caches the result.
     ///
@@ -346,6 +463,10 @@ impl NoteLibrary {
     /// stored note keeps them. `change` first runs on the cached copy so a
     /// no-op never touches the disk (and succeeds while read-only). It must
     /// not call back into the store: the store lock is not reentrant.
+    ///
+    /// A note deleted elsewhere is an error and stays cached: the caller
+    /// answers with [`Self::reload`], which then sees the deletion as a change
+    /// and can close the note's windows.
     fn modify(&mut self, id: NoteId, change: impl Fn(&mut Note) -> bool) -> Result<bool> {
         let index = self
             .notes
@@ -370,12 +491,6 @@ impl NoteLibrary {
                     self.refresh_tags();
                 }
                 Ok(changed)
-            }
-            Err(CoreError::NoteNotFound(id)) => {
-                // Deleted elsewhere since the last reload: never resurrect it.
-                self.notes.remove(index);
-                self.refresh_tags();
-                Err(CoreError::NoteNotFound(id))
             }
             Err(error) => Err(error),
         }
@@ -403,6 +518,18 @@ impl NoteLibrary {
 
     fn refresh_tags(&mut self) {
         self.tags = collect_tags(&self.notes);
+    }
+}
+
+/// Why [`NoteLibrary::delete_note_if_blank`] left the note alone.
+enum BlankDeleteError {
+    HasContent,
+    Store(CoreError),
+}
+
+impl From<CoreError> for BlankDeleteError {
+    fn from(error: CoreError) -> Self {
+        Self::Store(error)
     }
 }
 
@@ -667,11 +794,159 @@ mod tests {
             library.set_color(note.id, NoteColor::Blue),
             Err(CoreError::NoteNotFound(id)) if id == note.id
         ));
-        assert!(library.note(note.id).is_none(), "removed from stale cache");
         assert!(
             !other_store.note_path(note.id).exists(),
             "never resurrected on disk"
         );
+        // The state layer reloads on this error and must learn that something
+        // changed, or the note's tile and editor would stay open.
+        assert!(
+            library.reload().expect("reload"),
+            "the deletion is a change"
+        );
+        assert!(library.note(note.id).is_none());
+    }
+
+    #[test]
+    fn text_that_cannot_be_saved_is_kept_and_written_later() {
+        let (_dir, mut library) = library();
+        let note = library
+            .create_note("before", "", NoteColor::Yellow)
+            .expect("create");
+
+        library.set_read_only(true);
+        assert!(library.update_body(note.id, "typed").is_err());
+        assert!(library.keep_unsaved_body(note.id, "typed".to_owned()));
+        assert!(!library.save_pending(), "still read-only");
+        assert!(library.has_pending(), "a failed attempt keeps the text");
+
+        library.set_read_only(false);
+        assert!(library.save_pending());
+        assert!(!library.has_pending());
+        assert_eq!(
+            reloaded(&library).note(note.id).expect("note").body,
+            "typed"
+        );
+    }
+
+    #[test]
+    fn an_editor_takes_unsaved_text_back() {
+        let (_dir, mut library) = library();
+        let note = library
+            .create_note("before", "", NoteColor::Yellow)
+            .expect("create");
+        assert!(library.keep_unsaved_body(note.id, "typed".to_owned()));
+        assert_eq!(library.take_unsaved_body(note.id).as_deref(), Some("typed"));
+        assert!(!library.has_pending(), "the editor owns it now");
+        assert_eq!(library.take_unsaved_body(note.id), None);
+    }
+
+    #[test]
+    fn unsaved_text_never_resurrects_a_deleted_note() {
+        let (_dir, mut library) = library();
+        let mut create = || {
+            library
+                .create_note("before", "", NoteColor::Yellow)
+                .expect("create")
+                .id
+        };
+        let (here, elsewhere) = (create(), create());
+        assert!(library.keep_unsaved_body(here, "typed".to_owned()));
+        assert!(library.keep_unsaved_body(elsewhere, "typed".to_owned()));
+
+        library
+            .delete_note(here, DeleteMode::Permanent)
+            .expect("delete");
+        assert!(!library.keep_unsaved_body(here, "typed".to_owned()));
+
+        let other_store = FsNoteStore::open(library.store().data_dir()).expect("open other");
+        other_store
+            .delete(elsewhere, DeleteMode::Permanent)
+            .expect("cli delete");
+        assert!(!library.save_pending());
+        assert!(!library.has_pending());
+        assert!(reloaded(&library).notes().is_empty());
+    }
+
+    #[test]
+    fn pending_changes_follow_the_notes_into_a_moved_library() {
+        let (dir, mut library) = library();
+        let note = library
+            .create_note("before", "", NoteColor::Yellow)
+            .expect("create");
+        library.set_tile_open(note.id, true).expect("open");
+        let target = dir.path().join("moved");
+        floret_core::storage::migrate_data_dir(library.store().data_dir(), &target)
+            .expect("migrate");
+        let added_after_the_copy = library
+            .create_note("not copied", "", NoteColor::Yellow)
+            .expect("create");
+
+        library.set_read_only(true);
+        assert!(library.keep_unsaved_body(note.id, "typed".to_owned()));
+        assert!(library.keep_unsaved_body(added_after_the_copy.id, "lost".to_owned()));
+        assert!(matches!(
+            library.set_tile_open(note.id, false),
+            Err(CoreError::DataDirBusy)
+        ));
+
+        let store = FsNoteStore::open(&target).expect("open target");
+        let mut moved = NoteLibrary::load(store).expect("load target");
+        moved.adopt_pending(&mut library);
+        assert!(!library.has_pending());
+        assert!(moved.save_pending());
+        let stored = reloaded(&moved).note(note.id).expect("note").clone();
+        assert_eq!(stored.body, "typed");
+        assert!(!stored.tile_open, "closed while the folder was moving");
+        assert_eq!(moved.notes().len(), 1);
+    }
+
+    #[test]
+    fn the_latest_tile_state_wins() {
+        let (_dir, mut library) = library();
+        let note = library
+            .create_note("x", "", NoteColor::Yellow)
+            .expect("create");
+        library.set_read_only(true);
+        assert!(library.set_tile_open(note.id, true).is_err());
+        assert!(library.has_pending());
+        // Closed again before the store became writable: nothing to write.
+        assert!(!library.set_tile_open(note.id, false).expect("no-op"));
+        assert!(!library.has_pending());
+    }
+
+    #[test]
+    fn only_blank_notes_are_discarded() {
+        let (_dir, mut library) = library();
+        let mut create = |body: &str| {
+            library
+                .create_note(body, "", NoteColor::Yellow)
+                .expect("create")
+                .id
+        };
+        let blank = create(" \n");
+        let written = create("text");
+        let titled = create("");
+        let edited_elsewhere = create("");
+        let unsaved = create("");
+        library
+            .update_title(titled, Some("Title"))
+            .expect("set title");
+        let other_store = FsNoteStore::open(library.store().data_dir()).expect("open other");
+        other_store
+            .update_note::<CoreError>(edited_elsewhere, |stored| {
+                stored.set_body("from the CLI");
+                Ok(true)
+            })
+            .expect("cli edit");
+        assert!(library.keep_unsaved_body(unsaved, "typed".to_owned()));
+
+        assert!(library.delete_note_if_blank(blank).expect("blank"));
+        assert!(library.note(blank).is_none());
+        for kept in [written, titled, edited_elsewhere, unsaved] {
+            assert!(!library.delete_note_if_blank(kept).expect("kept"));
+            assert!(other_store.load(kept).is_ok());
+        }
     }
 
     #[test]

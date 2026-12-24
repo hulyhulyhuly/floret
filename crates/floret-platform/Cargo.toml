@@ -3,6 +3,7 @@ name = "floret-platform"
 description = "Floret OS integration: tray, global hotkeys, autostart, single-instance, filesystem watcher and native window hints."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
@@ -61,6 +62,11 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
     "NSLocale",
     "NSString",
 ] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Asks the session bus whether a tray host exists (tray.rs). Already in the
+# graph through tray-icon's ksni backend, with these same features.
+zbus = { version = "5.19.0", default-features = false, features = ["async-io"] }
 
 [target.'cfg(unix)'.dependencies]
 dirs.workspace = true

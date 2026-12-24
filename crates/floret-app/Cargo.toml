@@ -3,6 +3,7 @@ name = "floret-app"
 description = "Floret desktop Markdown sticky notes and desktop tiles."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
@@ -30,8 +31,12 @@ image.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# Headless windows for `test_app`; see "Tests" in docs/ARCHITECTURE.md.
+gpui-kit = { workspace = true, features = ["test-support"] }
 
-[target.'cfg(windows)'.build-dependencies]
+# Unconditional: a `cfg(windows)` here would mean the host, and build.rs
+# decides by the target.
+[build-dependencies]
 embed-resource = "3.0.12"
 
 [lints]

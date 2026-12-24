@@ -68,6 +68,7 @@ app_text_catalog! {
     NoteMovedToTrash => "Note moved to the trash", "筆記已移至垃圾桶", "笔记已移至回收站";
     DeleteFailed => "Couldn't delete: {error}", "無法刪除：{error}", "无法删除：{error}";
     ImageSaveFailed => "Couldn't save the image: {error}", "無法儲存圖片：{error}", "无法保存图片：{error}";
+    UnsavedTextKept => "Couldn't save “{title}” yet. Its text is kept, and Floret keeps trying.", "暫時無法儲存「{title}」。文字已保留，Floret 會持續重試。", "暂时无法保存“{title}”。文字已保留，Floret 会持续重试。";
     ActionFailed => "Something went wrong: {error}", "發生錯誤：{error}", "出现错误：{error}";
     SettingsSaveFailed => "Couldn't save settings: {error}", "無法儲存設定：{error}", "无法保存设置：{error}";
     HotkeyUnavailable => "Shortcut {shortcut} is unavailable: {error}", "快捷鍵 {shortcut} 無法使用：{error}", "快捷键 {shortcut} 不可用：{error}";
@@ -146,6 +147,8 @@ app_text_catalog! {
     ShortcutClear => "Disable", "停用", "停用";
     ShortcutSaved => "Shortcut saved", "快捷鍵已儲存", "快捷键已保存";
     ShortcutNeedsModifier => "Add Ctrl, Alt, Shift or Cmd/Win to the key.", "請搭配 Ctrl、Alt、Shift 或 Cmd/Win 鍵。", "请搭配 Ctrl、Alt、Shift 或 Cmd/Win 键。";
+    ShortcutNotRegistered => "Not active: the system did not accept this shortcut. Record it again to retry.", "尚未生效：系統未接受此快捷鍵。重新錄製即可再試一次。", "尚未生效：系统未接受此快捷键。重新录制即可重试。";
+    ImageFormatUnsupported => "unsupported image format", "不支援的圖片格式", "不支持的图片格式";
     ShortcutUnsupportedKey => "This key can't be used in a global shortcut.", "此按鍵無法用於全域快捷鍵。", "此按键无法用于全局快捷键。";
     ShortcutInUse => "Already used by “{action}”.", "已被「{action}」使用。", "已被“{action}”使用。";
     ShortcutRejected => "Couldn't use this shortcut: {error}", "無法使用此快捷鍵：{error}", "无法使用此快捷键：{error}";

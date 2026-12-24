@@ -76,8 +76,8 @@ mod macos {
     use crate::{PlatformError, Result};
 
     pub(super) fn set(png_bytes: &[u8]) -> Result<()> {
-        let mtm = MainThreadMarker::new().ok_or(PlatformError::InvalidWindowHandle(
-            "AppKit application icon can only be changed on the main thread",
+        let mtm = MainThreadMarker::new().ok_or(PlatformError::NotMainThread(
+            "changing the application icon",
         ))?;
         let decoded = image::load_from_memory(png_bytes)?.into_rgba8();
         let padded = encode_png(&pad_for_macos_dock(&decoded))?;

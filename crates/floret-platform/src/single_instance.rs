@@ -21,11 +21,17 @@
 //! primary, and it returns at once when nothing listens.
 //!
 //! Wire format: one compact JSON [`InstanceMessage`] per line (serde_json
-//! never emits raw newlines); a connection may carry several lines. The
-//! primary bounds every connection in size and time, so a misbehaving peer
-//! cannot wedge the listener.
+//! never emits raw newlines); a connection may carry several lines. A path
+//! that is not valid Unicode cannot be a JSON string, so it travels as its
+//! raw OS units under a separate name (`open_file_bytes` on Unix,
+//! `open_file_wide` on Windows) and arrives as
+//! [`InstanceMessage::OpenFile`]; an older primary skips it like any unknown
+//! message. The primary bounds every connection in size and time, so a
+//! misbehaving peer cannot wedge the listener.
 
+use std::ffi::OsString;
 use std::fmt;
+use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
@@ -98,12 +104,34 @@ pub trait InstanceGuard {
 }
 
 /// Per-user instance key so different users on one machine do not collide.
+///
+/// A user name too long for a key is truncated and tagged with a hash of the
+/// full name.
 pub fn instance_key(app_id: &str, user: &str) -> String {
-    let user: String = user
+    let sanitized: String = user
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
-    format!("{app_id}-{user}")
+    let key = format!("{app_id}-{sanitized}");
+    if key.len() <= MAX_KEY_LEN {
+        return key;
+    }
+    // Sanitizing turns '-' into '_', so the second '-' keeps a shortened key
+    // apart from every name that fits. The hash covers the raw name, which
+    // also separates names that sanitize alike.
+    let suffix = format!("-{:016x}", fnv1a_64(user.as_bytes()));
+    let budget = MAX_KEY_LEN.saturating_sub(app_id.len() + 1 + suffix.len());
+    // `sanitized` is ASCII, so every byte index is a char boundary.
+    let kept = &sanitized[..budget.min(sanitized.len())];
+    format!("{app_id}-{kept}{suffix}")
+}
+
+/// 64-bit FNV-1a. Keys must agree between Floret builds, and std's hashers do
+/// not promise the same output across Rust releases.
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
 }
 
 /// How long [`InstanceGuard::notify_primary`] waits for a busy or still
@@ -294,8 +322,58 @@ fn validate_key(key: &str) -> Result<()> {
     }
 }
 
+/// Wire-only spelling of [`InstanceMessage::OpenFile`] for paths that serde
+/// refuses. It is not a variant of its own so that receivers handle every
+/// path the same way. Sender and receiver share a machine, hence an OS.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RawPathMessage {
+    #[cfg(unix)]
+    OpenFileBytes(Vec<u8>),
+    /// UTF-16 units, which may include unpaired surrogates.
+    #[cfg(windows)]
+    OpenFileWide(Vec<u16>),
+}
+
+impl RawPathMessage {
+    fn open_file(path: &Path) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            Self::OpenFileBytes(path.as_os_str().as_bytes().to_vec())
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt as _;
+            Self::OpenFileWide(path.as_os_str().encode_wide().collect())
+        }
+    }
+}
+
+impl From<RawPathMessage> for InstanceMessage {
+    fn from(message: RawPathMessage) -> Self {
+        match message {
+            #[cfg(unix)]
+            RawPathMessage::OpenFileBytes(bytes) => {
+                use std::os::unix::ffi::OsStringExt as _;
+                Self::OpenFile(OsString::from_vec(bytes).into())
+            }
+            #[cfg(windows)]
+            RawPathMessage::OpenFileWide(units) => {
+                use std::os::windows::ffi::OsStringExt as _;
+                Self::OpenFile(OsString::from_wide(&units).into())
+            }
+        }
+    }
+}
+
 fn encode_frame(message: &InstanceMessage) -> Result<Vec<u8>> {
-    let mut frame = serde_json::to_vec(message)?;
+    let mut frame = match message {
+        InstanceMessage::OpenFile(path) if path.to_str().is_none() => {
+            serde_json::to_vec(&RawPathMessage::open_file(path))?
+        }
+        _ => serde_json::to_vec(message)?,
+    };
     if frame.len() >= MAX_FRAME_BYTES {
         return Err(PlatformError::InvalidArgument {
             what: "instance message",
@@ -322,7 +400,7 @@ fn decode_frames(bytes: &[u8]) -> Vec<InstanceMessage> {
     complete
         .split(|&byte| byte == b'\n')
         .filter(|line| !line.is_empty())
-        .filter_map(|line| match serde_json::from_slice(line) {
+        .filter_map(|line| match decode_frame(line) {
             Ok(message) => Some(message),
             Err(err) => {
                 tracing::warn!(%err, "ignoring malformed instance message");
@@ -330,6 +408,15 @@ fn decode_frames(bytes: &[u8]) -> Vec<InstanceMessage> {
             }
         })
         .collect()
+}
+
+fn decode_frame(line: &[u8]) -> serde_json::Result<InstanceMessage> {
+    serde_json::from_slice(line).or_else(|err| {
+        serde_json::from_slice::<RawPathMessage>(line)
+            .map(InstanceMessage::from)
+            // The first error names what a regular message got wrong.
+            .map_err(|_| err)
+    })
 }
 
 fn dispatch(bytes: &[u8], sender: &Sender<InstanceMessage>) {
@@ -1279,6 +1366,37 @@ mod tests {
     }
 
     #[test]
+    fn keys_that_fit_are_left_alone() {
+        let user = "u".repeat(MAX_KEY_LEN - "floret-".len());
+        assert_eq!(instance_key("floret", &user), format!("floret-{user}"));
+    }
+
+    #[test]
+    fn long_user_names_still_give_a_valid_and_stable_key() {
+        let user = "a".repeat(60);
+        let key = instance_key("floret", &user);
+        validate_key(&key).expect("valid key");
+        assert_eq!(key.len(), MAX_KEY_LEN);
+        // Pinned: an updated binary must find the older primary.
+        assert_eq!(key, "floret-aaaaaaaaaaaaaaaaaaaaaaaa-895a07966195c431");
+
+        // Same prefix, and names that only differ in what sanitizing erases.
+        assert_ne!(key, instance_key("floret", &format!("{user}b")));
+        let long = "x".repeat(60);
+        assert_ne!(
+            instance_key("floret", &format!("{long}.")),
+            instance_key("floret", &format!("{long} "))
+        );
+    }
+
+    #[test]
+    fn fnv1a_matches_the_published_vectors() {
+        assert_eq!(fnv1a_64(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a_64(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(fnv1a_64(b"foobar"), 0x8594_4171_f739_67e8);
+    }
+
+    #[test]
     fn fallback_instance_dir_must_be_private_to_us() {
         const ME: u32 = 1000;
         assert!(is_private_dir(true, ME, 0o40700, ME));
@@ -1360,6 +1478,30 @@ mod tests {
         let message = InstanceMessage::OpenFile(PathBuf::from("odd\nname.md"));
         let frame = encode_frame(&message).expect("encode");
         assert_eq!(frame.iter().filter(|&&byte| byte == b'\n').count(), 1);
+        assert_eq!(decode_frames(&frame), [message]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_paths_travel_as_raw_bytes() {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let path = PathBuf::from(OsString::from_vec(b"n\xff\n.md".to_vec()));
+        let message = InstanceMessage::OpenFile(path);
+        let frame = encode_frame(&message).expect("encode");
+        assert_eq!(frame, b"{\"open_file_bytes\":[110,255,10,46,109,100]}\n");
+        assert_eq!(decode_frames(&frame), [message]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn paths_with_unpaired_surrogates_travel_as_wide_units() {
+        use std::os::windows::ffi::OsStringExt as _;
+
+        let path = PathBuf::from(OsString::from_wide(&[0x6e, 0xd800, 0x2e]));
+        let message = InstanceMessage::OpenFile(path);
+        let frame = encode_frame(&message).expect("encode");
+        assert_eq!(frame, b"{\"open_file_wide\":[110,55296,46]}\n");
         assert_eq!(decode_frames(&frame), [message]);
     }
 

@@ -309,6 +309,15 @@ impl FsNoteStore {
         })
     }
 
+    /// Whether a write would go ahead at once. `false` while another process
+    /// keeps writers out, when every write waits [`DATA_DIR_LOCK_TIMEOUT`]:
+    /// a caller that must not block for that long, such as a UI thread
+    /// retrying in the background, asks first. Only a hint, since the answer
+    /// may be outdated by the time the caller acts on it.
+    pub fn accepts_writes(&self) -> bool {
+        self.dir_lock.is_free()
+    }
+
     /// Guards a read: the in-process read lock, then the shared
     /// cross-process lock.
     fn read_guard(&self) -> Result<StoreGuard<RwLockReadGuard<'_, ()>>> {
@@ -1085,6 +1094,21 @@ impl DataDirLockFile {
                 std::io::Error::other("the data folder lock helper thread failed"),
             )),
         }
+    }
+
+    /// Whether [`Self::acquire`] would take the exclusive lock without
+    /// waiting (also true where locking does not work at all).
+    fn is_free(&self) -> bool {
+        let Some(file) = self.open() else {
+            return true;
+        };
+        match file.try_lock() {
+            // Released again right away.
+            Ok(()) => drop(DataDirLock(Some(file))),
+            Err(TryLockError::WouldBlock) => return false,
+            Err(TryLockError::Error(_)) => {}
+        }
+        true
     }
 
     /// A fresh handle on the lock file, created if missing. A read-only
@@ -2834,7 +2858,9 @@ mod tests {
         let note = Note::new("# Original");
         store_a.save(&note).expect("save");
 
+        assert!(store_b.accepts_writes());
         let hold = store_a.hold_off_writers().expect("hold");
+        assert!(!store_b.accepts_writes());
         // Readers continue while writers are blocked.
         assert_eq!(store_b.load(note.id).expect("read").body, "# Original");
         assert!(matches!(

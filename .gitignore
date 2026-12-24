@@ -25,6 +25,7 @@ $RECYCLE.BIN/
 # Local runtime data (dev-time note stores, configs, logs)
 /data/
 /.floret/
+/.floret-agent/
 *.log
 
 # Environment / secrets

@@ -92,6 +92,28 @@ struct Toast {
     is_error: bool,
 }
 
+/// The title override last loaded into the title field, to tell what the
+/// user typed from a value that merely went stale: only the former is saved,
+/// and only the latter is replaced.
+#[derive(Debug, Default)]
+struct LoadedTitle {
+    note: Option<NoteId>,
+    title: String,
+}
+
+impl LoadedTitle {
+    /// The note whose title the user changed to `typed`, if they did.
+    fn edited_note(&self, typed: &str) -> Option<NoteId> {
+        self.note.filter(|_| typed.trim() != self.title.trim())
+    }
+
+    /// Whether the field showing `typed` must be reloaded with `stored`, the
+    /// override of the active note.
+    fn needs_reload(&self, active: Option<NoteId>, stored: &str, typed: &str) -> bool {
+        self.note != active || (self.title != stored && self.edited_note(typed).is_none())
+    }
+}
+
 /// A move through the sidebar's note list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
@@ -119,9 +141,10 @@ pub struct MainWindow {
     editor: Entity<NoteEditorPane>,
     preview: Entity<MarkdownPreviewPane>,
     search: Entity<InputState>,
+    /// The state's search query when `search` last matched it.
+    search_synced: String,
     title_input: Entity<InputState>,
-    /// The note whose title override `title_input` shows.
-    title_note: Option<NoteId>,
+    title: LoadedTitle,
     word_count: usize,
     row_text: HashMap<NoteId, RowText>,
     toast: Option<Toast>,
@@ -154,7 +177,10 @@ impl MainWindow {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         window.set_window_title(floret_core::APP_NAME);
         let app = FloretAppGlobal::state(cx);
-        let active = app.read(cx).active_note_id();
+        let (active, search_query) = {
+            let state = app.read(cx);
+            (state.active_note_id(), state.search_query().to_owned())
+        };
         let editor = cx.new(|cx| NoteEditorPane::new(active, window, cx));
         let preview = cx.new(MarkdownPreviewPane::new);
         let search_placeholder = tr(cx, TextKey::SearchPlaceholder);
@@ -162,13 +188,18 @@ impl MainWindow {
             InputState::new(window, cx)
                 .placeholder(search_placeholder)
                 .clean_on_escape()
+                // The query outlives the window (closed to the tray).
+                .default_value(search_query.clone())
         });
         let title_placeholder = tr_app(cx, AppText::TitlePlaceholderHint);
         let title_input = cx.new(|cx| InputState::new(window, cx).placeholder(title_placeholder));
 
         let focus_handle = cx.focus_handle();
         let subscriptions = vec![
-            cx.observe(&app, |_, _, cx| cx.notify()),
+            cx.observe_in(&app, window, |this, _, window, cx| {
+                this.sync_search_input(window, cx);
+                cx.notify();
+            }),
             // Keep MAIN_CONTEXT bindings reachable: when the focused element
             // (e.g. the editor on switching to Preview or deleting the note)
             // leaves the tree, GPUI would otherwise dispatch from the window
@@ -190,6 +221,7 @@ impl MainWindow {
             cx.subscribe_in(&search, window, |this, input, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     let query = input.read(cx).value();
+                    this.search_synced = query.to_string();
                     this.app
                         .update(cx, |state, cx| state.set_search_query(&query, cx));
                 }
@@ -198,6 +230,13 @@ impl MainWindow {
                 if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
                     this.commit_title(cx);
                 }
+            }),
+            // A title still being typed must survive closing the window and
+            // quitting, neither of which blurs the field first.
+            cx.on_release(|this, cx| this.commit_title(cx)),
+            cx.on_app_quit(|this, cx| {
+                this.commit_title(cx);
+                async {}
             }),
             cx.subscribe(&editor, |this, _, event, cx| {
                 if *event == NoteEditorEvent::TextChanged {
@@ -243,8 +282,9 @@ impl MainWindow {
             editor,
             preview,
             search,
+            search_synced: search_query,
             title_input,
-            title_note: None,
+            title: LoadedTitle::default(),
             word_count: 0,
             row_text: HashMap::new(),
             toast: None,
@@ -282,19 +322,13 @@ impl MainWindow {
                 let id = *id;
                 self.editor
                     .update(cx, |editor, cx| editor.set_note(id, window, cx));
+                // The field still holds the title of the previous note.
+                self.commit_title(cx);
                 self.sync_title_input(window, cx);
                 self.sync_text(cx);
             }
             AppEvent::NotesChanged => {
-                if !self
-                    .title_input
-                    .read(cx)
-                    .focus_handle(cx)
-                    .is_focused(window)
-                {
-                    self.title_note = None; // Force a reload of the override.
-                    self.sync_title_input(window, cx);
-                }
+                self.sync_title_input(window, cx);
                 self.sync_text(cx);
             }
             AppEvent::ConfigChanged => {
@@ -331,36 +365,59 @@ impl MainWindow {
             .update(cx, |preview, cx| preview.set_source(note_id, &text, cx));
     }
 
+    /// Shows a search query set elsewhere (a new note clears it). The field
+    /// is only touched when the state's query moved, never compared with what
+    /// it shows: that may be ahead while an input method composes text.
+    fn sync_search_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.app.read(cx).search_query();
+        if query == self.search_synced {
+            return;
+        }
+        self.search_synced = query.to_owned();
+        let query = self.search_synced.clone();
+        self.search
+            .update(cx, |input, cx| input.set_value(query, window, cx));
+    }
+
+    /// Shows the active note's title override, unless the user is changing
+    /// it right now.
     fn sync_title_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let state = self.app.read(cx);
         let active = state.active_note_id();
-        if active == self.title_note {
-            return;
-        }
-        let title = active
+        let stored = active
             .and_then(|id| state.note(id))
             .and_then(|note| note.title_override.clone())
             .unwrap_or_default();
-        self.title_note = active;
+        let typed = self.title_input.read(cx).value();
+        if !self.title.needs_reload(active, &stored, &typed) {
+            return;
+        }
+        self.title = LoadedTitle {
+            note: active,
+            title: stored.clone(),
+        };
         self.title_input
-            .update(cx, |input, cx| input.set_value(title, window, cx));
+            .update(cx, |input, cx| input.set_value(stored, window, cx));
     }
 
-    fn commit_title(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.title_note else {
+    /// Saves the title if the user changed it. After a failure (toasted) the
+    /// field keeps the typed title, and the next commit tries again.
+    fn commit_title(&mut self, cx: &mut App) {
+        let typed = self.title_input.read(cx).value();
+        let Some(id) = self.title.edited_note(&typed) else {
             return;
         };
-        let value = self.title_input.read(cx).value();
-        let current = self
-            .app
-            .read(cx)
-            .note(id)
-            .and_then(|note| note.title_override.clone())
-            .unwrap_or_default();
-        if value.trim() != current {
-            self.app.update(cx, |state, cx| {
-                state.update_note_title(id, Some(&value), cx);
-            });
+        let stored = self.app.update(cx, |state, cx| {
+            state.note(id)?;
+            state.update_note_title(id, Some(&typed), cx);
+            state
+                .note(id)
+                .map(|note| note.title_override.clone().unwrap_or_default())
+        });
+        if let Some(stored) = stored
+            && stored == typed.trim()
+        {
+            self.title.title = stored;
         }
     }
 
@@ -432,7 +489,6 @@ impl MainWindow {
     fn on_close(&mut self, _: &CloseWindow, window: &mut Window, cx: &mut Context<Self>) {
         // What the close button does; the window-closed hook in
         // `crate::commands` then quits or stays in the tray (`close_to_tray`).
-        self.commit_title(cx);
         self.editor.update(cx, |editor, cx| editor.flush(cx));
         window.remove_window();
     }
@@ -648,11 +704,10 @@ impl MainWindow {
         note_actions::copy_markdown(&text, cx);
     }
 
-    fn toggle_tag_filter(&mut self, tag: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_tag_filter(&mut self, tag: &str, cx: &mut Context<Self>) {
         let current = self.app.read(cx).search_query().to_owned();
         let next = toggle_tag_in_query(&current, tag);
-        self.search
-            .update(cx, |input, cx| input.set_value(next.clone(), window, cx));
+        // The search field follows the state; see `sync_search_input`.
         self.app
             .update(cx, |state, cx| state.set_search_query(&next, cx));
     }
@@ -1067,8 +1122,8 @@ impl MainWindow {
                             })
                             .child(count_label),
                     )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.toggle_tag_filter(&tag, window, cx);
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_tag_filter(&tag, cx);
                     }))
             })
             .collect();
@@ -1598,7 +1653,96 @@ impl Render for MainWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{Step, adjacent_index, px, rescale_length, row_excerpt};
+    use gpui_kit::TestAppContext;
+
+    use super::*;
+    use crate::test_app::{TestApp, act_and_type, close, view};
+
+    #[test]
+    fn only_a_title_the_user_changed_counts_as_edited() {
+        let note = NoteId::new();
+        let loaded = LoadedTitle {
+            note: Some(note),
+            title: "Plan".to_owned(),
+        };
+        assert_eq!(loaded.edited_note("Plan"), None);
+        assert_eq!(loaded.edited_note(" Plan "), None, "saving trims anyway");
+        assert_eq!(loaded.edited_note("Plan B"), Some(note));
+        assert_eq!(loaded.edited_note(""), Some(note), "cleared");
+        assert_eq!(LoadedTitle::default().edited_note("x"), None, "no note");
+
+        // Renamed elsewhere: follow, unless the user is typing.
+        assert!(loaded.needs_reload(Some(note), "Renamed", "Plan"));
+        assert!(!loaded.needs_reload(Some(note), "Renamed", "Plan B"));
+        assert!(!loaded.needs_reload(Some(note), "Plan", "Plan B"));
+        // Another note: always.
+        assert!(loaded.needs_reload(Some(NoteId::new()), "Plan", "Plan B"));
+        assert!(loaded.needs_reload(None, "", "Plan"));
+    }
+
+    #[gpui_kit::test]
+    fn a_title_being_typed_is_saved_when_another_note_is_selected(cx: &mut TestAppContext) {
+        let app = TestApp::start(&["older", "newer"], cx);
+        let (older, newer) = (app.notes[0], app.notes[1]);
+        let window = app.open_main(cx);
+        act_and_type(window, FocusTitle, "Title", cx);
+        cx.dispatch_action(window, SelectNextNote);
+        cx.run_until_parked();
+        assert_eq!(app.title_on_disk(newer).as_deref(), Some("Title"));
+        assert_eq!(app.title_on_disk(older), None);
+        let main = view::<MainWindow>(window, cx);
+        main.read_with(cx, |main, cx| {
+            assert_eq!(main.app.read(cx).active_note_id(), Some(older));
+            assert_eq!(main.title_input.read(cx).value(), "");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_title_being_typed_is_saved_when_the_window_closes(cx: &mut TestAppContext) {
+        let app = TestApp::start(&["note"], cx);
+        let window = app.open_main(cx);
+        act_and_type(window, FocusTitle, "Title", cx);
+        close(window, cx);
+        assert_eq!(app.title_on_disk(app.notes[0]).as_deref(), Some("Title"));
+    }
+
+    #[gpui_kit::test]
+    fn a_title_being_typed_is_saved_when_the_app_quits(cx: &mut TestAppContext) {
+        let app = TestApp::start(&["note"], cx);
+        let window = app.open_main(cx);
+        act_and_type(window, FocusTitle, "Title", cx);
+        cx.quit();
+        assert_eq!(app.title_on_disk(app.notes[0]).as_deref(), Some("Title"));
+    }
+
+    #[gpui_kit::test]
+    fn the_search_field_follows_the_query(cx: &mut TestAppContext) {
+        let app = TestApp::start(&["alpha", "beta"], cx);
+        let window = app.open_main(cx);
+        let search_of = |window, cx: &mut TestAppContext| {
+            view::<MainWindow>(window, cx)
+                .read_with(cx, |main, cx| main.search.read(cx).value().to_string())
+        };
+        let visible = |cx: &TestAppContext| {
+            app.state
+                .read_with(cx, |state, _| state.visible_notes().count())
+        };
+        act_and_type(window, FocusSearch, "alpha", cx);
+        assert_eq!(visible(cx), 1);
+
+        // The query outlives the window, so a new one must show it.
+        close(window, cx);
+        let window = app.open_main(cx);
+        assert_eq!(search_of(window, cx), "alpha");
+
+        // A new note clears the search so that it is visible.
+        app.state.update(cx, |state, cx| {
+            state.create_and_select_note(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(search_of(window, cx), "");
+        assert_eq!(visible(cx), 3);
+    }
 
     #[test]
     fn sidebar_width_keeps_its_proportion_across_ui_scales() {

@@ -60,7 +60,7 @@ pub(crate) fn open_in_slot_with<V: Render + 'static>(
     }
     options.focus = activate;
     if options.app_id.is_none() {
-        options.app_id = Some(floret_core::APP_ID.to_owned());
+        options.app_id = Some(floret_platform::DESKTOP_ID.to_owned());
     }
     if options.icon.is_none() {
         options.icon = crate::assets::brand_window_icon(cx.theme().is_dark());

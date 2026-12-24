@@ -17,9 +17,11 @@
 /// usage errors): attaching ties the process to that console, which a GUI
 /// session must not be.
 ///
-/// Output redirected to a file or pipe (`floret --version > v.txt`) already
-/// has valid handles and is left alone. In a debug build (console
-/// subsystem) the handles are valid too, so this does nothing.
+/// Standard output redirected to a file or pipe (`floret --version > v.txt`)
+/// is already usable, so nothing happens. A redirected standard error alone
+/// (`floret --version 2>nul`) does not prevent attaching and stays
+/// redirected. In a debug build (console subsystem) the handles are valid, so
+/// this does nothing.
 pub fn attach_parent_console() -> bool {
     imp::attach_parent_console()
 }
@@ -29,17 +31,26 @@ mod imp {
     use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Console::{
         ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_HANDLE,
-        STD_OUTPUT_HANDLE,
+        STD_OUTPUT_HANDLE, SetStdHandle,
     };
 
     pub(super) fn attach_parent_console() -> bool {
-        if has_handle(STD_OUTPUT_HANDLE) || has_handle(STD_ERROR_HANDLE) {
+        if usable_handle(STD_OUTPUT_HANDLE).is_some() {
             return false;
         }
+        // Attaching replaces the standard handles with console ones, even a
+        // redirected one, so remember where stderr pointed.
+        let redirected_stderr = usable_handle(STD_ERROR_HANDLE);
         // SAFETY: plain Win32 call without pointers; it fails harmlessly
         // (returns 0) when the parent has no console or one is attached.
         let attached = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) } != 0;
-        if !attached {
+        if attached {
+            if let Some(handle) = redirected_stderr {
+                // SAFETY: the handle was this process's stderr a moment ago
+                // and attaching does not close it.
+                unsafe { SetStdHandle(STD_ERROR_HANDLE, handle) };
+            }
+        } else {
             tracing::debug!(
                 error = %std::io::Error::last_os_error(),
                 "no parent console to attach to"
@@ -48,10 +59,10 @@ mod imp {
         attached
     }
 
-    fn has_handle(which: STD_HANDLE) -> bool {
+    fn usable_handle(which: STD_HANDLE) -> Option<HANDLE> {
         // SAFETY: `GetStdHandle` only reads the process parameters.
         let handle: HANDLE = unsafe { GetStdHandle(which) };
-        !handle.is_null() && handle != INVALID_HANDLE_VALUE
+        (!handle.is_null() && handle != INVALID_HANDLE_VALUE).then_some(handle)
     }
 }
 

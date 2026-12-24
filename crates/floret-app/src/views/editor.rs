@@ -4,7 +4,9 @@
 //! [`AppState`] after the configured auto-save delay, on blur, on
 //! `Ctrl/Cmd+S`, before switching notes, when its window closes and when the
 //! app quits. Edits made elsewhere (a task ticked in a preview, another
-//! window) are loaded when the pane has no unsaved text of its own.
+//! window) are loaded when the pane has no unsaved text of its own. Text that
+//! cannot be saved is retried; if the pane lets go of the note first, the app
+//! state keeps it ([`AppState::keep_unsaved_body`]).
 //!
 //! Formatting shortcuts ([`ApplyFormat`], [`InsertImage`], …) are bound in
 //! [`EDITOR_CONTEXT`] by [`crate::actions`]; the toolbar tooltips show them.
@@ -23,14 +25,14 @@ use gpui_kit::component::input::{Editor, EditorState, InputEvent, TabSize};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, EventEmitter,
-    FocusHandle, Focusable, ImageFormat, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, SharedString, Styled as _, Subscription, Task, Window, div, px,
+    App, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, EntityInputHandler as _,
+    EventEmitter, FocusHandle, Focusable, ImageFormat, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, Window, div, px,
 };
 
 use crate::actions::{ApplyFormat, EDITOR_CONTEXT, InsertImage, PasteImage, SaveNote, ShortcutId};
 use crate::assets::Lucide;
-use crate::state::{AppEvent, AppState, FloretAppGlobal};
+use crate::state::{AppEvent, AppState, FloretAppGlobal, SAVE_RETRY_DELAY};
 use crate::text::{AppText, tr, tr_app, tr_app_fmt};
 use crate::theme::{note_text_size, ui_rems};
 use crate::views::widgets::image_open_dialog;
@@ -58,7 +60,8 @@ pub struct NoteEditorPane {
     synced_body: String,
     dirty: bool,
     status: SaveStatus,
-    /// The pending debounced save; replacing it cancels the previous one.
+    /// The pending debounced save or retry; replacing it cancels the previous
+    /// one.
     pending_save: Option<Task<()>>,
     show_toolbar: bool,
     tab_size: u8,
@@ -106,6 +109,7 @@ impl NoteEditorPane {
                 if let Err(error) = this.write_back(cx) {
                     tracing::error!(%error, "failed to save a note while closing its editor");
                 }
+                this.hand_over_unsaved(cx);
             }),
         ];
         let mut pane = Self {
@@ -151,18 +155,43 @@ impl NoteEditorPane {
     /// Shows another note, saving this one first.
     pub fn set_note(&mut self, id: Option<NoteId>, window: &mut Window, cx: &mut Context<Self>) {
         self.flush(cx);
+        self.hand_over_unsaved(cx);
         let body = id
             .and_then(|id| self.app.read(cx).note(id))
             .map(|note| note.body.clone());
         self.note_id = id.filter(|_| body.is_some());
-        let body = body.unwrap_or_default();
-        self.synced_body.clone_from(&body);
-        self.dirty = false;
+        self.synced_body = body.unwrap_or_default();
         self.pending_save = None;
-        self.set_status(SaveStatus::Saved, cx);
+        // Text an earlier editor of this note could not save continues here.
+        let unsaved = self.note_id.and_then(|id| {
+            self.app
+                .update(cx, |state, _| state.take_unsaved_body(id))
+                .filter(|body| *body != self.synced_body)
+        });
+        self.dirty = unsaved.is_some();
+        let (body, status) = match unsaved {
+            Some(body) => (body, SaveStatus::Unsaved),
+            None => (self.synced_body.clone(), SaveStatus::Saved),
+        };
+        self.set_status(status, cx);
         self.editor
             .update(cx, |editor, cx| editor.set_value(body, window, cx));
+        if self.dirty {
+            self.retry_later(cx);
+        }
         cx.notify();
+    }
+
+    /// Gives text that could not be saved to the app state, which keeps
+    /// trying, because this pane is about to let go of it.
+    pub fn hand_over_unsaved(&mut self, cx: &mut App) {
+        let Some(id) = self.note_id.filter(|_| self.dirty) else {
+            return;
+        };
+        let body = self.editor.read(cx).value().to_string();
+        self.app
+            .update(cx, |state, cx| state.keep_unsaved_body(id, body, cx));
+        self.dirty = false;
     }
 
     /// Writes unsaved text now. Failures show in [`Self::status`].
@@ -174,6 +203,7 @@ impl NoteEditorPane {
             Err(error) => {
                 let message = tr_app_fmt(cx, AppText::ActionFailed, &[("error", &error)]);
                 self.set_status(SaveStatus::Failed(message.into()), cx);
+                self.retry_later(cx);
             }
         }
     }
@@ -239,6 +269,21 @@ impl NoteEditorPane {
         }));
     }
 
+    /// Saves again in a while, once the store takes writes.
+    fn retry_later(&mut self, cx: &mut Context<Self>) {
+        self.pending_save = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_RETRY_DELAY).await;
+            this.update(cx, |this, cx| {
+                if this.app.read(cx).accepts_saves() {
+                    this.flush(cx);
+                } else {
+                    this.retry_later(cx);
+                }
+            })
+            .ok();
+        }));
+    }
+
     fn on_app_event(
         &mut self,
         _: &Entity<AppState>,
@@ -277,18 +322,36 @@ impl NoteEditorPane {
                     tracing::warn!("note changed elsewhere while it has unsaved edits here");
                     self.synced_body = body;
                 } else {
-                    let cursor = self.editor.read(cx).cursor();
-                    let cursor = body.floor_char_boundary(cursor.min(body.len()));
                     self.synced_body.clone_from(&body);
-                    self.editor.update(cx, |editor, cx| {
-                        editor.set_value(body, window, cx);
-                        editor.set_selected_range(cursor..cursor, cx);
-                    });
+                    self.show_edit_made_elsewhere(&body, window, cx);
                 }
                 cx.notify();
             }
             Some(_) => {}
         }
+    }
+
+    /// Applies an edit made elsewhere as one undoable change, keeping the
+    /// undo history, the selection and the scroll position. Focus stays where
+    /// it is: the user may be typing in another window.
+    fn show_edit_made_elsewhere(&self, body: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor.update(cx, |editor, cx| {
+            // An input method composition owns the text it marked; replacing
+            // around it would corrupt it, so it is dropped with the history.
+            if editor.marked_text_range(window, cx).is_some() {
+                let cursor = body.floor_char_boundary(editor.cursor().min(body.len()));
+                editor.set_value(body.to_owned(), window, cx);
+                editor.set_selected_range(cursor..cursor, cx);
+                return;
+            }
+            let selection = editor.selected_range();
+            let reversed = editor.is_selection_reversed();
+            let (range, replacement) = minimal_edit(&editor.value(), body);
+            let selection = shift_selection(selection, &range, replacement.len());
+            editor.set_selected_range(range, cx);
+            editor.replace(replacement, window, cx);
+            editor.set_selected_range_with_direction(selection, reversed, cx);
+        });
     }
 
     /// Follows the editor settings: tab width and the placeholder's locale.
@@ -397,7 +460,47 @@ impl NoteEditorPane {
 
     /// The editor's paste hook: images (or copied image files) become note
     /// images; anything else pastes as text.
+    ///
+    /// A clipboard may hold text and a bitmap of the same thing: Excel and
+    /// Word add a picture of the copied cells or words. Text therefore wins,
+    /// unless it is only a link, which is what a browser's "Copy image" may
+    /// put beside the picture (its HTML is not exposed by GPUI). What GPUI
+    /// exposes differs: Windows gives both; macOS and Wayland already drop the
+    /// bitmap when there is text; X11 drops the text, so it is read from the
+    /// OS clipboard here. `Ctrl/Cmd+Shift+V` still takes the image.
     fn handle_paste(
+        &mut self,
+        item: &ClipboardItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let has_bitmap = item
+            .entries()
+            .iter()
+            .any(|entry| matches!(entry, ClipboardEntry::Image(_)));
+        if has_bitmap && self.note_id.is_some() {
+            // Not `item.text()`, which also renders copied files as text.
+            let exposed = item.entries().iter().find_map(|entry| match entry {
+                ClipboardEntry::String(string) => Some(string.text().clone()),
+                _ => None,
+            });
+            match exposed {
+                // The input's own paste inserts it.
+                Some(text) if text_outranks_bitmap(&text) => return false,
+                Some(_) => {}
+                None => {
+                    if let Some(text) = os_clipboard_text().filter(|t| text_outranks_bitmap(t)) {
+                        self.insert_text(&text, window, cx);
+                        return true;
+                    }
+                }
+            }
+        }
+        self.paste_images(item, window, cx)
+    }
+
+    /// Inserts the images `item` holds; `false` if it holds none.
+    fn paste_images(
         &mut self,
         item: &ClipboardItem,
         window: &mut Window,
@@ -411,7 +514,10 @@ impl NoteEditorPane {
                 ClipboardEntry::Image(image) => {
                     match storable_image(&image.bytes, image.format) {
                         Some((bytes, ext)) => self.insert_image(&bytes, ext, window, cx),
-                        None => self.toast_image_error(&"unsupported image format", cx),
+                        None => {
+                            let reason = tr_app(cx, AppText::ImageFormatUnsupported);
+                            self.toast_image_error(&reason, cx);
+                        }
                     }
                     return true;
                 }
@@ -440,7 +546,7 @@ impl NoteEditorPane {
     /// OS clipboard read for formats GPUI's clipboard does not surface.
     fn on_paste_image(&mut self, _: &PasteImage, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(item) = cx.read_from_clipboard()
-            && self.handle_paste(&item, window, cx)
+            && self.paste_images(&item, window, cx)
         {
             return;
         }
@@ -713,6 +819,26 @@ fn minimal_edit(old: &str, new: &str) -> (Range<usize>, String) {
     )
 }
 
+/// Where `selection` ends up after `replaced` became `new_len` bytes long:
+/// offsets behind the edit move with the text, and offsets inside it go to
+/// its end.
+fn shift_selection(
+    selection: Range<usize>,
+    replaced: &Range<usize>,
+    new_len: usize,
+) -> Range<usize> {
+    let shift = |offset: usize| {
+        if offset <= replaced.start {
+            offset
+        } else if offset >= replaced.end {
+            offset - replaced.len() + new_len
+        } else {
+            replaced.start + new_len
+        }
+    };
+    shift(selection.start)..shift(selection.end)
+}
+
 /// Bytes and extension the store accepts for a clipboard image; formats it
 /// does not take (BMP, TIFF…) are converted to PNG.
 fn storable_image(bytes: &[u8], format: ImageFormat) -> Option<(Vec<u8>, &'static str)> {
@@ -722,6 +848,27 @@ fn storable_image(bytes: &[u8], format: ImageFormat) -> Option<(Vec<u8>, &'stati
     }
     let decoded = image::load_from_memory(bytes).ok()?;
     encode_png(&decoded).map(|png| (png, "png"))
+}
+
+/// Whether clipboard `text` is what was copied, rather than the bitmap that
+/// came with it: any text but blank text or a lone link.
+fn text_outranks_bitmap(text: &str) -> bool {
+    let text = text.trim();
+    let is_link = !text.contains(char::is_whitespace)
+        && ["http:", "https:", "data:", "blob:", "file:"]
+            .iter()
+            .any(|scheme| {
+                text.get(..scheme.len())
+                    .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+            });
+    !text.is_empty() && !is_link
+}
+
+/// The OS clipboard's text with Unix line endings, for when GPUI surfaces
+/// only the bitmap.
+fn os_clipboard_text() -> Option<String> {
+    let text = arboard::Clipboard::new().ok()?.get_text().ok()?;
+    Some(text.replace("\r\n", "\n"))
 }
 
 /// The OS clipboard's bitmap as PNG, read directly (GPUI's clipboard only
@@ -751,7 +898,12 @@ fn image_extension(path: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use floret_core::storage::{DeleteMode, NoteStore as _};
+    use gpui_kit::base::Root;
+    use gpui_kit::{AnyWindowHandle, TestAppContext};
+
     use super::*;
+    use crate::test_app::{TestApp, close, view};
 
     fn apply(old: &str, new: &str) -> String {
         let (range, replacement) = minimal_edit(old, new);
@@ -781,6 +933,20 @@ mod tests {
     }
 
     #[test]
+    fn the_selection_follows_the_text_around_an_edit() {
+        // "one two three" -> "one 2 three": bytes 4..7 become one byte.
+        let shifted = |selection| shift_selection(selection, &(4..7), 1);
+        assert_eq!(shifted(0..3), 0..3, "before the edit");
+        assert_eq!(shifted(8..13), 6..11, "behind it");
+        assert_eq!(shifted(0..13), 0..11, "around it");
+        assert_eq!(shifted(5..5), 5..5, "inside it: to its end");
+        assert_eq!(shifted(7..7), 5..5);
+        // A pure insertion leaves a cursor at the insertion point in place.
+        assert_eq!(shift_selection(4..4, &(4..4), 3), 4..4);
+        assert_eq!(shift_selection(5..6, &(4..4), 3), 8..9);
+    }
+
+    #[test]
     fn image_extensions_are_filtered() {
         assert_eq!(
             image_extension(Path::new("a/B.PNG")).as_deref(),
@@ -788,6 +954,162 @@ mod tests {
         );
         assert_eq!(image_extension(Path::new("a/b.txt")), None);
         assert_eq!(image_extension(Path::new("noext")), None);
+    }
+
+    /// An editor of its own, in a window that shows nothing else.
+    fn open_editor(
+        note: NoteId,
+        cx: &mut TestAppContext,
+    ) -> (AnyWindowHandle, Entity<NoteEditorPane>) {
+        let window = cx.add_window(|window, cx| {
+            let pane = cx.new(|cx| NoteEditorPane::new(Some(note), window, cx));
+            pane.update(cx, |pane, cx| pane.focus(window, cx));
+            Root::new(pane, window, cx)
+        });
+        cx.run_until_parked();
+        (window.into(), view(window.into(), cx))
+    }
+
+    fn show(
+        window: AnyWindowHandle,
+        pane: &Entity<NoteEditorPane>,
+        note: NoteId,
+        cx: &mut TestAppContext,
+    ) {
+        cx.update_window(window, |_, window, cx| {
+            pane.update(cx, |pane, cx| pane.set_note(Some(note), window, cx));
+        })
+        .expect("window");
+        cx.run_until_parked();
+    }
+
+    fn text(pane: &Entity<NoteEditorPane>, cx: &TestAppContext) -> String {
+        pane.read_with(cx, |pane, cx| pane.text(cx).to_string())
+    }
+
+    #[gpui_kit::test]
+    fn unsaved_text_survives_switching_notes_while_saving_fails(cx: &mut TestAppContext) {
+        let app = TestApp::start(&["other", "note"], cx);
+        let (other, note) = (app.notes[0], app.notes[1]);
+        let (window, pane) = open_editor(note, cx);
+        app.refuse_saves(true, cx);
+        cx.simulate_input(window, "typed ");
+        show(window, &pane, other, cx);
+        assert_eq!(text(&pane, cx), "other");
+        assert_eq!(app.body_on_disk(note), "note");
+
+        // Coming back continues where the user left off...
+        show(window, &pane, note, cx);
+        assert_eq!(text(&pane, cx), "typed note");
+        // ...and the text is written by itself once the store takes it.
+        app.refuse_saves(false, cx);
+        app.wait(SAVE_RETRY_DELAY, cx);
+        assert_eq!(app.body_on_disk(note), "typed note");
+        pane.read_with(cx, |pane, _| assert_eq!(*pane.status(), SaveStatus::Saved));
+    }
+
+    #[gpui_kit::test]
+    fn unsaved_text_survives_closing_the_window_while_saving_fails(cx: &mut TestAppContext) {
+        let app = TestApp::start(&["note"], cx);
+        let (window, pane) = open_editor(app.notes[0], cx);
+        app.refuse_saves(true, cx);
+        cx.simulate_input(window, "typed ");
+        drop(pane);
+        close(window, cx);
+        app.wait(SAVE_RETRY_DELAY, cx);
+        assert_eq!(app.body_on_disk(app.notes[0]), "note", "still refused");
+
+        app.refuse_saves(false, cx);
+        app.wait(SAVE_RETRY_DELAY, cx);
+        assert_eq!(app.body_on_disk(app.notes[0]), "typed note");
+    }
+
+    #[gpui_kit::test]
+    fn kept_text_is_written_when_the_app_quits(cx: &mut TestAppContext) {
+        let app = TestApp::start(&["note"], cx);
+        let (window, pane) = open_editor(app.notes[0], cx);
+        app.refuse_saves(true, cx);
+        cx.simulate_input(window, "typed ");
+        drop(pane);
+        close(window, cx);
+        app.refuse_saves(false, cx);
+        cx.quit();
+        assert_eq!(app.body_on_disk(app.notes[0]), "typed note");
+    }
+
+    #[gpui_kit::test]
+    fn an_edit_made_elsewhere_keeps_the_undo_history(cx: &mut TestAppContext) {
+        let app = TestApp::start(&["one two"], cx);
+        let note = app.notes[0];
+        let (window, pane) = open_editor(note, cx);
+        cx.simulate_input(window, "zero ");
+        pane.update(cx, |pane, cx| pane.flush(cx));
+        app.edit_elsewhere(note, "zero one 2", cx);
+        assert_eq!(text(&pane, cx), "zero one 2");
+        pane.read_with(cx, |pane, cx| {
+            assert_eq!(pane.editor.read(cx).cursor(), "zero ".len());
+            assert_eq!(*pane.status(), SaveStatus::Saved, "nothing to save here");
+        });
+
+        cx.simulate_keystrokes(window, "secondary-z");
+        assert_eq!(text(&pane, cx), "zero one two", "undoes the other edit");
+        cx.simulate_keystrokes(window, "secondary-z");
+        assert_eq!(text(&pane, cx), "one two", "and the typing before it");
+        // Undoing is an edit like any other.
+        pane.update(cx, |pane, cx| pane.flush(cx));
+        assert_eq!(app.body_on_disk(note), "one two");
+    }
+
+    #[gpui_kit::test]
+    fn typing_wins_over_an_edit_made_elsewhere(cx: &mut TestAppContext) {
+        let app = TestApp::start(&["note"], cx);
+        let (window, pane) = open_editor(app.notes[0], cx);
+        cx.simulate_input(window, "typed ");
+        app.edit_elsewhere(app.notes[0], "from the CLI", cx);
+        assert_eq!(text(&pane, cx), "typed note");
+        pane.update(cx, |pane, cx| pane.flush(cx));
+        assert_eq!(app.body_on_disk(app.notes[0]), "typed note");
+    }
+
+    #[gpui_kit::test]
+    fn a_note_deleted_elsewhere_leaves_the_editor(cx: &mut TestAppContext) {
+        let app = TestApp::start(&["note"], cx);
+        let (window, pane) = open_editor(app.notes[0], cx);
+        cx.simulate_input(window, "typed ");
+        // Not reloaded: the failing save is what notices the deletion.
+        app.other_process()
+            .delete(app.notes[0], DeleteMode::Permanent)
+            .expect("delete");
+        pane.update(cx, |pane, cx| pane.flush(cx));
+        cx.run_until_parked();
+        pane.read_with(cx, |pane, _| assert_eq!(pane.note_id(), None));
+        app.wait(SAVE_RETRY_DELAY, cx);
+        assert!(app.other_process().list().expect("list").is_empty());
+    }
+
+    #[test]
+    fn copied_text_outranks_the_bitmap_beside_it() {
+        for text in [
+            "1\t2\n3\t4\n",
+            "A sentence from a document.",
+            "see https://example.com/cat.png",
+            "https://example.com/a\nhttps://example.com/b",
+            "Note:",
+            "圖片",
+        ] {
+            assert!(text_outranks_bitmap(text), "{text:?}");
+        }
+        for text in [
+            "",
+            " \n\t",
+            "https://example.com/cat.png",
+            "HTTP://example.com/cat?size=2\n",
+            "data:image/png;base64,AAAA",
+            "blob:https://example.com/1234",
+            "file:///tmp/cat.png",
+        ] {
+            assert!(!text_outranks_bitmap(text), "{text:?}");
+        }
     }
 
     #[test]

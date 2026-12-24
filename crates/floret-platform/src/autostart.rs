@@ -49,21 +49,32 @@ impl AutostartMechanism {
 }
 
 pub trait Autostart {
+    /// Whether the entry exists and the OS or desktop has not switched it off.
     fn is_enabled(&self, entry: &AutostartEntry) -> Result<bool>;
+    /// The user's explicit choice; enabling also undoes a disable made
+    /// outside Floret (Task Manager, a desktop's startup tool).
+    ///
     /// Idempotent: enabling twice or disabling a missing entry succeeds.
     fn set_enabled(&self, entry: &AutostartEntry, enabled: bool) -> Result<()>;
+    /// Unattended repair at startup: points the entry at `entry`'s command,
+    /// creating it if missing, and leaves a disabled entry disabled.
+    fn refresh(&self, entry: &AutostartEntry) -> Result<()>;
 }
 
 /// [`Autostart`] backed by [`AutostartMechanism::current`].
 ///
-/// Enabling (re)writes the entry, so calling `set_enabled(entry, true)` at
-/// startup also repairs an entry that points at a moved executable.
+/// [`Autostart::refresh`] at startup repairs an entry that points at a moved
+/// executable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeAutostart {
     /// `HKCU`-relative key holding the run values; tests inject a scratch key
     /// so they never touch the user's real startup entries.
     #[cfg(target_os = "windows")]
     run_key: std::borrow::Cow<'static, str>,
+    /// `HKCU`-relative key where Task Manager records which run values the
+    /// user switched off.
+    #[cfg(target_os = "windows")]
+    approved_key: std::borrow::Cow<'static, str>,
     /// Replaces the per-user autostart directory in tests.
     #[cfg(unix)]
     dir_override: Option<PathBuf>,
@@ -74,6 +85,8 @@ impl NativeAutostart {
         Self {
             #[cfg(target_os = "windows")]
             run_key: std::borrow::Cow::Borrowed(windows_run_key::RUN_KEY),
+            #[cfg(target_os = "windows")]
+            approved_key: std::borrow::Cow::Borrowed(windows_run_key::APPROVED_KEY),
             #[cfg(unix)]
             dir_override: None,
         }
@@ -178,6 +191,21 @@ pub fn format_windows_run_command(exe: &Path, args: &[String]) -> String {
         push_windows_arg(&mut command, arg);
     }
     command
+}
+
+/// Windows documents 260 characters as the limit for a `Run` command; longer
+/// ones do not reliably start, so refuse them rather than report success.
+#[cfg(any(target_os = "windows", test))]
+fn validate_windows_run_command(command: &str) -> Result<()> {
+    const MAX_UTF16_UNITS: usize = 260;
+    if command.encode_utf16().count() <= MAX_UTF16_UNITS {
+        return Ok(());
+    }
+    Err(PlatformError::InvalidArgument {
+        what: "launch-at-login command",
+        value: command.to_owned(),
+        reason: "Windows only supports up to 260 characters; use shorter folder paths",
+    })
 }
 
 fn push_windows_arg(command: &mut String, arg: &str) {
@@ -310,8 +338,47 @@ pub fn render_xdg_desktop_entry(entry: &AutostartEntry) -> String {
          X-GNOME-Autostart-enabled=true\n",
         name = escape_desktop_value(name),
         exec = escape_desktop_value(&exec),
-        icon = escape_desktop_value(&entry.app_id),
+        icon = escape_desktop_value(crate::DESKTOP_ID),
     )
+}
+
+/// Updates `Exec` and `Icon` in an existing entry and keeps everything else,
+/// in particular the `Hidden` / `X-GNOME-Autostart-enabled` switches and
+/// whatever a desktop's startup tool added.
+#[cfg(any(target_os = "linux", test))]
+fn refresh_xdg_desktop_entry(existing: &str, entry: &AutostartEntry) -> String {
+    const HEADER: &str = "[Desktop Entry]";
+    let rendered = render_xdg_desktop_entry(entry);
+    if !existing.lines().any(|line| line.trim() == HEADER) {
+        return rendered;
+    }
+    let is_ours = |line: &str| {
+        line.split_once('=')
+            .is_some_and(|(key, _)| matches!(key.trim(), "Exec" | "Icon"))
+    };
+
+    let mut refreshed = String::with_capacity(existing.len() + rendered.len());
+    let mut push = |line: &str| {
+        refreshed.push_str(line);
+        refreshed.push('\n');
+    };
+    let mut in_main_group = false;
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_main_group = trimmed == HEADER;
+            push(line);
+            if in_main_group {
+                rendered
+                    .lines()
+                    .filter(|line| is_ours(line))
+                    .for_each(&mut push);
+            }
+        } else if !(in_main_group && is_ours(line)) {
+            push(line);
+        }
+    }
+    refreshed
 }
 
 /// Characters that force quoting in an `Exec` argument (spec list plus `\r`).
@@ -398,6 +465,8 @@ fn xdg_entry_is_active(contents: &str) -> bool {
 struct FileMechanism {
     extension: &'static str,
     render: fn(&AutostartEntry) -> String,
+    /// New contents for an existing file; see [`Autostart::refresh`].
+    refresh: fn(&str, &AutostartEntry) -> String,
     is_active: fn(&str) -> bool,
 }
 
@@ -405,6 +474,9 @@ struct FileMechanism {
 const LAUNCH_AGENT: FileMechanism = FileMechanism {
     extension: "plist",
     render: render_launch_agent_plist,
+    // Login items switched off in System Settings are recorded outside the
+    // plist, so rewriting it keeps them off.
+    refresh: |_, entry| render_launch_agent_plist(entry),
     // launchd loads every plist present at login.
     is_active: |_| true,
 };
@@ -413,6 +485,7 @@ const LAUNCH_AGENT: FileMechanism = FileMechanism {
 const XDG_AUTOSTART: FileMechanism = FileMechanism {
     extension: "desktop",
     render: render_xdg_desktop_entry,
+    refresh: refresh_xdg_desktop_entry,
     is_active: xdg_entry_is_active,
 };
 
@@ -454,6 +527,24 @@ impl FileAutostart {
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(err) => return Err(err.into()),
             }
+        }
+        Ok(())
+    }
+
+    fn refresh(&self, entry: &AutostartEntry) -> Result<()> {
+        let path = self.path(&entry.app_id)?;
+        validate_entry(entry)?;
+        let existing = match std::fs::read_to_string(&path) {
+            Ok(existing) => existing,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return self.set_enabled(entry, true);
+            }
+            Err(err) => return Err(err.into()),
+        };
+        let refreshed = (self.mechanism.refresh)(&existing, entry);
+        if refreshed != existing {
+            write_atomically(&path, refreshed.as_bytes())?;
+            tracing::debug!(path = %path.display(), "autostart entry refreshed");
         }
         Ok(())
     }
@@ -532,6 +623,10 @@ impl Autostart for NativeAutostart {
     fn set_enabled(&self, entry: &AutostartEntry, enabled: bool) -> Result<()> {
         self.backend()?.set_enabled(entry, enabled)
     }
+
+    fn refresh(&self, entry: &AutostartEntry) -> Result<()> {
+        self.backend()?.refresh(entry)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -544,11 +639,13 @@ mod windows_run_key {
     use std::io;
     use std::ptr;
 
-    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, WIN32_ERROR};
+    use windows_sys::Win32::Foundation::{
+        ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, ERROR_UNSUPPORTED_TYPE, WIN32_ERROR,
+    };
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE,
-        REG_SAM_FLAGS, REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW,
-        RegQueryValueExW, RegSetValueExW,
+        REG_SAM_FLAGS, REG_SZ, RRF_RT_REG_BINARY, RegCloseKey, RegCreateKeyExW, RegDeleteValueW,
+        RegGetValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     };
 
     use super::{Autostart, AutostartEntry, NativeAutostart, validate_app_id, validate_entry};
@@ -556,6 +653,9 @@ mod windows_run_key {
     use crate::win32::to_wide;
 
     pub(super) const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+    pub(super) const APPROVED_KEY: &str =
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 
     fn check(status: WIN32_ERROR) -> io::Result<()> {
         if status == ERROR_SUCCESS {
@@ -658,6 +758,32 @@ mod windows_run_key {
             check(status)
         }
 
+        /// The first byte of a `REG_BINARY` value; `None` if there is no such
+        /// value, it is empty or it has another type.
+        pub(super) fn first_byte(&self, name: &str) -> io::Result<Option<u8>> {
+            let name = to_wide(name);
+            // Task Manager writes 12 bytes; leave room for a longer format.
+            let mut buffer = [0u8; 64];
+            let mut byte_len = 64u32;
+            // SAFETY: valid key and NUL-terminated name; `buffer` holds
+            // `byte_len` bytes.
+            let status = unsafe {
+                RegGetValueW(
+                    self.0,
+                    ptr::null(),
+                    name.as_ptr(),
+                    RRF_RT_REG_BINARY,
+                    ptr::null_mut(),
+                    buffer.as_mut_ptr().cast(),
+                    &mut byte_len,
+                )
+            };
+            match status {
+                ERROR_FILE_NOT_FOUND | ERROR_UNSUPPORTED_TYPE => Ok(None),
+                status => check(status).map(|()| (byte_len > 0).then(|| buffer[0])),
+            }
+        }
+
         /// Returns whether a value was deleted (`false` if it did not exist).
         pub(super) fn delete_value(&self, name: &str) -> io::Result<bool> {
             let name = to_wide(name);
@@ -672,7 +798,7 @@ mod windows_run_key {
         /// Reads a `REG_SZ` value; used by tests to verify what was written.
         #[cfg(test)]
         pub(super) fn get_string(&self, name: &str) -> io::Result<Option<String>> {
-            use windows_sys::Win32::System::Registry::{RRF_RT_REG_SZ, RegGetValueW};
+            use windows_sys::Win32::System::Registry::RRF_RT_REG_SZ;
 
             let name = to_wide(name);
             let mut byte_len = 0u32;
@@ -719,7 +845,35 @@ mod windows_run_key {
         #[cfg(test)]
         pub(super) fn with_run_key(run_key: String) -> Self {
             Self {
+                approved_key: format!(r"{run_key}\StartupApproved").into(),
                 run_key: run_key.into(),
+            }
+        }
+    }
+
+    impl NativeAutostart {
+        /// Task Manager keeps the run value and flags it here instead: an odd
+        /// first byte means switched off (no value means on).
+        fn switched_off(&self, name: &str) -> io::Result<bool> {
+            let Some(key) = RegKey::open(&self.approved_key, KEY_QUERY_VALUE)? else {
+                return Ok(false);
+            };
+            Ok(key.first_byte(name)?.is_some_and(|flags| flags & 1 != 0))
+        }
+
+        fn write_run_value(&self, entry: &AutostartEntry) -> Result<()> {
+            validate_entry(entry)?;
+            let command = super::format_windows_run_command(&entry.executable, &entry.args);
+            super::validate_windows_run_command(&command)?;
+            RegKey::create(&self.run_key, KEY_SET_VALUE)?.set_string(&entry.app_id, command)?;
+            tracing::debug!(app_id = %entry.app_id, "autostart run value written");
+            Ok(())
+        }
+
+        fn delete_value(key: &str, name: &str) -> io::Result<bool> {
+            match RegKey::open(key, KEY_SET_VALUE)? {
+                Some(key) => key.delete_value(name),
+                None => Ok(false),
             }
         }
     }
@@ -728,26 +882,28 @@ mod windows_run_key {
         fn is_enabled(&self, entry: &AutostartEntry) -> Result<bool> {
             validate_app_id(&entry.app_id)?;
             match RegKey::open(&self.run_key, KEY_QUERY_VALUE)? {
-                Some(key) => Ok(key.has_value(&entry.app_id)?),
+                Some(key) => {
+                    Ok(key.has_value(&entry.app_id)? && !self.switched_off(&entry.app_id)?)
+                }
                 None => Ok(false),
             }
         }
 
         fn set_enabled(&self, entry: &AutostartEntry, enabled: bool) -> Result<()> {
             if enabled {
-                validate_entry(entry)?;
-                let command = super::format_windows_run_command(&entry.executable, &entry.args);
-                RegKey::create(&self.run_key, KEY_SET_VALUE)?.set_string(&entry.app_id, command)?;
-                tracing::debug!(app_id = %entry.app_id, "autostart run value written");
+                self.write_run_value(entry)?;
+                Self::delete_value(&self.approved_key, &entry.app_id)?;
             } else {
                 validate_app_id(&entry.app_id)?;
-                if let Some(key) = RegKey::open(&self.run_key, KEY_SET_VALUE)?
-                    && key.delete_value(&entry.app_id)?
-                {
+                if Self::delete_value(&self.run_key, &entry.app_id)? {
                     tracing::debug!(app_id = %entry.app_id, "autostart run value removed");
                 }
             }
             Ok(())
+        }
+
+        fn refresh(&self, entry: &AutostartEntry) -> Result<()> {
+            self.write_run_value(entry)
         }
     }
 
@@ -934,8 +1090,10 @@ mod tests {
 
     #[test]
     fn desktop_entry_has_required_keys() {
-        let desktop =
-            render_xdg_desktop_entry(&entry(PathBuf::from("/usr/bin/floret"), &["--minimized"]));
+        // The icon is the installed one, whatever the entry file is called.
+        let mut entry = entry(PathBuf::from("/usr/bin/floret"), &["--minimized"]);
+        entry.app_id = "floret".to_owned();
+        let desktop = render_xdg_desktop_entry(&entry);
         assert_eq!(
             desktop,
             "[Desktop Entry]\nType=Application\nVersion=1.5\nName=Floret\n\
@@ -983,6 +1141,52 @@ mod tests {
         assert!(xdg_entry_is_active(
             "[Desktop Entry]\nName=x\n[Desktop Action other]\nHidden=true\n"
         ));
+    }
+
+    #[test]
+    fn home_folder_arguments_survive_every_format() {
+        let home = r"/mnt/my $notes (100%)\";
+        let entry = entry(PathBuf::from("/usr/bin/floret"), &["--home", home]);
+        assert!(
+            format_windows_run_command(&entry.executable, &entry.args)
+                .ends_with(r#" --home "/mnt/my $notes (100%)\\""#)
+        );
+        assert!(
+            render_xdg_desktop_entry(&entry).contains(r#"--home "/mnt/my \\$notes (100%%)\\\\""#)
+        );
+        assert!(render_launch_agent_plist(&entry).contains(&format!(
+            "<string>--home</string>\n\t\t<string>{home}</string>"
+        )));
+    }
+
+    #[test]
+    fn windows_commands_over_the_limit_are_rejected() {
+        validate_windows_run_command(&"a".repeat(260)).expect("at the limit");
+        // Counted in UTF-16 units: each of these is two.
+        validate_windows_run_command(&"\u{1F33C}".repeat(130)).expect("at the limit");
+        for long in ["a".repeat(261), "\u{1F33C}".repeat(131)] {
+            assert!(matches!(
+                validate_windows_run_command(&long),
+                Err(PlatformError::InvalidArgument { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn refreshing_a_desktop_entry_keeps_switches_and_foreign_keys() {
+        let new = entry(PathBuf::from("/new/floret"), &["--hidden"]);
+        let existing = "[Desktop Entry]\nName=Mine\nExec=/old/floret\nHidden=true\n\
+                        X-GNOME-Autostart-Delay=5\n\n[Desktop Action other]\nExec=/keep\n";
+        assert_eq!(
+            refresh_xdg_desktop_entry(existing, &new),
+            "[Desktop Entry]\nExec=/new/floret --hidden\nIcon=dev.floret.Floret\nName=Mine\n\
+             Hidden=true\nX-GNOME-Autostart-Delay=5\n\n[Desktop Action other]\nExec=/keep\n"
+        );
+        // Not a desktop entry at all: replaced.
+        assert_eq!(
+            refresh_xdg_desktop_entry("garbage", &new),
+            render_xdg_desktop_entry(&new)
+        );
     }
 
     // --- File-based mechanisms (run on every platform) -------------------------
@@ -1056,6 +1260,41 @@ mod tests {
     }
 
     #[test]
+    fn refresh_updates_the_command_without_re_enabling() {
+        for mechanism in [XDG_AUTOSTART, LAUNCH_AGENT] {
+            let temp = tempfile::tempdir().expect("temp dir");
+            let backend = FileAutostart {
+                dir: temp.path().to_owned(),
+                mechanism,
+            };
+            let old = entry(absolute_exe(), &["--old"]);
+            backend.refresh(&old).expect("creates a missing entry");
+            assert!(backend.is_enabled(&old).expect("query"));
+            let path = backend.path(&old.app_id).expect("path");
+            let new = entry(absolute_exe(), &["--new"]);
+            backend.refresh(&new).expect("refresh");
+            let contents = std::fs::read_to_string(&path).expect("read");
+            assert!(contents.contains("--new") && !contents.contains("--old"));
+        }
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let backend = FileAutostart {
+            dir: temp.path().to_owned(),
+            mechanism: XDG_AUTOSTART,
+        };
+        let entry = entry(absolute_exe(), &["--hidden"]);
+        let path = backend.path(&entry.app_id).expect("path");
+        for switch in ["Hidden=true", "X-GNOME-Autostart-enabled=false"] {
+            std::fs::write(&path, format!("[Desktop Entry]\nExec=/old\n{switch}\n"))
+                .expect("disabled by the desktop");
+            backend.refresh(&entry).expect("refresh");
+            let contents = std::fs::read_to_string(&path).expect("read");
+            assert!(contents.contains(switch) && contents.contains("--hidden"));
+            assert!(!backend.is_enabled(&entry).expect("query"), "{switch}");
+        }
+    }
+
+    #[test]
     fn file_backend_rejects_traversal_ids() {
         let temp = tempfile::tempdir().expect("temp dir");
         let backend = FileAutostart {
@@ -1095,9 +1334,12 @@ mod tests {
     #[cfg(target_os = "windows")]
     mod registry {
         use super::*;
-        use windows_sys::Win32::System::Registry::KEY_QUERY_VALUE;
+        use windows_sys::Win32::System::Registry::{
+            HKEY_CURRENT_USER, KEY_QUERY_VALUE, REG_BINARY, RegSetKeyValueW,
+        };
 
         use crate::autostart::windows_run_key::{RegKey, delete_tree};
+        use crate::win32::to_wide;
 
         /// Scratch `HKCU\Software\floret-test-<uuid>` key, deleted on drop
         /// (also when the test panics), standing in for the real `Run` key.
@@ -1141,6 +1383,70 @@ mod tests {
                 NativeAutostart::new().run_key,
                 r"Software\Microsoft\Windows\CurrentVersion\Run"
             );
+            assert_eq!(
+                NativeAutostart::new().approved_key,
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
+            );
+        }
+
+        /// What Task Manager writes when the user flips its switch.
+        fn set_approved(key: &str, name: &str, first: u8) {
+            let (key, name) = (to_wide(key), to_wide(name));
+            let data = [first, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            // SAFETY: NUL-terminated strings; `data` is 12 readable bytes.
+            let status = unsafe {
+                RegSetKeyValueW(
+                    HKEY_CURRENT_USER,
+                    key.as_ptr(),
+                    name.as_ptr(),
+                    REG_BINARY,
+                    data.as_ptr().cast(),
+                    12,
+                )
+            };
+            assert_eq!(status, 0);
+        }
+
+        #[test]
+        fn task_manager_switch_is_honored_and_only_enabling_clears_it() {
+            let scratch = ScratchKey::new();
+            let autostart = NativeAutostart::with_run_key(scratch.0.clone());
+            let entry = entry(PathBuf::from(r"C:\floret.exe"), &[]);
+            autostart.set_enabled(&entry, true).expect("enable");
+
+            for (flags, on) in [(2, true), (3, false), (6, true), (1, false)] {
+                set_approved(&autostart.approved_key, &entry.app_id, flags);
+                assert_eq!(autostart.is_enabled(&entry).expect("query"), on, "{flags}");
+            }
+
+            let moved = AutostartEntry {
+                executable: PathBuf::from(r"C:\moved\floret.exe"),
+                ..entry.clone()
+            };
+            autostart.refresh(&moved).expect("repair");
+            assert!(!autostart.is_enabled(&entry).expect("query"), "still off");
+            let key = RegKey::open(&scratch.0, KEY_QUERY_VALUE)
+                .expect("open")
+                .expect("key");
+            assert_eq!(
+                key.get_string(&entry.app_id).expect("read").as_deref(),
+                Some(r#""C:\moved\floret.exe""#)
+            );
+
+            autostart
+                .set_enabled(&moved, true)
+                .expect("explicit enable");
+            assert!(autostart.is_enabled(&entry).expect("query"));
+        }
+
+        #[test]
+        fn over_long_commands_are_not_written() {
+            let scratch = ScratchKey::new();
+            let autostart = NativeAutostart::with_run_key(scratch.0.clone());
+            let long = entry(PathBuf::from(format!(r"C:\{}.exe", "a".repeat(300))), &[]);
+            assert!(autostart.set_enabled(&long, true).is_err());
+            assert!(autostart.refresh(&long).is_err());
+            assert!(!autostart.is_enabled(&long).expect("query"));
         }
 
         #[test]

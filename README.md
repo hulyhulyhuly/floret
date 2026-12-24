@@ -52,6 +52,10 @@ browser engine anywhere in the stack.
 - **GitHub Alerts**: `> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`,
   `> [!WARNING]` and `> [!CAUTION]` render as tinted callouts with an icon and
   a localized title.
+- **Command palette / quick switcher** (`Ctrl/Cmd+J`): fuzzy search over notes
+  and built-in commands. Start with `>` to list commands only.
+- **Task progress badges**: notes with checklists show how many tasks are done,
+  in the sidebar and in tile headers.
 - **Syntax-highlighted code blocks** powered by [syntect](https://crates.io/crates/syntect).
 - **Optional raw HTML rendering** (on by default, toggle in *Settings →
   Editor*).
@@ -80,6 +84,8 @@ browser engine anywhere in the stack.
 - **Inline editing**: double-click a tile to edit it in place (configurable).
   Tiles show rendered Markdown with clickable tasks, or plain text if you
   prefer.
+- **Roll-up**: shrink a tile to its header bar by double-clicking the title or
+  pressing `Ctrl/Cmd+Shift+S`; the same again restores its height.
 - **Quick notes**: a small capture window, opened from the tray, a global
   shortcut or `Ctrl/Cmd+Shift+N`. A quick note you leave empty is discarded
   when its window closes.
@@ -93,8 +99,12 @@ browser engine anywhere in the stack.
   directory, `fsync`ed, then atomically renamed over the original. Reads are
   self-healing: a note whose sidecar is missing or damaged still loads.
 - **Categories, pinning and search**: the sidebar filters by category and has
-  a case-insensitive search. Every search term must appear in a note's title,
-  body or category, in any order. Pinned notes sort first.
+  a case-insensitive search with phrases, exclusions and filters (see
+  [Search and tags](#search-and-tags)). Pinned notes sort first.
+- **Tags**: write `#tag` in a note or list `tags:` in its front matter. The
+  sidebar lists the tags in use; click one to filter by it.
+- **Live reload**: edits made to the files by other programs (an editor, Git, a
+  sync tool) show up in the running app.
 - **Import and export**: import `.md`, `.markdown` or `.txt` files (or pass
   one on the command line) and export any note as pure Markdown.
 - **Images**: paste an image from the clipboard (`Ctrl/Cmd+Shift+V`) and it is
@@ -105,17 +115,23 @@ browser engine anywhere in the stack.
 - **Data folder migration**: move the whole library to another folder from
   *Settings → Storage*. Every file is copied and verified byte for byte, and
   the original is left untouched.
-- **Portable mode**: set `FLORET_HOME` to keep config, notes and images under
-  one folder (see [Usage](#usage)).
+- **Portable mode**: set `FLORET_HOME` or pass `--home <DIR>` to keep config,
+  notes and images under one folder (see [Usage](#usage)).
 
 ### Native OS integration
 
+- **CLI and MCP server**: `floret-cli` and `floret-mcp` let scripts and AI
+  agents work on the same library (see
+  [Usage](#cli-and-mcp-server-for-scripts-and-ai-agents-floret-cli--floret-mcp)).
 - **System tray** menu: *Open main window*, *New note*, *Show notes*,
   *Hide notes*, *Settings* and *Quit*. Closing the main window can hide Floret
   to the tray (on by default).
 - **Global shortcuts**, rebindable in *Settings → Shortcuts*. A new shortcut is
   checked for conflicts and registered with the OS before it is saved.
-- **Launch at login**: the login entry starts Floret with `--hidden`.
+- **Launch at login**: the login entry starts Floret with `--hidden`, plus
+  `--home` for a portable folder. An entry you switch off in Task Manager or
+  your desktop's startup tool stays off until you turn the setting off and on
+  again.
 - **Single instance**: launching Floret again activates the running instance
   and forwards the file to open, if any.
 - **Trilingual UI**: English (`en`), 繁體中文 (`zh-TW`) and 简体中文
@@ -131,10 +147,11 @@ browser engine anywhere in the stack.
 
 These are deliberate choices for v0.1, not oversights:
 
-- **No TeX math rendering yet.** `$…$` and `$$…$$` show as literal text. The
+- **No TeX math rendering yet.** Inline `$…$` shows as literal text, and a
+  `$$` block on its own lines shows as a code block of its TeX source. The
   renderer has a plugin interface (`MarkdownPlugin` in `gpui-component`), so
-  math can be added later as an optional feature without touching the core
-  rendering path. See [Extension points](docs/ARCHITECTURE.md#extension-points).
+  math can be added later as an optional feature. See
+  [Extension points](docs/ARCHITECTURE.md#extension-points).
 - **No auto-updater, accounts, sync service or telemetry.** Floret is offline
   and local-first. The only network traffic it ever causes is loading a remote
   image that a note's own Markdown links to.
@@ -164,7 +181,8 @@ These are deliberate choices for v0.1, not oversights:
 2. StatusNotifierItem over D-Bus (the pure-Rust `ksni` backend, no GTK). This
    needs an SNI host: KDE Plasma and most wlroots panels have one built in,
    and GNOME needs the AppIndicator extension. Without a tray, Floret keeps the
-   main window reachable: a hidden start opens it, and closing it quits.
+   main window reachable: a hidden start opens it (after waiting up to 15
+   seconds for a panel that is still starting), and closing it quits.
 3. Shortcuts use X11 key grabs. Under Wayland they only fire while an XWayland
    window has focus. A `GlobalShortcuts` portal backend is planned.
 4. File dialogs go through the XDG Desktop Portal, so `xdg-desktop-portal` and
@@ -177,9 +195,11 @@ the UI hides those toggles rather than offering controls that do nothing.
 
 ### Prerequisites
 
-- **Rust 1.92 or newer.** `rust-toolchain.toml` tracks the `stable` channel,
-  with `rustfmt` and `clippy`, and `rustup` picks it up automatically.
-  Floret uses the 2024 edition.
+- **Rust 1.100 or newer**, because `gpui-macros` (part of GPUI) uses a library
+  feature, `str::trim_prefix`, that is stable only from that release.
+  `rust-toolchain.toml` tracks the `stable` channel, with `rustfmt` and
+  `clippy`, and `rustup` picks it up automatically. Floret uses the 2024
+  edition.
 - **Windows**: the MSVC toolchain (Visual Studio 2022 or its Build Tools, with
   the *Desktop development with C++* workload) and a Windows SDK. GPUI compiles
   its HLSL shaders with the SDK's `fxc.exe`. If the build cannot find it, set
@@ -236,6 +256,7 @@ floret [OPTIONS] [FILE]
 | --- | --- |
 | `[FILE]` | A Markdown (`.md`, `.markdown`) or text (`.txt`) file to import and open. If Floret is already running, the file is forwarded to the running instance. |
 | `--hidden` | Start in the tray without opening the main window. Used by *Launch at login*, and ignored when `FILE` is given. If neither a tray nor a restored tile would keep Floret reachable, the main window opens anyway. |
+| `--home <DIR>` | Keep config, notes and images under `DIR`, as `FLORET_HOME` does; it wins over the variable. |
 | `-h`, `--help` | Print help and exit. |
 | `-V`, `--version` | Print the version and exit. |
 | `--` | End option parsing, for example `floret -- --odd-name.md`. |
@@ -257,6 +278,39 @@ FLORET_HOME="$PWD/.floret" cargo run
 # PowerShell
 $env:FLORET_HOME = "$PWD\.floret"; cargo run
 ```
+
+### Search and tags
+
+The sidebar search box takes space-separated clauses, and a note must match all
+of them. Matching ignores case. The same syntax works in
+`floret-cli note search`, `floret-cli note list --search` and the MCP
+`search_notes` and `list_notes` tools.
+
+| Clause | Matches notes that |
+| --- | --- |
+| `milk eggs` | contain each word in the title, body or category, in any order |
+| `"buy milk"` | contain the exact phrase |
+| `-draft`, `-"old plan"`, `-#tag` | do not match the clause after the `-` |
+| `#rust`, `tag:rust`, `tag:"my tag"` | have this tag (whole name) |
+| `color:blue` | have this paper color: `yellow`, `green`, `blue`, `pink`, `purple` or `gray` |
+| `is:pinned` | are pinned |
+| `is:tile` | are open as a desktop tile |
+| `has:todo` | have any task item |
+| `has:open` / `has:done` | have an unchecked / a checked task item |
+| `cat:work`, `category:"my work"` | are in this category (whole name) |
+| `cat:""` | have no category |
+
+A `key:value` clause that is not listed, such as `12:30` or `std::io`, is
+searched as plain text.
+
+Tags are part of the note's Markdown, not of the metadata sidecar:
+
+- **Inline**: `#tag` in prose, made of letters, digits, `-`, `_` and `/`,
+  starting with a letter or digit. The `#` must start the line or follow a
+  space, an opening bracket, CJK punctuation or one of `) ] } ! , ;`. Code, links, raw
+  HTML, an escaped `\#` and hex colors such as `#fff` are not tags.
+- **Front matter**: a top-level YAML `tags:` entry, as `[a, b]`, as a `- a`
+  list or as comma-separated text.
 
 ### CLI and MCP server for scripts and AI agents (`floret-cli` & `floret-mcp`)
 
@@ -324,6 +378,7 @@ view the full in-app shortcut reference in *Settings → Shortcuts*.
 | `F1` | About | Anywhere |
 | `Ctrl/Cmd+=` / `-` / `0` | Zoom interface in / out / reset to 100 % | Anywhere |
 | `Ctrl/Cmd+Q` | Quit | Anywhere |
+| `Ctrl/Cmd+J` | Command palette / quick switcher | Main window |
 | `Ctrl/Cmd+1` / `2` / `3` | Edit / Split / Preview | Main window |
 | `Ctrl/Cmd+F` | Search notes (find in note while the editor has focus) | Main window |
 | `Alt+Up` / `Alt+Down` | Previous / next note in sidebar | Main window |
@@ -340,6 +395,7 @@ view the full in-app shortcut reference in *Settings → Shortcuts*.
 | `Ctrl/Cmd+E` | Toggle inline editing | Desktop tile |
 | `Esc` | Finish inline editing | Desktop tile |
 | `Ctrl/Cmd+Enter` | Open in main window | Desktop tile |
+| `Ctrl/Cmd+Shift+S` | Roll tile up or down | Desktop tile |
 | `Ctrl/Cmd+Shift+P` | Toggle always on top | Desktop tile |
 | `Ctrl/Cmd+Shift+D` | Toggle pin to desktop | Desktop tile |
 | `Ctrl/Cmd+Alt+=` / `-` | Increase / decrease tile opacity | Desktop tile |
@@ -349,7 +405,7 @@ view the full in-app shortcut reference in *Settings → Shortcuts*.
 | `Ctrl/Cmd+Shift+O` | Open quick note in main window | Quick note |
 | `Ctrl/Cmd+S` | Save now | Editor, main window |
 | `Ctrl/Cmd+B` / `I` / `Shift+X` | Bold / italic / strikethrough | Editor |
-| ``Ctrl+` `` / `Ctrl/Cmd+Shift+K` | Inline code / code block (`Ctrl` on every OS) | Editor |
+| ``Ctrl+` `` / `Ctrl/Cmd+Shift+K` | Inline code / code block (inline code uses `Ctrl` on every OS) | Editor |
 | `Ctrl/Cmd+K` / `Shift+H` | Insert link / toggle heading | Editor |
 | `Ctrl/Cmd+Shift+8` / `7` / `L` / `.` | Bullet / ordered / task list / blockquote | Editor |
 | `Ctrl/Cmd+Shift+I` / `Shift+V` | Insert image / paste image from clipboard | Editor |

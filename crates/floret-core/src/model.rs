@@ -445,6 +445,11 @@ impl Note {
         }
     }
 
+    /// Whether nobody wrote anything in the note: no text and no title.
+    pub fn is_blank(&self) -> bool {
+        self.body.trim().is_empty() && self.title_override.is_none()
+    }
+
     pub fn is_uncategorized(&self) -> bool {
         self.category.is_empty()
     }

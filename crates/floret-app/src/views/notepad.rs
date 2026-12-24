@@ -67,17 +67,23 @@ impl Focusable for QuickNoteView {
 
 /// Saves pending edits, then drops the note if it is still empty, so an
 /// abandoned quick note leaves nothing behind. A note shown as a tile stays
-/// even when empty. Runs on window close and on app quit (quitting never
-/// asks windows whether they should close).
+/// even when empty, and so does one whose text could not be saved yet. Runs on
+/// window close and on app quit (quitting never asks windows whether they
+/// should close).
 fn finish(editor: &WeakEntity<NoteEditorPane>, note_id: NoteId, cx: &mut App) {
-    editor.update(cx, |editor, cx| editor.flush(cx)).ok();
+    editor
+        .update(cx, |editor, cx| {
+            editor.flush(cx);
+            editor.hand_over_unsaved(cx);
+        })
+        .ok();
     let state = FloretAppGlobal::state(cx);
     let pinned_as_tile = state
         .read(cx)
         .note(note_id)
         .is_some_and(|note| note.tile_open);
     if !pinned_as_tile {
-        state.update(cx, |state, cx| state.discard_note_if_empty(note_id, cx));
+        state.update(cx, |state, cx| state.discard_note_if_blank(note_id, cx));
     }
 }
 
@@ -136,6 +142,11 @@ impl QuickNoteView {
     ) {
         match event {
             AppEvent::ConfigChanged => window.set_window_title(tr(cx, TextKey::QuickNote)),
+            // Deleted from another window or by another process: there is
+            // nothing left to show or to write to.
+            AppEvent::NotesChanged if self.app.read(cx).note(self.note_id).is_none() => {
+                window.remove_window();
+            }
             AppEvent::Toast { message, is_error } if window.is_window_active() => {
                 show_window_toast(message.clone(), *is_error, window, cx);
             }
@@ -346,5 +357,65 @@ impl Render for QuickNoteView {
             .child(toolbar)
             .child(div().flex_1().min_h_0().px_1().child(self.editor.clone()))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use floret_core::storage::NoteStore as _;
+    use gpui_kit::{AnyWindowHandle, TestAppContext};
+
+    use super::*;
+    use crate::state::SAVE_RETRY_DELAY;
+    use crate::test_app::{TestApp, close, view};
+
+    fn open(app: &TestApp, cx: &mut TestAppContext) -> (AnyWindowHandle, NoteId) {
+        cx.update(|cx| open_quick_note_window(None, cx));
+        cx.run_until_parked();
+        let window = app
+            .state
+            .read_with(cx, |state, _| state.windows.quick_note_windows[0]);
+        let note = view::<QuickNoteView>(window, cx).read_with(cx, |view, _| view.note_id);
+        (window, note)
+    }
+
+    #[gpui_kit::test]
+    fn a_quick_note_is_kept_only_if_something_was_written(cx: &mut TestAppContext) {
+        let app = TestApp::start(&["existing"], cx);
+        let (window, blank) = open(&app, cx);
+        cx.dispatch_action(window, CloseWindow);
+        cx.run_until_parked();
+        assert!(app.other_process().load(blank).is_err(), "nothing written");
+
+        let (window, written) = open(&app, cx);
+        cx.simulate_input(window, "milk");
+        cx.dispatch_action(window, CloseWindow);
+        cx.run_until_parked();
+        assert_eq!(app.body_on_disk(written), "milk");
+    }
+
+    #[gpui_kit::test]
+    fn a_quick_note_that_cannot_be_saved_yet_is_not_discarded(cx: &mut TestAppContext) {
+        let app = TestApp::start(&["existing"], cx);
+        let (window, note) = open(&app, cx);
+        cx.simulate_input(window, "milk");
+        app.refuse_saves(true, cx);
+        cx.dispatch_action(window, CloseWindow);
+        cx.run_until_parked();
+        app.refuse_saves(false, cx);
+        app.wait(SAVE_RETRY_DELAY, cx);
+        assert_eq!(app.body_on_disk(note), "milk");
+    }
+
+    #[gpui_kit::test]
+    fn the_window_closes_when_its_note_is_deleted(cx: &mut TestAppContext) {
+        let app = TestApp::start(&["existing"], cx);
+        let main = app.open_main(cx);
+        let (_, note) = open(&app, cx);
+        app.delete_elsewhere(note, cx);
+        app.state.read_with(cx, |state, _| {
+            assert!(state.windows.quick_note_windows.is_empty());
+        });
+        close(main, cx);
     }
 }

@@ -28,7 +28,6 @@ gpui_kit::assets::icon_assets!(
         Download,
         Eraser,
         FilePlus,
-        Flower2,
         FolderInput,
         FolderPlus,
         Heading,
@@ -161,7 +160,6 @@ mod tests {
     fn extra_icons_and_component_icons_both_load() {
         for icon in [
             Lucide::Pin,
-            Lucide::Flower2,
             Lucide::ListTodo,
             Lucide::Trash,
             // Tile, quick-note, settings and about windows.

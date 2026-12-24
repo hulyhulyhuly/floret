@@ -9,6 +9,10 @@
 //! event loop, so the app drains them with [`poll_menu_commands`] and
 //! [`poll_tray_clicks`] from a short repeating timer on the main thread; both
 //! return immediately and never block it.
+//!
+//! Creating an icon does not mean anyone shows it: stock GNOME has no
+//! StatusNotifierItem host, and the ksni backend succeeds anyway (it registers
+//! once a host appears). Ask [`host_available`] before relying on the tray.
 
 use std::f32::consts::{FRAC_PI_2, TAU};
 
@@ -286,6 +290,303 @@ fn blossom_color(x: f32, y: f32) -> Option<Rgb> {
     Some(color)
 }
 
+/// Whether something on this desktop shows tray icons right now, so that a
+/// [`TrayHandle`] is a way back into the app.
+///
+/// Always true on Windows and macOS. On Linux it asks the session bus for a
+/// StatusNotifierItem host, which may start after Floret or go away, so call
+/// it when the answer is needed. The answer is cached for a second, the call
+/// gives up after 200 ms, and no answer counts as no host: a window too many
+/// is better than an unreachable process.
+pub fn host_available() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        sni_host::available()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
+/// Whether the surface tray icons sit on is dark, which decides the icon
+/// variant. It belongs to the shell, not to Floret's theme.
+///
+/// `system_is_dark` is the OS app appearance, the answer wherever the shell
+/// has no setting of its own.
+///
+/// - Windows: the taskbar follows `SystemUsesLightTheme`, which the "Custom"
+///   color mode sets independently of the app appearance.
+/// - macOS: the menu bar follows the system appearance.
+/// - Linux: GNOME's top bar is dark in both appearances; other desktops
+///   follow the system appearance.
+pub fn surface_is_dark(system_is_dark: bool) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows_surface::is_dark(windows_surface::PERSONALIZE_KEY, system_is_dark)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        system_is_dark
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_surface_is_dark(
+            std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref(),
+            system_is_dark,
+        )
+    }
+}
+
+/// `desktop` is `$XDG_CURRENT_DESKTOP`, a colon-separated list such as
+/// `ubuntu:GNOME`.
+#[cfg(any(target_os = "linux", test))]
+fn linux_surface_is_dark(desktop: Option<&str>, system_is_dark: bool) -> bool {
+    let gnome = desktop.is_some_and(|names| {
+        names
+            .split(':')
+            .any(|name| name.eq_ignore_ascii_case("GNOME"))
+    });
+    gnome || system_is_dark
+}
+
+#[cfg(target_os = "windows")]
+mod windows_surface {
+    use std::ptr;
+
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+
+    use crate::win32::to_wide;
+
+    pub(super) const PERSONALIZE_KEY: &str =
+        r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+    pub(super) const VALUE_NAME: &str = "SystemUsesLightTheme";
+
+    /// `key` is `HKCU`-relative; tests pass a scratch key.
+    pub(super) fn is_dark(key: &str, system_is_dark: bool) -> bool {
+        let key = to_wide(key);
+        let name = to_wide(VALUE_NAME);
+        let mut value = 0u32;
+        let mut size = 4u32;
+        // SAFETY: both strings are NUL-terminated, and `value` provides the
+        // `size` bytes a REG_DWORD needs; other types are refused by the flag.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                name.as_ptr(),
+                RRF_RT_REG_DWORD,
+                ptr::null_mut(),
+                (&raw mut value).cast(),
+                &mut size,
+            )
+        };
+        if status == ERROR_SUCCESS {
+            value == 0
+        } else {
+            system_is_dark
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod sni_host {
+    use std::sync::{Mutex, PoisonError, mpsc};
+    use std::time::{Duration, Instant};
+
+    const WATCHER: &str = "org.kde.StatusNotifierWatcher";
+    const WATCHER_PATH: &str = "/StatusNotifierWatcher";
+
+    /// Longest the caller (often the UI thread) waits; a healthy bus answers
+    /// in a few milliseconds.
+    const QUERY_TIMEOUT: Duration = Duration::from_millis(200);
+    /// Views ask on every frame; the bus need not be asked that often.
+    const CACHE_TTL: Duration = Duration::from_secs(1);
+
+    pub(super) fn available() -> bool {
+        static CACHE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+        // Held across the query, so concurrent callers share one.
+        let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((asked, answer)) = *cache
+            && asked.elapsed() < CACHE_TTL
+        {
+            return answer;
+        }
+        let answer = query_within(None, QUERY_TIMEOUT);
+        *cache = Some((Instant::now(), answer));
+        answer
+    }
+
+    /// Queries the bus at `address` (the session bus when `None`) on a helper
+    /// thread, so that even a bus that never completes the handshake cannot
+    /// hold the caller longer than `timeout`.
+    fn query_within(address: Option<String>, timeout: Duration) -> bool {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let spawned = std::thread::Builder::new()
+            .name("floret-tray-host".to_owned())
+            .spawn(move || {
+                // The receiver is gone if this took too long.
+                let _ = sender.send(zbus::block_on(query(address, timeout)));
+            });
+        if let Err(error) = spawned {
+            tracing::warn!(%error, "could not look for a tray host");
+            return false;
+        }
+        match receiver.recv_timeout(timeout) {
+            Ok(Ok(registered)) => registered,
+            Ok(Err(error)) => {
+                tracing::debug!(%error, "no tray host");
+                false
+            }
+            Err(_) => {
+                tracing::warn!("the session bus did not answer in time; assuming no tray");
+                false
+            }
+        }
+    }
+
+    async fn query(address: Option<String>, timeout: Duration) -> zbus::Result<bool> {
+        let builder = match address {
+            Some(address) => zbus::connection::Builder::address(address.as_str())?,
+            None => zbus::connection::Builder::session()?,
+        };
+        let connection = builder.method_timeout(timeout).build().await?;
+        // Asked first: a property read on an unowned name could activate a
+        // service instead of just saying that nothing is there.
+        let owned: bool = connection
+            .call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "NameHasOwner",
+                &(WATCHER,),
+            )
+            .await?
+            .body()
+            .deserialize()?;
+        if !owned {
+            return Ok(false);
+        }
+        let value: zbus::zvariant::OwnedValue = connection
+            .call_method(
+                Some(WATCHER),
+                WATCHER_PATH,
+                Some("org.freedesktop.DBus.Properties"),
+                "Get",
+                &(WATCHER, "IsStatusNotifierHostRegistered"),
+            )
+            .await?
+            .body()
+            .deserialize()?;
+        Ok(bool::try_from(value)?)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::io::{BufRead as _, BufReader};
+        use std::process::{Child, Command, Stdio};
+
+        use super::*;
+
+        const PATIENCE: Duration = Duration::from_secs(5);
+
+        /// A private bus, so the user's session is never touched.
+        struct PrivateBus {
+            daemon: Child,
+            address: String,
+        }
+
+        impl PrivateBus {
+            /// `None` where `dbus-daemon` is not installed.
+            fn start() -> Option<Self> {
+                let mut daemon = Command::new("dbus-daemon")
+                    .args(["--session", "--nofork", "--print-address"])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .ok()?;
+                let mut address = String::new();
+                BufReader::new(daemon.stdout.take()?)
+                    .read_line(&mut address)
+                    .ok()?;
+                Some(Self {
+                    daemon,
+                    address: address.trim().to_owned(),
+                })
+            }
+        }
+
+        impl Drop for PrivateBus {
+            fn drop(&mut self) {
+                let _ = self.daemon.kill();
+                let _ = self.daemon.wait();
+            }
+        }
+
+        struct Watcher {
+            host_registered: bool,
+        }
+
+        #[zbus::interface(name = "org.kde.StatusNotifierWatcher")]
+        impl Watcher {
+            #[zbus(property)]
+            fn is_status_notifier_host_registered(&self) -> bool {
+                self.host_registered
+            }
+        }
+
+        fn serve(address: &str, host_registered: bool) -> zbus::Connection {
+            zbus::block_on(async {
+                zbus::connection::Builder::address(address)?
+                    .serve_at(WATCHER_PATH, Watcher { host_registered })?
+                    .name(WATCHER)?
+                    .build()
+                    .await
+            })
+            .expect("serve a fake watcher")
+        }
+
+        #[test]
+        fn a_host_needs_an_owned_watcher_that_says_so() {
+            let Some(bus) = PrivateBus::start() else {
+                tracing::warn!("dbus-daemon unavailable; skipping");
+                return;
+            };
+            let ask = || query_within(Some(bus.address.clone()), PATIENCE);
+            assert!(!ask(), "no watcher");
+
+            let without_host = serve(&bus.address, false);
+            assert!(!ask(), "watcher without a host");
+            zbus::block_on(without_host.close()).expect("close");
+
+            let with_host = serve(&bus.address, true);
+            assert!(ask(), "watcher with a host");
+            zbus::block_on(with_host.close()).expect("close");
+            assert!(!ask(), "the watcher went away");
+        }
+
+        #[test]
+        fn an_unreachable_or_silent_bus_means_no_host() {
+            assert!(!query_within(
+                Some("unix:path=/nonexistent/floret-test-bus".to_owned()),
+                PATIENCE
+            ));
+
+            // Accepts connections but never answers the handshake.
+            let dir = tempfile::tempdir().expect("temp dir");
+            let path = dir.path().join("bus");
+            let _listener = std::os::unix::net::UnixListener::bind(&path).expect("bind");
+            let started = Instant::now();
+            assert!(!query_within(
+                Some(format!("unix:path={}", path.display())),
+                QUERY_TIMEOUT
+            ));
+            assert!(started.elapsed() < PATIENCE);
+        }
+    }
+}
+
 /// Everything needed to build the tray icon.
 #[derive(Debug, Clone)]
 pub struct TraySpec {
@@ -509,6 +810,55 @@ mod tests {
             position: PhysicalPosition::new(0.0, 0.0),
             rect: Rect::default(),
         }));
+    }
+
+    #[test]
+    fn gnome_top_bar_is_dark_in_either_appearance() {
+        for gnome in ["GNOME", "ubuntu:GNOME", "pop:gnome"] {
+            assert!(linux_surface_is_dark(Some(gnome), false), "{gnome}");
+        }
+        for other in [None, Some(""), Some("KDE"), Some("X-Cinnamon")] {
+            assert!(!linux_surface_is_dark(other, false), "{other:?}");
+            assert!(linux_surface_is_dark(other, true), "{other:?}");
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn taskbar_surface_follows_its_own_registry_value() {
+        use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+        use windows_sys::Win32::System::Registry::{
+            HKEY_CURRENT_USER, REG_DWORD, RegDeleteTreeW, RegSetKeyValueW,
+        };
+
+        use super::windows_surface::{VALUE_NAME, is_dark};
+        use crate::win32::to_wide;
+
+        let scratch = format!(r"Software\floret-test-{}", uuid::Uuid::now_v7().simple());
+        // Missing value: the app appearance decides.
+        assert!(is_dark(&scratch, true));
+        assert!(!is_dark(&scratch, false));
+
+        let (key, name) = (to_wide(&scratch), to_wide(VALUE_NAME));
+        for (light_theme, dark) in [(0u32, true), (1, false)] {
+            // SAFETY: NUL-terminated strings and a four byte REG_DWORD.
+            let status = unsafe {
+                RegSetKeyValueW(
+                    HKEY_CURRENT_USER,
+                    key.as_ptr(),
+                    name.as_ptr(),
+                    REG_DWORD,
+                    (&raw const light_theme).cast(),
+                    4,
+                )
+            };
+            assert_eq!(status, ERROR_SUCCESS);
+            for system_is_dark in [false, true] {
+                assert_eq!(is_dark(&scratch, system_is_dark), dark);
+            }
+        }
+        // SAFETY: deletes only the scratch key created above.
+        unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, key.as_ptr()) };
     }
 
     #[test]

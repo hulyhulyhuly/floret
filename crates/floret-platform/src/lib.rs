@@ -25,6 +25,11 @@ pub mod window_ext;
 #[cfg(target_os = "windows")]
 mod win32;
 
+/// Floret's freedesktop desktop id. Linux docks match a window to its
+/// `<id>.desktop` entry by the window's `app_id`, and load the icon installed
+/// under the same name. Distinct from the data-folder / IPC identifier.
+pub const DESKTOP_ID: &str = "dev.floret.Floret";
+
 /// Desktop operating systems Floret supports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Os {
@@ -101,6 +106,9 @@ pub enum PlatformError {
     #[error("invalid window handle: {0}")]
     InvalidWindowHandle(&'static str),
 
+    #[error("{0} is only possible on the main thread")]
+    NotMainThread(&'static str),
+
     #[error("filesystem watcher error: {0}")]
     Watcher(#[from] notify::Error),
 
@@ -133,6 +141,23 @@ mod tests {
             Os::Linux
         };
         assert_eq!(Os::current(), expected);
+    }
+
+    #[test]
+    fn shipped_desktop_entry_matches_the_desktop_id() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/linux")
+            .join(format!("{DESKTOP_ID}.desktop"));
+        let entry = std::fs::read_to_string(&path).expect("the entry is named after the id");
+        let value = |key: &str| {
+            entry
+                .lines()
+                .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+        };
+        assert_eq!(value("StartupWMClass"), Some(DESKTOP_ID));
+        assert_eq!(value("Icon"), Some(DESKTOP_ID));
+        // The command line takes a single file.
+        assert_eq!(value("Exec"), Some("floret %f"));
     }
 
     #[test]

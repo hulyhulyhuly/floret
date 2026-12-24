@@ -5,6 +5,7 @@
 
 use std::fs;
 use std::io::Write as _;
+use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -189,6 +190,10 @@ fn ignored_files_produce_zero_events() {
     fs::create_dir_all(&images_dir).expect("create images dir");
 
     let watcher = DataDirWatcher::new(dir.path(), Duration::from_millis(50)).expect("start watch");
+    // macOS may still deliver the creation of `notes/` and `meta/` above,
+    // which counts as a change.
+    thread::sleep(Duration::from_millis(500));
+    let _ = watcher.drain();
 
     fs::write(dir.path().join(".floret.lock"), b"lock").expect("write lock");
     fs::write(dir.path().join(".floret-moved"), b"moved").expect("write moved marker");
@@ -251,6 +256,115 @@ fn tracks_subdirectories_created_after_watcher_starts() {
     assert_eq!(
         wait_for_event(&watcher, EVENT_TIMEOUT),
         Some(WatchEvent::DataChanged)
+    );
+}
+
+/// Waits out trailing events and a health check, then clears what is pending.
+fn settle(watcher: &DataDirWatcher) {
+    thread::sleep(Duration::from_millis(1500));
+    let _ = watcher.drain();
+}
+
+#[test]
+fn swapping_in_a_populated_notes_directory_triggers_data_changed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let notes_dir = dir.path().join("notes");
+    let restored = dir.path().join("notes.restored");
+    fs::create_dir_all(&notes_dir).expect("create notes dir");
+    fs::create_dir_all(&restored).expect("create restored dir");
+    fs::write(restored.join("restored.md"), "restored").expect("write restored note");
+
+    let watcher = DataDirWatcher::new(dir.path(), Duration::from_millis(50)).expect("start watch");
+
+    fs::rename(&notes_dir, dir.path().join("notes.old")).expect("move notes away");
+    fs::rename(&restored, &notes_dir).expect("move restored notes in");
+    assert_eq!(
+        wait_for_event(&watcher, EVENT_TIMEOUT),
+        Some(WatchEvent::DataChanged),
+        "swapping the notes directory should trigger DataChanged"
+    );
+
+    settle(&watcher);
+    fs::write(notes_dir.join("after.md"), "after").expect("write into swapped dir");
+    assert_eq!(
+        wait_for_event(&watcher, EVENT_TIMEOUT),
+        Some(WatchEvent::DataChanged),
+        "the swapped-in directory must be watched"
+    );
+}
+
+/// Takes the data directory away. Renaming is preferred because it leaves the
+/// watched directory alive; should the OS refuse to rename a directory that
+/// has an open watch handle, delete it instead, which loses the watch too.
+fn take_away(data: &Path, aside: &Path) {
+    if fs::rename(data, aside).is_err() {
+        fs::remove_dir_all(data).expect("remove data dir");
+    }
+}
+
+#[test]
+fn replacing_the_data_directory_re_establishes_the_watch() {
+    let parent = tempfile::tempdir().expect("tempdir");
+    let data = parent.path().join("data");
+    let notes_dir = data.join("notes");
+    fs::create_dir_all(&notes_dir).expect("create notes dir");
+
+    let watcher = DataDirWatcher::new(&data, Duration::from_millis(50)).expect("start watch");
+
+    take_away(&data, &parent.path().join("aside"));
+    fs::create_dir_all(&notes_dir).expect("recreate data dir");
+    fs::write(notes_dir.join("one.md"), "one").expect("write note");
+    assert_eq!(
+        wait_for_event(&watcher, EVENT_TIMEOUT),
+        Some(WatchEvent::DataChanged),
+        "a replaced data directory should trigger DataChanged"
+    );
+
+    settle(&watcher);
+    fs::write(notes_dir.join("two.md"), "two").expect("write another note");
+    assert_eq!(
+        wait_for_event(&watcher, EVENT_TIMEOUT),
+        Some(WatchEvent::DataChanged),
+        "the new data directory must be watched"
+    );
+}
+
+#[test]
+fn a_data_directory_that_stays_away_is_picked_up_when_it_returns() {
+    let parent = tempfile::tempdir().expect("tempdir");
+    let data = parent.path().join("data");
+    fs::create_dir(&data).expect("create data dir");
+
+    let watcher = DataDirWatcher::new(&data, Duration::from_millis(50)).expect("start watch");
+
+    take_away(&data, &parent.path().join("aside"));
+    // Long enough for several failed attempts.
+    thread::sleep(Duration::from_millis(2500));
+    let _ = watcher.drain();
+
+    fs::create_dir(&data).expect("recreate data dir");
+    assert_eq!(
+        wait_for_event(&watcher, Duration::from_secs(10)),
+        Some(WatchEvent::DataChanged)
+    );
+}
+
+#[test]
+fn dropping_watcher_is_prompt_while_the_directory_is_missing() {
+    let parent = tempfile::tempdir().expect("tempdir");
+    let data = parent.path().join("data");
+    fs::create_dir(&data).expect("create data dir");
+
+    let watcher = DataDirWatcher::new(&data, Duration::from_millis(50)).expect("start watch");
+    take_away(&data, &parent.path().join("aside"));
+    thread::sleep(Duration::from_millis(2500));
+
+    let started = Instant::now();
+    drop(watcher);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "drop took {elapsed:?}"
     );
 }
 

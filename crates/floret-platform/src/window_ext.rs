@@ -170,6 +170,7 @@ pub unsafe fn apply_hints_to_raw_handle(
 #[cfg(target_os = "windows")]
 mod win32 {
     use std::io;
+    use std::time::Duration;
 
     use raw_window_handle::RawWindowHandle;
     use windows_sys::Win32::Foundation::{HWND, SetLastError};
@@ -244,6 +245,23 @@ mod win32 {
         result
     }
 
+    /// Pauses before each further attempt at a topmost change that did not
+    /// take. Short and few, because this runs on the UI thread: 30 ms in total.
+    const LAYER_RETRY_DELAYS: [Duration; 5] = [
+        Duration::ZERO,
+        Duration::from_millis(2),
+        Duration::from_millis(4),
+        Duration::from_millis(8),
+        Duration::from_millis(16),
+    ];
+
+    /// Moves the window to `layer` and checks that it arrived.
+    ///
+    /// `SetWindowPos` can report success and still leave `WS_EX_TOPMOST`
+    /// unchanged (observed on Windows 11): when another window, of this or any
+    /// other process, changes the z-order at the same moment, and for a window
+    /// that was never z-ordered before. Waiting alone does not help; asking
+    /// again, passing through `HWND_NOTOPMOST`, does.
     fn apply_layer(hwnd: HWND, layer: WindowLayer, flags: u32) -> Result<()> {
         let insert_after = match layer {
             WindowLayer::Normal => HWND_NOTOPMOST,
@@ -255,19 +273,25 @@ mod win32 {
         if is_topmost(hwnd)? == want_topmost {
             return Ok(());
         }
-        if want_topmost {
-            // Observed on Windows 11: SetWindowPos can report success yet
-            // ignore HWND_TOPMOST for a window that was never z-ordered
-            // before; passing through HWND_NOTOPMOST once makes it stick.
-            let base = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
-            set_window_pos(hwnd, HWND_NOTOPMOST, base)?;
-            set_window_pos(hwnd, HWND_TOPMOST, base)?;
-            if is_topmost(hwnd)? {
+
+        let base = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        for delay in LAYER_RETRY_DELAYS {
+            std::thread::sleep(delay);
+            if want_topmost {
+                set_window_pos(hwnd, HWND_NOTOPMOST, base)?;
+            }
+            set_window_pos(hwnd, insert_after, base)?;
+            if is_topmost(hwnd)? == want_topmost {
                 return Ok(());
             }
         }
+        // SAFETY: read-only query; an invalid handle just yields FALSE.
+        let visible = unsafe { IsWindowVisible(hwnd) } != 0;
         Err(io::Error::other(format!(
-            "the window manager did not apply the {layer:?} layer"
+            "the window manager did not apply the {layer:?} layer after {} attempts \
+             (extended style {:#010x}, visible: {visible})",
+            LAYER_RETRY_DELAYS.len() + 1,
+            read_ex_style(hwnd)?,
         ))
         .into())
     }
@@ -540,6 +564,7 @@ mod tests {
     mod win32 {
         use std::num::NonZeroIsize;
         use std::ptr;
+        use std::sync::{Mutex, MutexGuard, PoisonError};
 
         use raw_window_handle::{HandleError, Win32WindowHandle, WindowHandle};
         use windows_sys::Win32::Foundation::HWND;
@@ -552,11 +577,17 @@ mod tests {
         use super::*;
         use crate::win32::to_wide;
 
+        /// Windows that change the z-order at the same moment disturb each
+        /// other (see `apply_layer`), so the tests owning one take turns.
+        static WINDOW_TESTS: Mutex<()> = Mutex::new(());
+
         /// A hidden, never-shown popup owned by the test thread.
-        struct TestWindow(HWND);
+        struct TestWindow(HWND, #[allow(dead_code)] MutexGuard<'static, ()>);
 
         impl TestWindow {
             fn new() -> Self {
+                // A test that failed while holding the lock must not fail the rest.
+                let turn = WINDOW_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
                 let class = to_wide("STATIC");
                 // SAFETY: the system "STATIC" class needs no registration or
                 // instance handle; every other argument is a plain value.
@@ -577,7 +608,7 @@ mod tests {
                     )
                 };
                 assert!(!hwnd.is_null(), "{}", std::io::Error::last_os_error());
-                Self(hwnd)
+                Self(hwnd, turn)
             }
 
             fn ex_style(&self) -> u32 {

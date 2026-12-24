@@ -12,6 +12,7 @@ default-members = ["crates/floret-app"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.100"
 license = "MIT"
 authors = ["Huly"]
 repository = "https://github.com/hulyhulyhuly/floret"

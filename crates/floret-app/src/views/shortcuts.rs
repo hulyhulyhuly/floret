@@ -4,7 +4,13 @@
 //! the next key combination pressed. A recorded combination is checked
 //! against Floret's other shortcuts, then registered with the OS before it
 //! is saved: if registration fails (another app owns it), the working
-//! shortcut stays and the error shows inline.
+//! shortcut stays and the error shows inline. A configured shortcut the OS
+//! refused earlier (at startup) is marked in its row and retried when it is
+//! recorded again.
+//!
+//! While recording, the window's keystrokes are intercepted: GPUI dispatches
+//! key bindings before key listeners, so a listener would never see a
+//! combination the app binds (`Ctrl+Q` would quit instead).
 
 use floret_core::config::HotkeyConfig;
 use floret_core::i18n::TextKey;
@@ -13,14 +19,15 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, Context, FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyDownEvent,
+    App, Context, FocusHandle, Focusable, InteractiveElement as _, IntoElement, Keystroke,
     Modifiers, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
     Styled as _, Subscription, Window, div,
 };
 
 use crate::assets::Lucide;
 use crate::platform_runtime::{
-    configured_hotkey, configured_hotkey_mut, rebind_hotkey, resume_hotkeys, suspend_hotkeys,
+    configured_hotkey, configured_hotkey_mut, hotkey_registered, rebind_hotkey, resume_hotkeys,
+    suspend_hotkeys,
 };
 use crate::state::FloretAppGlobal;
 use crate::text::{AppText, tr, tr_app, tr_app_fmt};
@@ -63,6 +70,33 @@ pub fn accelerator_for(modifiers: &Modifiers, key: &str) -> Result<String, Recor
     }
     parts.push(&key_token);
     Ok(parts.join("+"))
+}
+
+/// What a keystroke means to a recorder that is listening.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Recorded {
+    /// Escape alone: stop and keep the current shortcut.
+    Cancel,
+    /// A modifier released on its own, which GPUI also reports as a keystroke:
+    /// keep listening.
+    Ignore,
+    Apply(String),
+    /// Explain why the combination will not do and keep listening.
+    Reject(RecordError),
+}
+
+/// Interprets a keystroke pressed while recording.
+pub fn record_keystroke(keystroke: &Keystroke) -> Recorded {
+    if keystroke.is_modifier_key() {
+        return Recorded::Ignore;
+    }
+    if keystroke.key == "escape" && !keystroke.modifiers.modified() {
+        return Recorded::Cancel;
+    }
+    match accelerator_for(&keystroke.modifiers, &keystroke.key) {
+        Ok(accelerator) => Recorded::Apply(accelerator),
+        Err(error) => Recorded::Reject(error),
+    }
 }
 
 /// GPUI key name (lowercase, e.g. `a`, `f5`, `pageup`, `-`) to the token
@@ -172,7 +206,11 @@ pub fn action_label(action: HotkeyAction) -> TextKey {
 /// One shortcut row: key caps, record, disable and reset.
 pub struct ShortcutEditor {
     action: HotkeyAction,
-    recording: bool,
+    /// The keystroke interceptor, present exactly while recording.
+    recording: Option<Subscription>,
+    /// The OS does not hold the configured shortcut. Kept across recordings,
+    /// during which every shortcut is suspended and the state is unknown.
+    unregistered: bool,
     error: Option<SharedString>,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -188,18 +226,25 @@ impl ShortcutEditor {
     pub fn new(action: HotkeyAction, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         let subscriptions = vec![
-            // Clicking elsewhere cancels a recording.
+            // Moving focus away cancels a recording.
             cx.on_blur(&focus_handle, window, |this, _, cx| this.stop_recording(cx)),
-            // So does closing Settings mid-recording.
+            // So does switching to another window, which keeps focus here.
+            cx.observe_window_activation(window, |this, window, cx| {
+                if !window.is_window_active() {
+                    this.stop_recording(cx);
+                }
+            }),
+            // And closing Settings mid-recording.
             cx.on_release(|this, cx| {
-                if this.recording {
+                if this.recording.take().is_some() {
                     resume_hotkeys(cx);
                 }
             }),
         ];
         Self {
             action,
-            recording: false,
+            recording: None,
+            unregistered: false,
             error: None,
             focus_handle,
             _subscriptions: subscriptions,
@@ -207,10 +252,21 @@ impl ShortcutEditor {
     }
 
     fn start_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.recording {
+        if self.recording.is_none() {
             // Floret's own shortcuts would fire instead of being recorded.
             suspend_hotkeys(cx);
-            self.recording = true;
+            let this = cx.weak_entity();
+            let recorder_window = window.window_handle();
+            self.recording = Some(cx.intercept_keystrokes(move |event, window, cx| {
+                // Interceptors see the keystrokes of every window.
+                if window.window_handle() != recorder_window {
+                    return;
+                }
+                this.update(cx, |this, cx| {
+                    this.on_keystroke(&event.keystroke, window, cx);
+                })
+                .ok();
+            }));
         }
         self.error = None;
         window.focus(&self.focus_handle, cx);
@@ -218,27 +274,25 @@ impl ShortcutEditor {
     }
 
     fn stop_recording(&mut self, cx: &mut Context<Self>) {
-        if self.recording {
-            self.recording = false;
+        if self.recording.take().is_some() {
             resume_hotkeys(cx);
             cx.notify();
         }
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.recording {
-            return;
-        }
-        // While recording, keys belong to the recorder, not to app bindings.
-        cx.stop_propagation();
-        let keystroke = &event.keystroke;
-        if keystroke.key == "escape" && !keystroke.modifiers.modified() {
+    fn on_keystroke(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
+        // Never swallow keys meant for something else.
+        if !self.focus_handle.is_focused(window) {
             self.stop_recording(cx);
             return;
         }
-        match accelerator_for(&keystroke.modifiers, &keystroke.key) {
-            Ok(accelerator) => self.apply(Some(accelerator), cx),
-            Err(error) => {
+        // Keys belong to the recorder, not to app bindings.
+        cx.stop_propagation();
+        match record_keystroke(keystroke) {
+            Recorded::Ignore => {}
+            Recorded::Cancel => self.stop_recording(cx),
+            Recorded::Apply(accelerator) => self.apply(Some(accelerator), cx),
+            Recorded::Reject(error) => {
                 let key = match error {
                     RecordError::NeedsModifier => AppText::ShortcutNeedsModifier,
                     RecordError::UnsupportedKey => AppText::ShortcutUnsupportedKey,
@@ -257,11 +311,11 @@ impl ShortcutEditor {
         cx.notify();
         let state = FloretAppGlobal::state(cx);
         let mut config = state.read(cx).config().clone();
-        if configured_hotkey(&config.hotkeys, self.action) == accelerator.as_deref() {
-            self.error = None;
-            return;
-        }
-        if let Some(accelerator) = &accelerator
+        // An unchanged choice needs no save, but is still registered below: the
+        // OS may have refused it at startup, and recording it again retries.
+        let unchanged = configured_hotkey(&config.hotkeys, self.action) == accelerator.as_deref();
+        if !unchanged
+            && let Some(accelerator) = &accelerator
             && let Some(other) = conflicting_action(&config.hotkeys, self.action, accelerator)
         {
             let other = tr(cx, action_label(other));
@@ -273,6 +327,10 @@ impl ShortcutEditor {
         if let Err(error) = rebind_hotkey(self.action, accelerator.as_deref(), cx) {
             self.error =
                 Some(tr_app_fmt(cx, AppText::ShortcutRejected, &[("error", &error)]).into());
+            return;
+        }
+        if unchanged {
+            self.error = None;
             return;
         }
         let previous = std::mem::replace(
@@ -309,8 +367,13 @@ impl Render for ShortcutEditor {
         let current = configured_hotkey(&config.hotkeys, self.action).map(str::to_owned);
         let default = configured_hotkey(&HotkeyConfig::default(), self.action).map(str::to_owned);
         let focused = self.focus_handle.is_focused(window);
+        let recording = self.recording.is_some();
+        if let Some(registered) = hotkey_registered(self.action, cx) {
+            self.unregistered = !registered;
+        }
+        let unregistered = self.unregistered && current.is_some() && !recording;
 
-        let shown = if self.recording {
+        let shown = if recording {
             div()
                 .text_xs()
                 .text_color(theme.muted_foreground)
@@ -344,7 +407,11 @@ impl Render for ShortcutEditor {
                         h_flex()
                             .id(("shortcut-recorder", self.action as usize))
                             .track_focus(&self.focus_handle)
-                            .capture_key_down(cx.listener(Self::on_key_down))
+                            // Clicks on non-focusable areas (such as another
+                            // settings page) leave focus here.
+                            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                this.stop_recording(cx);
+                            }))
                             .min_w(ui_rems(160.))
                             .h(ui_rems(26.))
                             .px_2()
@@ -353,7 +420,7 @@ impl Render for ShortcutEditor {
                             .justify_center()
                             .rounded(theme.radius)
                             .border_1()
-                            .border_color(if self.recording && focused {
+                            .border_color(if recording && focused {
                                 theme.ring
                             } else {
                                 theme.input
@@ -393,6 +460,15 @@ impl Render for ShortcutEditor {
                             .on_click(cx.listener(|this, _, _, cx| this.reset(cx))),
                     ),
             )
+            .when(unregistered, |this| {
+                this.child(
+                    div()
+                        .max_w(ui_rems(300.))
+                        .text_xs()
+                        .text_color(theme.warning)
+                        .child(tr_app(cx, AppText::ShortcutNotRegistered)),
+                )
+            })
             .when_some(self.error.clone(), |this, error| {
                 this.child(
                     div()
@@ -407,7 +483,74 @@ impl Render for ShortcutEditor {
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::base::Root;
+    use gpui_kit::{AppContext as _, TestAppContext};
+
     use super::*;
+    use crate::test_app::{TestApp, view};
+
+    #[gpui_kit::test]
+    fn a_combination_the_app_binds_is_recorded_instead_of_run(cx: &mut TestAppContext) {
+        let app = TestApp::start(&["note"], cx);
+        let window = cx.add_window(|window, cx| {
+            let row = cx.new(|cx| ShortcutEditor::new(HotkeyAction::NewNote, window, cx));
+            Root::new(row, window, cx)
+        });
+        let row = view::<ShortcutEditor>(window.into(), cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.activate_window();
+            row.update(cx, |row, cx| row.start_recording(window, cx));
+        })
+        .expect("window");
+        cx.run_until_parked();
+        let windows = cx.windows().len();
+        let new_note = |cx: &TestAppContext| {
+            app.state
+                .read_with(cx, |state, _| state.config().hotkeys.new_note.clone())
+        };
+
+        // Bound to "New quick note", which would open a window.
+        cx.simulate_keystrokes(window.into(), "secondary-shift-n");
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), windows, "the binding did not run");
+        let recorded = new_note(cx).expect("recorded");
+        // macOS spells it "Shift+Cmd+N", the others "Ctrl+Shift+N".
+        assert!(
+            recorded.contains("Shift") && recorded.ends_with("+N"),
+            "{recorded}"
+        );
+        assert_ne!(Some(recorded), HotkeyConfig::default().new_note);
+
+        // Recording is over: the binding works again and changes nothing here.
+        row.read_with(cx, |row, _| assert!(row.recording.is_none()));
+        let before = new_note(cx);
+        cx.simulate_keystrokes(window.into(), "secondary-shift-n");
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), windows + 1);
+        assert_eq!(new_note(cx), before);
+    }
+
+    #[gpui_kit::test]
+    fn escape_ends_a_recording_without_a_change(cx: &mut TestAppContext) {
+        let app = TestApp::start(&["note"], cx);
+        let window = cx.add_window(|window, cx| {
+            let row = cx.new(|cx| ShortcutEditor::new(HotkeyAction::NewNote, window, cx));
+            Root::new(row, window, cx)
+        });
+        let row = view::<ShortcutEditor>(window.into(), cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.activate_window();
+            row.update(cx, |row, cx| row.start_recording(window, cx));
+        })
+        .expect("window");
+        cx.run_until_parked();
+        row.read_with(cx, |row, _| assert!(row.recording.is_some()));
+        cx.simulate_keystrokes(window.into(), "escape");
+        row.read_with(cx, |row, _| assert!(row.recording.is_none()));
+        app.state.read_with(cx, |state, _| {
+            assert_eq!(state.config().hotkeys, HotkeyConfig::default());
+        });
+    }
 
     fn mods(control: bool, alt: bool, shift: bool, platform: bool) -> Modifiers {
         Modifiers {
@@ -456,6 +599,34 @@ mod tests {
         assert_eq!(
             accelerator_for(&mods(true, false, false, false), "f25"),
             Err(RecordError::UnsupportedKey)
+        );
+    }
+
+    #[test]
+    fn recording_reads_keystrokes_the_app_binds() {
+        let keystroke = |source: &'static str| Keystroke::parse(source).expect(source);
+        assert_eq!(record_keystroke(&keystroke("escape")), Recorded::Cancel);
+        for (pressed, accelerator) in [
+            ("ctrl-shift-n", "Ctrl+Shift+N"),
+            ("ctrl-q", "Ctrl+Q"),
+            ("ctrl-escape", "Ctrl+Escape"),
+        ] {
+            assert_eq!(
+                record_keystroke(&keystroke(pressed)),
+                Recorded::Apply(accelerator.to_owned())
+            );
+        }
+        // How GPUI reports a modifier pressed and released on its own.
+        for key in ["shift", "control", "alt", "platform", "function"] {
+            let released = Keystroke {
+                key: key.to_owned(),
+                ..Keystroke::default()
+            };
+            assert_eq!(record_keystroke(&released), Recorded::Ignore, "{key}");
+        }
+        assert_eq!(
+            record_keystroke(&keystroke("a")),
+            Recorded::Reject(RecordError::NeedsModifier)
         );
     }
 

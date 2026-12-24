@@ -1,9 +1,12 @@
 //! Markdown rendering for note previews.
 //!
-//! Three things the stock `TextView` does not do on its own:
+//! Four things the stock `TextView` does not do on its own:
 //!
 //! - **GitHub alerts** (`> [!NOTE]` …) render as tinted callouts with an
 //!   icon and a localized title ([`floret_markdown_extensions`]).
+//! - **Front matter** is hidden. `TextView` shows it as a code block, and a
+//!   plugin claiming the node would still leave a paragraph gap in its place,
+//!   so [`PreparedMarkdown`] blanks it out without moving any other byte.
 //! - **Local images.** Notes reference pasted images as `images/<file>`,
 //!   relative to the data folder. The preview rewrites those references to
 //!   absolute `file:` URLs ([`prepare_markdown_for_preview`]) and installs an
@@ -21,7 +24,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use floret_core::storage::{IMAGES_DIR_NAME, MAX_IMAGE_BYTES, is_safe_image_file_name};
 use gpui_kit::component::text::{MarkdownExtensions, TaskToggleEvent, TextView};
@@ -30,6 +33,7 @@ use gpui_kit::{
     App, Div, ElementId, Hsla, Image, ImageCacheError, ImageFormat, ImageSource,
     ParentElement as _, SharedString, SharedUri, Styled as _, Window,
 };
+use markdown::ParseOptions;
 use markdown::mdast::Node;
 
 use crate::assets::Lucide;
@@ -105,9 +109,9 @@ impl AlertKind {
     }
 }
 
-/// Markdown extensions for note previews: optional raw HTML, hidden front
-/// matter (core parses it too, so titles and task indices agree) and
-/// GitHub alert callouts.
+/// Markdown extensions for note previews: optional raw HTML, front matter
+/// syntax (core parses it too, so titles and task indices agree) and GitHub
+/// alert callouts.
 pub fn floret_markdown_extensions(raw_html: bool) -> MarkdownExtensions {
     // The revision tells the view when a cached parse is stale; the HTML
     // switch changes how the source parses.
@@ -151,30 +155,37 @@ fn alert_container(kind: AlertKind, cx: &App) -> Div {
 /// every frame.
 #[derive(Clone)]
 pub struct PreparedMarkdown {
+    source: Arc<str>,
+    data_dir: Arc<Path>,
+    /// What `TextView` shows with raw HTML off and on, built on first use.
+    rendered: Arc<[OnceLock<Rendered>; 2]>,
+    local_images: LocalImages,
+    decoded_images: DecodedImages,
+}
+
+/// The text handed to `TextView` and where its task items are in it.
+#[derive(Clone)]
+struct Rendered {
     text: SharedString,
     /// Byte offsets of each task item's `[` in `text`, in document order.
     task_markers: Arc<[usize]>,
     /// Byte offsets where each task item starts in `text`.
     task_items: Arc<[usize]>,
-    local_images: LocalImages,
-    decoded_images: DecodedImages,
 }
 
-impl PreparedMarkdown {
-    pub fn new(markdown: &str, data_dir: &Path) -> Self {
-        let text = prepare_markdown_for_preview(markdown, data_dir);
+impl Rendered {
+    fn new(markdown: &str, data_dir: &Path, raw_html: bool) -> Self {
+        let text = blank_front_matter(prepare_markdown_for_preview(markdown, data_dir, raw_html));
         let (task_items, task_markers) = task_offsets(&text);
         Self {
             text: text.into(),
             task_markers: task_markers.into(),
             task_items: task_items.into(),
-            local_images: LocalImages::new(data_dir.join(IMAGES_DIR_NAME)),
-            decoded_images: DecodedImages::default(),
         }
     }
 
     /// The task index a checkbox click refers to.
-    pub fn task_index(&self, event: &TaskToggleEvent) -> Option<usize> {
+    fn task_index(&self, event: &TaskToggleEvent) -> Option<usize> {
         self.task_index_at(event.marker_range().start, event.item_range().start)
     }
 
@@ -188,6 +199,23 @@ impl PreparedMarkdown {
                     .position(|offset| *offset == item_start)
             })
     }
+}
+
+impl PreparedMarkdown {
+    pub fn new(markdown: &str, data_dir: &Path) -> Self {
+        Self {
+            source: markdown.into(),
+            data_dir: data_dir.into(),
+            rendered: Arc::default(),
+            local_images: LocalImages::new(data_dir.join(IMAGES_DIR_NAME)),
+            decoded_images: DecodedImages::default(),
+        }
+    }
+
+    fn rendered(&self, raw_html: bool) -> &Rendered {
+        self.rendered[usize::from(raw_html)]
+            .get_or_init(|| Rendered::new(&self.source, &self.data_dir, raw_html))
+    }
 
     /// A selectable Markdown view of the note. Without a task handler the
     /// checkboxes are display-only.
@@ -199,7 +227,8 @@ impl PreparedMarkdown {
     ) -> TextView {
         // Installed for every note, not only ones with local images: the
         // resolver is what keeps any other `file:` URL from being loaded.
-        let mut view = TextView::markdown(id, self.text.clone())
+        let rendered = self.rendered(raw_html).clone();
+        let mut view = TextView::markdown(id, rendered.text.clone())
             .markdown_extensions(floret_markdown_extensions(raw_html))
             .selectable(true)
             .image_source(image_resolver(
@@ -207,9 +236,8 @@ impl PreparedMarkdown {
                 self.decoded_images.clone(),
             ));
         if let Some(handler) = on_toggle_task {
-            let prepared = self.clone();
             view = view.on_task_toggle(move |event, window, cx| {
-                if let Some(index) = prepared.task_index(event) {
+                if let Some(index) = rendered.task_index(event) {
                     handler(index, window, cx);
                 }
             });
@@ -221,9 +249,10 @@ impl PreparedMarkdown {
 /// Rewrites `images/<file>` references (Markdown images, reference
 /// definitions and HTML `<img src>`) to absolute `file:` URLs under
 /// `data_dir`, leaving the note itself untouched. Code is never rewritten,
-/// and other URLs (web, `data:`, absolute paths) are kept as written.
-pub fn prepare_markdown_for_preview(markdown: &str, data_dir: &Path) -> String {
-    let Some(root) = floret_core::markdown::parse(markdown) else {
+/// and other URLs (web, `data:`, absolute paths) are kept as written. With
+/// `raw_html` off, HTML shows as text, so its `src` attributes stay as typed.
+pub fn prepare_markdown_for_preview(markdown: &str, data_dir: &Path, raw_html: bool) -> String {
+    let Ok(root) = markdown::to_mdast(markdown, &rewrite_parse_options(raw_html)) else {
         return markdown.to_owned();
     };
     let images_dir = data_dir.join(IMAGES_DIR_NAME);
@@ -245,6 +274,34 @@ pub fn prepare_markdown_for_preview(markdown: &str, data_dir: &Path) -> String {
     }
     out.push_str(&markdown[cursor..]);
     out
+}
+
+/// Parse options that find the images `TextView` will show: core's, plus what
+/// the renderer changes. `$$` blocks show as source. Inline math stays off
+/// because the renderer re-reads an unclaimed `$…$` span as ordinary Markdown.
+fn rewrite_parse_options(raw_html: bool) -> ParseOptions {
+    let mut options = floret_core::markdown::parse_options();
+    options.constructs.math_flow = true;
+    options.constructs.html_flow = raw_html;
+    options.constructs.html_text = raw_html;
+    options
+}
+
+/// Replaces the leading YAML / TOML block with as many line breaks as it has
+/// bytes, so every offset after it stays where it was.
+fn blank_front_matter(mut text: String) -> String {
+    let span =
+        floret_core::markdown::parse(&text).and_then(|root| match root.children()?.first()? {
+            node @ (Node::Yaml(_) | Node::Toml(_)) => node
+                .position()
+                .map(|position| position.start.offset..position.end.offset),
+            _ => None,
+        });
+    if let Some(span) = span {
+        let blank = "\n".repeat(span.len());
+        text.replace_range(span, &blank);
+    }
+    text
 }
 
 fn collect_image_edits(
@@ -658,7 +715,7 @@ mod tests {
     const WINDOWS_DATA: &str = r"C:\Users\Ann Lee\AppData\Roaming\floret";
 
     fn prepare(markdown: &str, data_dir: &str) -> String {
-        prepare_markdown_for_preview(markdown, Path::new(data_dir))
+        prepare_markdown_for_preview(markdown, Path::new(data_dir), true)
     }
 
     #[test]
@@ -699,7 +756,8 @@ mod tests {
                       ![up](images/../secret.png)\n";
         assert_eq!(prepare(source, UNIX_DATA), source);
         let prepared = PreparedMarkdown::new(source, Path::new(UNIX_DATA));
-        assert_eq!(&*prepared.text, source);
+        assert_eq!(&*prepared.rendered(true).text, source);
+        assert_eq!(&*prepared.rendered(false).text, source);
     }
 
     #[test]
@@ -773,7 +831,7 @@ mod tests {
         let expected = Some(fixture.images.join("cat.png"));
         // The exact URL `prepare_markdown_for_preview` writes.
         let data_dir = fixture.images.parent().expect("data dir");
-        let rewritten = prepare_markdown_for_preview("![](images/cat.png)", data_dir);
+        let rewritten = prepare_markdown_for_preview("![](images/cat.png)", data_dir, true);
         let url = rewritten
             .strip_prefix("![](")
             .and_then(|rest| rest.strip_suffix(')'))
@@ -867,6 +925,7 @@ mod tests {
     fn task_indices_survive_rewritten_urls() {
         let source = "![a](images/a.png)\n\n- [ ] one\n  - [x] two\n> - [ ] three\n";
         let prepared = PreparedMarkdown::new(source, Path::new(UNIX_DATA));
+        let prepared = prepared.rendered(true);
         let text = prepared.text.to_string();
         let markers: Vec<usize> = text.match_indices("- [").map(|(at, _)| at + 2).collect();
         assert_eq!(markers.len(), 3);
@@ -874,6 +933,65 @@ mod tests {
             assert_eq!(prepared.task_index_at(marker, usize::MAX), Some(index));
         }
         assert_eq!(prepared.task_index_at(0, 0), None);
+    }
+
+    #[test]
+    fn front_matter_is_not_part_of_the_rendered_document() {
+        for source in [
+            "---\ntitle: 標題\ntags: [a]\n---\n\n- [ ] one\n![p](images/p.png)\n",
+            "+++\ntitle = \"T\"\n+++\n- [ ] one\n![p](images/p.png)\n",
+            "---\r\ntitle: T\r\n---\r\n- [ ] one\r\n![p](images/p.png)\r\n",
+        ] {
+            let prepared = PreparedMarkdown::new(source, Path::new(UNIX_DATA));
+            for raw_html in [false, true] {
+                let rendered = prepared.rendered(raw_html);
+                let root = floret_core::markdown::parse(&rendered.text).expect("parses");
+                let children = root.children().expect("root");
+                assert!(
+                    matches!(children.as_slice(), [Node::List(_)]),
+                    "{source:?} {children:?}"
+                );
+                // Only the image destination changed length, after the task.
+                let marker = source.find("[ ]").expect("task");
+                assert_eq!(rendered.task_index_at(marker, usize::MAX), Some(0));
+                assert!(rendered.text.contains("/images/p.png)"));
+            }
+        }
+        // A thematic break later in the note is not front matter.
+        let source = "text\n\n---\nmore\n---\n";
+        assert_eq!(blank_front_matter(source.to_owned()), source);
+    }
+
+    #[test]
+    fn html_shown_as_text_keeps_its_paths() {
+        let source = "<img src=\"images/q.png\">\n\ntext <img src=\"images/r.png\"> here\n";
+        let data_dir = Path::new(UNIX_DATA);
+        assert_eq!(
+            prepare_markdown_for_preview(source, data_dir, false),
+            source
+        );
+        assert_eq!(
+            prepare_markdown_for_preview(source, data_dir, true)
+                .matches("file:///")
+                .count(),
+            2
+        );
+        // With HTML off a Markdown image inside an HTML block is a real image.
+        let wrapped = "<div>\n![a](images/a.png)\n</div>\n";
+        assert!(prepare_markdown_for_preview(wrapped, data_dir, false).contains("](file:///"));
+        assert_eq!(
+            prepare_markdown_for_preview(wrapped, data_dir, true),
+            wrapped
+        );
+    }
+
+    #[test]
+    fn math_blocks_are_source_but_dollar_prose_keeps_its_images() {
+        let data_dir = Path::new(UNIX_DATA);
+        let block = "$$\n![a](images/a.png)\n$$\n";
+        assert_eq!(prepare_markdown_for_preview(block, data_dir, true), block);
+        let prose = "costs $5 ![a](images/a.png) or $10\n";
+        assert!(prepare_markdown_for_preview(prose, data_dir, true).contains("](file:///"));
     }
 
     #[test]

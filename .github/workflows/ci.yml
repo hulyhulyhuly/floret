@@ -22,6 +22,17 @@ env:
   CARGO_INCREMENTAL: 0
   CARGO_NET_RETRY: 10
   RUST_BACKTRACE: short
+  # Exactly the native libraries the Linux dependency graph links at build
+  # time; see "Linux build dependencies" in docs/ARCHITECTURE.md. Wayland,
+  # Vulkan and EGL are dlopen()ed at runtime, D-Bus is spoken by pure-Rust
+  # zbus, and no crate links GTK, so none of those need -dev packages.
+  LINUX_BUILD_DEPS: >-
+    pkg-config
+    libfontconfig-dev
+    libfreetype-dev
+    libxcb1-dev
+    libxkbcommon-dev
+    libxkbcommon-x11-dev
 
 jobs:
   fmt:
@@ -38,6 +49,35 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+  msrv:
+    name: MSRV check
+    # Not run for pull requests, to save CI minutes.
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      # Must match `rust-version` in Cargo.toml. rust-toolchain.toml pins
+      # `stable`, which only an explicit override like this one outranks.
+      RUSTUP_TOOLCHAIN: "1.100.0"
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends $LINUX_BUILD_DEPS
+
+      - uses: dtolnay/rust-toolchain@1.100.0
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # The compiler requirement comes from a crate that every platform builds,
+      # so checking one platform is enough.
+      - name: Check
+        run: cargo check --workspace --all-targets --locked
+
   check-and-test:
     name: check & test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -50,21 +90,11 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      # Exactly the native libraries the Linux dependency graph links at build
-      # time; see "Linux build dependencies" in docs/ARCHITECTURE.md. Wayland,
-      # Vulkan and EGL are dlopen()ed at runtime, D-Bus is spoken by pure-Rust
-      # zbus, and no crate links GTK, so none of those need -dev packages.
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config \
-            libfontconfig-dev \
-            libfreetype-dev \
-            libxcb1-dev \
-            libxkbcommon-dev \
-            libxkbcommon-x11-dev
+          sudo apt-get install -y --no-install-recommends $LINUX_BUILD_DEPS
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -79,8 +109,8 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      # No test opens a window, tray icon or D-Bus connection, so the Linux
-      # job runs headless without xvfb.
+      # No test needs a display: windows are opened on GPUI's headless test
+      # platform only, so the Linux job runs without xvfb.
       - name: Test
         run: cargo test --workspace --locked
 

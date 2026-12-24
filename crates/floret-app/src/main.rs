@@ -17,12 +17,16 @@ mod commands;
 mod keycaps;
 mod library;
 mod markdown_plugins;
+mod pending;
 mod platform_runtime;
 mod state;
+#[cfg(test)]
+mod test_app;
 mod text;
 mod theme;
 mod views;
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::mpsc::Receiver;
@@ -31,7 +35,7 @@ use anyhow::Context as _;
 use floret_core::CoreError;
 use floret_core::config::{AppConfig, DATA_DIR_OVERRIDE, LoadedConfig};
 use floret_core::i18n::Locale;
-use floret_core::storage::AppDirs;
+use floret_core::storage::{AppDirs, HOME_ENV};
 use floret_platform::single_instance::{
     InstanceGuard as _, InstanceMessage, InstanceRole, NativeInstanceGuard,
 };
@@ -43,8 +47,12 @@ use crate::text::{AppText, format_template};
 
 fn main() -> ExitCode {
     match cli::run(std::env::args_os().skip(1)) {
-        cli::Invocation::Gui { open_file, hidden } => {
-            if let Err(err) = run(open_file, hidden) {
+        cli::Invocation::Gui {
+            open_file,
+            hidden,
+            home,
+        } => {
+            if let Err(err) = run(open_file, hidden, home) {
                 cli::print_stderr(&format!("floret: {err:#}"));
                 return ExitCode::FAILURE;
             }
@@ -54,7 +62,14 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(open_file: Option<PathBuf>, hidden: bool) -> anyhow::Result<()> {
+/// `--home`, else a non-empty `FLORET_HOME`, made absolute: the login entry
+/// carries it into a session with another working directory.
+fn portable_home(flag: Option<PathBuf>, env: Option<OsString>) -> Option<PathBuf> {
+    flag.or_else(|| env.filter(|value| !value.is_empty()).map(PathBuf::from))
+        .map(|home| std::path::absolute(&home).unwrap_or(home))
+}
+
+fn run(open_file: Option<PathBuf>, hidden: bool, home: Option<PathBuf>) -> anyhow::Result<()> {
     init_tracing()?;
     tracing::info!(
         version = floret_core::VERSION,
@@ -95,36 +110,69 @@ fn run(open_file: Option<PathBuf>, hidden: bool) -> anyhow::Result<()> {
         return Ok(());
     }
 
+    // `--home` and `FLORET_HOME` relocate every folder (portable installs,
+    // smoke tests); `floret-cli` resolves the same way, so both see one
+    // library.
+    let home = portable_home(home, std::env::var_os(HOME_ENV));
+    platform_runtime::set_portable_home(home.clone());
+
     // Explicit: GPUI would otherwise quit when the last window closes (on
     // Windows and Linux), even while the tray icon keeps the app reachable
     // or while a window is being replaced. `commands` decides when to quit.
-    gpui_kit::application()
+    let application = gpui_kit::application()
         .with_quit_mode(gpui_kit::QuitMode::Explicit)
-        .with_assets(assets::FloretAssets)
-        .run(move |cx: &mut App| {
-            if let Err(error) = start(guard, instance_messages, open_file.as_deref(), hidden, cx) {
-                tracing::error!("failed to start: {error:#}");
-                cli::print_stderr(&format!("floret: {error:#}"));
-                cx.quit();
-            }
-        });
+        .with_assets(assets::FloretAssets);
+    // macOS delivers documents opened from Finder as events, possibly before
+    // the app has finished launching; the event pump picks them up.
+    let (opened_sender, opened_files) = std::sync::mpsc::channel();
+    application.on_open_urls(move |urls| {
+        for path in platform_runtime::file_paths_from_urls(&urls) {
+            // Only fails while quitting, when nothing can open it anyway.
+            let _ = opened_sender.send(path);
+        }
+    });
+    application.run(move |cx: &mut App| {
+        let launch = Launch {
+            open_file,
+            hidden,
+            home,
+            opened_files,
+        };
+        if let Err(error) = start(guard, instance_messages, launch, cx) {
+            tracing::error!("failed to start: {error:#}");
+            cli::print_stderr(&format!("floret: {error:#}"));
+            cx.quit();
+        }
+    });
     Ok(())
+}
+
+/// What this launch was asked to do.
+struct Launch {
+    open_file: Option<PathBuf>,
+    hidden: bool,
+    home: Option<PathBuf>,
+    opened_files: Receiver<PathBuf>,
 }
 
 /// Everything after the event loop is up, in dependency order.
 fn start(
     guard: Option<NativeInstanceGuard>,
     instance_messages: Option<Receiver<InstanceMessage>>,
-    open_file: Option<&Path>,
-    hidden: bool,
+    launch: Launch,
     cx: &mut App,
 ) -> anyhow::Result<()> {
+    let Launch {
+        open_file,
+        hidden,
+        home,
+        opened_files,
+    } = launch;
     gpui_kit::init(cx);
     actions::register_keybindings(cx);
 
-    // `FLORET_HOME` relocates every folder (portable installs, smoke tests);
-    // `floret-cli` resolves the same way, so both see one library.
-    let dirs = AppDirs::resolve().context("locating the app folders")?;
+    let dirs = AppDirs::resolve_with_home(home.as_deref().map(Path::as_os_str))
+        .context("locating the app folders")?;
     let (config, config_problem) = load_config(&dirs);
     let locale = state::resolve_locale(&config);
     let mut library = state::open_library(&config, &dirs).context("opening the notes folder")?;
@@ -146,9 +194,9 @@ fn start(
     gpui_kit::component::set_locale(locale.tag());
     theme::sync_theme(&config, Some(cx.window_appearance()), cx);
     if config.launch_at_login
-        && let Err(error) = platform_runtime::sync_autostart(true)
+        && let Err(error) = platform_runtime::repair_autostart()
     {
-        // Re-registering repairs an entry that points at a moved binary.
+        // Repairs an entry that points at a moved binary.
         tracing::warn!(%error, "could not refresh the launch-at-login entry");
     }
 
@@ -166,8 +214,11 @@ fn start(
     let data_dir = state.read(cx).store().data_dir().to_path_buf();
     commands::install(&state, cx);
     platform_runtime::install(
-        guard,
-        instance_messages,
+        platform_runtime::Inbox {
+            instance_guard: guard,
+            instance_messages,
+            opened_files,
+        },
         locale,
         &hotkeys,
         &data_dir,
@@ -178,14 +229,23 @@ fn start(
 
     let restored_tiles = commands::restore_tiles(cx);
     match open_file {
-        Some(path) => commands::open_file(path, cx),
+        Some(ref path) => commands::open_file(path, cx),
         None if commands::should_open_main_window(
             hidden,
             platform_runtime::tray_active(cx),
             restored_tiles,
         ) =>
         {
-            views::main_window::open_or_focus_main_window(cx);
+            if hidden && platform_runtime::tray_built(cx) {
+                // Nothing shows the icon yet; a panel may still be starting.
+                platform_runtime::await_tray_host(cx, |cx| {
+                    if cx.windows().is_empty() {
+                        views::main_window::open_or_focus_main_window(cx);
+                    }
+                });
+            } else {
+                views::main_window::open_or_focus_main_window(cx);
+            }
         }
         None => tracing::info!(restored_tiles, "started hidden"),
     }
@@ -388,6 +448,19 @@ mod tests {
             std::fs::write(&path, contents).expect("write config");
         }
         (dir, path)
+    }
+
+    #[test]
+    fn home_flag_wins_over_the_environment_and_becomes_absolute() {
+        let env = || Some(OsString::from("from-env"));
+        let absolute = |path: &str| std::path::absolute(path).expect("absolute");
+        assert_eq!(
+            portable_home(Some("flag".into()), env()),
+            Some(absolute("flag"))
+        );
+        assert_eq!(portable_home(None, env()), Some(absolute("from-env")));
+        assert_eq!(portable_home(None, Some(OsString::new())), None);
+        assert_eq!(portable_home(None, None), None);
     }
 
     #[test]

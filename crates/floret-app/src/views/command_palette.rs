@@ -95,6 +95,39 @@ enum MatchRef {
     Command(usize),
 }
 
+/// What a row stands for, independent of where the row currently is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ItemId {
+    Note(NoteId),
+    Command(PaletteCommand),
+}
+
+fn item_id(entry: MatchRef, notes: &[NoteEntry], commands: &[CommandEntry]) -> ItemId {
+    match entry {
+        MatchRef::Note(ix) => ItemId::Note(notes[ix].id),
+        MatchRef::Command(ix) => ItemId::Command(commands[ix].command),
+    }
+}
+
+/// The row to select after the list was rebuilt: the row now showing
+/// `selected`, so Enter still acts on what was highlighted, or else the old
+/// `index` clamped to the list.
+fn reselect(
+    matches: &[MatchRef],
+    notes: &[NoteEntry],
+    commands: &[CommandEntry],
+    selected: Option<ItemId>,
+    index: usize,
+) -> usize {
+    selected
+        .and_then(|id| {
+            matches
+                .iter()
+                .position(|&entry| item_id(entry, notes, commands) == id)
+        })
+        .unwrap_or_else(|| index.min(matches.len().saturating_sub(1)))
+}
+
 /// Splits `raw` into `(commands_only, search_text)`.
 /// A leading `>` switches to commands-only mode.
 fn parse_query(raw: &str) -> (bool, &str) {
@@ -456,11 +489,14 @@ impl CommandPalette {
             cx.subscribe_in(&input, window, |this, input, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     let query = input.read(cx).value();
-                    this.update_matches(&query, true, cx);
+                    this.update_matches(&query, cx);
                 }
             }),
             cx.subscribe_in(&app, window, |this, app, event, window, cx| match event {
-                AppEvent::NotesChanged | AppEvent::LibraryReplaced => {
+                // The active note decides which commands exist and how they read.
+                AppEvent::NotesChanged
+                | AppEvent::LibraryReplaced
+                | AppEvent::ActiveNoteChanged(_) => {
                     this.refresh_catalog(app, cx);
                 }
                 AppEvent::ConfigChanged => {
@@ -486,22 +522,35 @@ impl CommandPalette {
     }
 
     fn refresh_catalog(&mut self, app: &Entity<AppState>, cx: &mut Context<Self>) {
+        let selected = self
+            .matches
+            .get(self.selected)
+            .map(|&entry| item_id(entry, &self.notes, &self.commands));
         let state = app.read(cx);
         self.notes = snapshot_notes(state);
         self.commands = build_commands(state);
         let query = self.input.read(cx).value();
-        self.update_matches(&query, false, cx);
+        self.matches = filter_entries(&query, &self.notes, &self.commands);
+        let index = reselect(
+            &self.matches,
+            &self.notes,
+            &self.commands,
+            selected,
+            self.selected,
+        );
+        if index != self.selected {
+            self.selected = index;
+            self.scroll_handle.scroll_to_item(index);
+        }
+        cx.notify();
     }
 
-    fn update_matches(&mut self, query: &str, reset_selection: bool, cx: &mut Context<Self>) {
+    /// Filters for a newly typed query, starting at the best match.
+    fn update_matches(&mut self, query: &str, cx: &mut Context<Self>) {
         self.matches = filter_entries(query, &self.notes, &self.commands);
-        if self.matches.is_empty() {
-            self.selected = 0;
-        } else if reset_selection {
-            self.selected = 0;
+        self.selected = 0;
+        if !self.matches.is_empty() {
             self.scroll_handle.scroll_to_item(0);
-        } else {
-            self.selected = self.selected.min(self.matches.len() - 1);
         }
         cx.notify();
     }
@@ -946,6 +995,37 @@ mod tests {
             filter_entries("工作", &notes, &commands),
             [MatchRef::Note(1)]
         );
+    }
+
+    #[test]
+    fn selection_follows_the_item_across_a_catalog_refresh() {
+        let notes = [sample_note("First", "", ""), sample_note("Second", "", "")];
+        let commands = [sample_cmd(PaletteCommand::TogglePin, "Pin", "Pin")];
+        let selected = item_id(MatchRef::Note(1), &notes, &commands);
+
+        // The note moved to the top, e.g. because it was just saved.
+        let reordered = [notes[1].clone(), notes[0].clone()];
+        let matches = filter_entries("", &reordered, &commands);
+        assert_eq!(
+            reselect(&matches, &reordered, &commands, Some(selected), 1),
+            0
+        );
+
+        // A command keeps its identity when its title changes.
+        let selected = item_id(MatchRef::Command(0), &notes, &commands);
+        let renamed = [
+            sample_cmd(PaletteCommand::NewNote, "New Note", "New Note"),
+            sample_cmd(PaletteCommand::TogglePin, "Unpin", "Unpin"),
+        ];
+        let matches = filter_entries("", &notes, &renamed);
+        assert_eq!(reselect(&matches, &notes, &renamed, Some(selected), 2), 3);
+
+        // A vanished item leaves the old row, clamped to the list.
+        let gone = Some(ItemId::Note(NoteId::new()));
+        let matches = filter_entries("", &notes, &commands);
+        assert_eq!(reselect(&matches, &notes, &commands, gone, 1), 1);
+        assert_eq!(reselect(&matches, &notes, &commands, gone, 9), 2);
+        assert_eq!(reselect(&[], &notes, &commands, gone, 9), 0);
     }
 
     #[test]

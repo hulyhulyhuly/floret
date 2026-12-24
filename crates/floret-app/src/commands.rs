@@ -26,7 +26,7 @@ pub fn install(state: &Entity<AppState>, cx: &mut App) {
     let quitting_state = state.downgrade();
     cx.on_app_quit(move |cx| {
         quitting_state
-            .update(cx, |state, _| state.abandon_migration())
+            .update(cx, |state, _| state.prepare_to_quit())
             .ok();
         async {}
     })

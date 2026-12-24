@@ -12,9 +12,11 @@
 //!   Dock-launched apps must rely on.
 //! - Linux: the POSIX variables only.
 //!
-//! The POSIX variables follow gettext's precedence for messages: a non-empty
-//! `LC_ALL` wins, then `LC_MESSAGES`, then `LANG`, with the `LANGUAGE`
-//! preference list consulted after them. `C`/`POSIX` mean "no preference".
+//! The POSIX variables follow gettext's precedence for messages. The
+//! effective locale is the first non-empty one of `LC_ALL`, `LC_MESSAGES` and
+//! `LANG`. The `LANGUAGE` preference list outranks it, unless it is `C` or
+//! `POSIX` (which is also what unset means): that is "no preference", and
+//! `LANGUAGE` is then ignored.
 
 /// The user's preferred locale tags, most preferred first, without
 /// duplicates. Empty when the OS reports nothing usable.
@@ -50,22 +52,22 @@ fn env_var(name: &str) -> Option<String> {
 /// Locale tags from the POSIX variables, read through `lookup` so tests do
 /// not depend on (or mutate) the process environment.
 fn env_locale_tags(lookup: impl Fn(&str) -> Option<String>) -> Vec<String> {
-    let mut tags = Vec::new();
-    for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-        if let Some(tag) = lookup(var).as_deref().and_then(meaningful_tag) {
-            tags.push(tag.to_owned());
-            // gettext stops at the first category variable that is set.
-            break;
-        }
-    }
+    // The first variable that is set decides, even when it says `C`.
+    let effective = ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .into_iter()
+        .filter_map(&lookup)
+        .find(|value| !value.trim().is_empty());
+    let Some(effective) = effective.as_deref().and_then(meaningful_tag) else {
+        return Vec::new();
+    };
     // LANGUAGE is a colon-separated preference list.
-    if let Some(list) = lookup("LANGUAGE") {
-        tags.extend(
-            list.split(':')
-                .filter_map(meaningful_tag)
-                .map(str::to_owned),
-        );
-    }
+    let mut tags: Vec<String> = lookup("LANGUAGE")
+        .iter()
+        .flat_map(|list| list.split(':'))
+        .filter_map(meaningful_tag)
+        .map(str::to_owned)
+        .collect();
+    tags.push(effective.to_owned());
     tags
 }
 
@@ -198,19 +200,32 @@ mod tests {
             ("LANG", "en_US.UTF-8"),
             ("LANGUAGE", "fr:zh_CN"),
         ]));
-        assert_eq!(tags, ["zh_TW.UTF-8", "fr", "zh_CN"]);
+        assert_eq!(tags, ["fr", "zh_CN", "zh_TW.UTF-8"]);
     }
 
     #[test]
-    fn env_tags_skip_the_c_locale_and_blank_values() {
-        let tags = env_locale_tags(env(&[
-            ("LC_ALL", "C.UTF-8"),
-            ("LC_MESSAGES", "POSIX"),
-            ("LANG", " "),
-            ("LANGUAGE", "::en_GB:"),
-        ]));
-        assert_eq!(tags, ["en_GB"]);
+    fn a_c_or_unset_locale_silences_language() {
+        for effective in ["C", "C.UTF-8", "POSIX"] {
+            // It also hides the lower-priority variables.
+            let tags = env_locale_tags(env(&[
+                ("LC_ALL", effective),
+                ("LANG", "en_US.UTF-8"),
+                ("LANGUAGE", "fr"),
+            ]));
+            assert!(tags.is_empty(), "{effective}: {tags:?}");
+        }
+        assert!(env_locale_tags(env(&[("LANGUAGE", "fr")])).is_empty());
         assert!(env_locale_tags(env(&[])).is_empty());
+    }
+
+    #[test]
+    fn blank_values_and_entries_are_skipped() {
+        let tags = env_locale_tags(env(&[
+            ("LC_ALL", " "),
+            ("LANG", "de_DE.UTF-8"),
+            ("LANGUAGE", "::en_GB:C:"),
+        ]));
+        assert_eq!(tags, ["en_GB", "de_DE.UTF-8"]);
     }
 
     #[test]

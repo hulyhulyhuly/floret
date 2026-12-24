@@ -9,6 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use floret_core::config::{AppConfig, ZoomStep, ui_scale_percent};
 use floret_core::i18n::Locale;
@@ -17,11 +18,14 @@ use floret_core::storage::{AppDirs, DeleteMode, FsNoteStore, WriterHold};
 use floret_core::{CoreError, Result};
 use floret_platform::window_ext::{WindowCapabilities, WindowLayer};
 use gpui_kit::{
-    AnyWindowHandle, App, Context, Entity, EventEmitter, Global, SharedString, WindowId,
+    AnyWindowHandle, App, Context, Entity, EventEmitter, Global, SharedString, Task, WindowId,
 };
 
 use crate::library::{CategoryFilter, NoteLibrary};
 use crate::text::{AppText, format_template};
+
+/// How long to wait before writing changes the store refused once more.
+pub const SAVE_RETRY_DELAY: Duration = Duration::from_secs(5);
 
 /// Something views may want to react to beyond a re-render.
 #[derive(Debug, Clone, PartialEq)]
@@ -298,6 +302,8 @@ pub struct AppState {
     /// it elsewhere, keeping other processes (`floret-cli`) from writing into
     /// the folder being left behind.
     migration_hold: Option<WriterHold>,
+    /// Writes the library's pending changes once the store takes them.
+    pending_retry: Option<Task<()>>,
     /// Warnings from startup (e.g. a damaged settings file) for the main
     /// window to show once it exists.
     startup_notices: Vec<SharedString>,
@@ -322,6 +328,7 @@ impl AppState {
             visible_note_ids: Vec::new(),
             migration: None,
             migration_hold: None,
+            pending_retry: None,
             startup_notices: Vec::new(),
             windows: WindowRegistry::default(),
         };
@@ -477,10 +484,68 @@ impl AppState {
         body: &str,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        if self.library.update_body(id, body)? {
+        match self.library.update_body(id, body) {
+            Ok(changed) => {
+                if changed {
+                    self.notes_changed(cx);
+                }
+                Ok(())
+            }
+            Err(error) => {
+                if matches!(error, CoreError::NoteNotFound(_)) {
+                    // Deleted elsewhere: let its windows and lists follow.
+                    self.reload_from_disk(cx);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Takes over text an editor could not save and is about to let go of
+    /// (it switches notes or closes). It is written as soon as the store
+    /// accepts it, or handed to the next editor that opens the note.
+    pub fn keep_unsaved_body(&mut self, id: NoteId, body: String, cx: &mut Context<Self>) {
+        if !self.library.keep_unsaved_body(id, body) {
+            return;
+        }
+        let untitled = self.locale.tr(floret_core::i18n::TextKey::Untitled);
+        let title = self
+            .note(id)
+            .map(|note| note.display_title(untitled))
+            .unwrap_or_default();
+        let message = self.text_fmt(AppText::UnsavedTextKept, &[("title", &title)]);
+        self.toast(message, true, cx);
+        self.schedule_pending_save(cx);
+    }
+
+    /// Unsaved text kept for `id`, now owned by the calling editor.
+    pub fn take_unsaved_body(&mut self, id: NoteId) -> Option<String> {
+        self.library.take_unsaved_body(id)
+    }
+
+    /// Whether a save would go ahead now. Background retries ask first: a
+    /// save blocks the UI for seconds while another process keeps the data
+    /// folder locked, which is fine once but not every few seconds.
+    pub fn accepts_saves(&self) -> bool {
+        self.library.accepts_writes()
+    }
+
+    fn save_pending(&mut self, cx: &mut Context<Self>) {
+        self.pending_retry = None;
+        if self.accepts_saves() && self.library.save_pending() {
             self.notes_changed(cx);
         }
-        Ok(())
+        self.schedule_pending_save(cx);
+    }
+
+    fn schedule_pending_save(&mut self, cx: &mut Context<Self>) {
+        if !self.library.has_pending() || self.pending_retry.is_some() {
+            return;
+        }
+        self.pending_retry = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_RETRY_DELAY).await;
+            this.update(cx, |state, cx| state.save_pending(cx)).ok();
+        }));
     }
 
     pub fn update_note_title(&mut self, id: NoteId, title: Option<&str>, cx: &mut Context<Self>) {
@@ -509,8 +574,13 @@ impl AppState {
         if self.note(id).is_none() {
             return;
         }
-        let result = self.library.set_tile_open(id, open);
-        self.apply(result, cx);
+        match self.library.set_tile_open(id, open) {
+            // Kept by the library; nothing the user has to act on.
+            Err(CoreError::DataDirBusy | CoreError::DataDirLocked(_)) => {
+                self.schedule_pending_save(cx);
+            }
+            result => self.apply(result, cx),
+        }
     }
 
     /// Rolls a note's desktop tile up to its header bar, or expands it again.
@@ -596,17 +666,15 @@ impl AppState {
 
     /// Removes a note nobody wrote anything in (e.g. a quick note closed
     /// right away) without a trip through the trash or a toast.
-    pub fn discard_note_if_empty(&mut self, id: NoteId, cx: &mut Context<Self>) {
-        let empty = self
-            .note(id)
-            .is_some_and(|note| note.body.trim().is_empty() && note.title_override.is_none());
-        if !empty {
+    pub fn discard_note_if_blank(&mut self, id: NoteId, cx: &mut Context<Self>) {
+        if self.note(id).is_none() {
             return;
         }
-        let result = self.library.delete_note(id, DeleteMode::Permanent);
-        if self.report(result, cx).is_some() {
-            self.notes_changed(cx);
+        let result = self.library.delete_note_if_blank(id);
+        if matches!(result, Ok(true)) {
+            close_windows_after_update(self.windows.take_tile(id).into_iter().collect(), cx);
         }
+        self.apply(result, cx);
     }
 
     // ----- Categories ----------------------------------------------------
@@ -751,6 +819,15 @@ impl AppState {
         }
         if let Err(error) = config.save(&self.dirs.config_file()) {
             self.toast_error(AppText::SettingsSaveFailed, &error, cx);
+            // The OS entry must keep matching the setting that stays in use.
+            if config.launch_at_login != self.config.launch_at_login
+                && let Err(error) =
+                    crate::platform_runtime::sync_autostart(self.config.launch_at_login)
+            {
+                tracing::warn!("could not restore launch at login: {error:#}");
+            }
+            // Re-render so controls show the unchanged setting.
+            cx.notify();
             return false;
         }
         let old = std::mem::replace(&mut self.config, config);
@@ -872,40 +949,69 @@ impl AppState {
             return; // Abandoned while quitting.
         }
         let hold = self.migration_hold.take();
-        self.library.set_read_only(false);
-        match result {
-            Ok(target) => {
-                let mut config = self.config.clone();
-                config.data_dir_override = Some(target.clone());
-                if self.save_config(&config, cx) {
-                    if let Some(hold) = hold
-                        && let Err(error) = hold.mark_moved(&target)
-                    {
-                        tracing::warn!(%error, "could not mark the old data folder as moved");
-                    }
-                    let path = target.display();
-                    let message = self.text_fmt(AppText::MigrateDataDone, &[("path", &path)]);
-                    self.toast(message, false, cx);
-                } else {
-                    drop(hold);
-                }
-            }
+        let moved = match result {
+            Ok(target) => self.switch_to_copy(&target, hold, cx),
             Err(error) => {
                 drop(hold);
                 self.toast_error(AppText::MigrateDataFailed, &error, cx);
+                false
             }
+        };
+        if !moved {
+            self.library.set_read_only(false);
+            // Reloads were refused during the copy; catch up with whatever
+            // other processes changed meanwhile.
+            self.reload_from_disk(cx);
         }
-        // Edits refused during the copy are still in their editors.
+        // Edits refused during the copy are still in their editors, or were
+        // kept when those closed. The latter are saved right here: the new
+        // folder's tiles are restored after this update and must see which
+        // ones were closed meanwhile.
+        self.save_pending(cx);
         self.request_flush(cx);
         cx.notify();
     }
 
+    /// Makes the finished copy at `target` the data folder. The old library
+    /// is still read-only and `hold` still keeps other processes from writing
+    /// there, so nothing lands in the folder being left behind.
+    fn switch_to_copy(
+        &mut self,
+        target: &Path,
+        hold: Option<WriterHold>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut config = self.config.clone();
+        config.data_dir_override = Some(target.to_path_buf());
+        if !self.save_config(&config, cx) {
+            return false;
+        }
+        if let Some(hold) = hold
+            && let Err(error) = hold.mark_moved(target)
+        {
+            tracing::warn!(%error, "could not mark the old data folder as moved");
+        }
+        let path = target.display();
+        let message = self.text_fmt(AppText::MigrateDataDone, &[("path", &path)]);
+        self.toast(message, false, cx);
+        true
+    }
+
+    /// Prepares for the editors' final saves, which run after this, and
+    /// makes the last attempt to write text that closed editors left behind.
+    pub fn prepare_to_quit(&mut self) {
+        self.abandon_migration();
+        self.library.save_pending();
+        if self.library.has_pending() {
+            tracing::error!("quitting with changes that could not be saved");
+        }
+    }
+
     /// Ends a migration without switching folders because the app is
-    /// quitting: the old folder stays current, so the editors' final saves
-    /// (which run after this) must be allowed to land in it. The background
-    /// copy is abandoned with the process; the half-filled target is left
-    /// for the user to delete.
-    pub fn abandon_migration(&mut self) {
+    /// quitting: the old folder stays current, so final saves must be allowed
+    /// to land in it. The background copy is abandoned with the process; the
+    /// half-filled target is left for the user to delete.
+    fn abandon_migration(&mut self) {
         if let Some(target) = self.migration.take() {
             tracing::warn!(
                 target = %target.display(),
@@ -984,6 +1090,12 @@ impl AppState {
         true
     }
 
+    /// Makes every save fail, as while the data folder is being moved.
+    #[cfg(test)]
+    pub fn refuse_saves(&mut self, refuse: bool) {
+        self.library.set_read_only(refuse);
+    }
+
     // ----- Startup notices -----------------------------------------------
 
     /// Queues a warning for the main window to show when it opens.
@@ -1018,7 +1130,11 @@ impl AppState {
     // ----- Internals -----------------------------------------------------
 
     /// Switches to `library` (already loaded from the new data folder).
-    fn replace_library(&mut self, library: NoteLibrary, cx: &mut Context<Self>) {
+    fn replace_library(&mut self, mut library: NoteLibrary, cx: &mut Context<Self>) {
+        // Unsaved text belongs in the old folder if that still takes it. After
+        // a move it does not (it is read-only), and the text comes along.
+        self.library.save_pending();
+        library.adopt_pending(&mut self.library);
         // Tiles show notes of the old folder. They close silently: their
         // `tile_open` flags belong to the old folder and stay as they are.
         // The new folder's open tiles are restored on `LibraryReplaced`.
@@ -1204,7 +1320,11 @@ pub fn open_library(config: &AppConfig, dirs: &AppDirs) -> Result<NoteLibrary> {
 
 #[cfg(test)]
 mod tests {
+    use floret_core::storage::NoteStore as _;
+    use gpui_kit::{AppContext as _, TestAppContext};
+
     use super::*;
+    use crate::test_app::{TestApp, close};
 
     /// A stand-in window handle: GPUI only creates real ones for real windows.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1310,10 +1430,105 @@ mod tests {
         );
     }
 
+    /// Opens the tile of `note` like the "show as tile" command does.
+    fn open_tile(app: &TestApp, note: NoteId, cx: &mut TestAppContext) -> AnyWindowHandle {
+        cx.update(|cx| crate::views::tile::open_tile_window(note, cx));
+        cx.run_until_parked();
+        app.state
+            .read_with(cx, |state, _| state.windows.tile_windows[&note])
+    }
+
+    fn shown_tiles(app: &TestApp, cx: &TestAppContext) -> Vec<NoteId> {
+        app.state.read_with(cx, |state, _| {
+            state.windows.tile_windows.keys().copied().collect()
+        })
+    }
+
+    #[gpui_kit::test]
+    fn moving_the_data_folder_keeps_what_happened_meanwhile(cx: &mut TestAppContext) {
+        let app = TestApp::start(&["kept open", "closed"], cx);
+        let (kept_open, closed) = (app.notes[0], app.notes[1]);
+        open_tile(&app, kept_open, cx);
+        let closing = open_tile(&app, closed, cx);
+        let target = tempfile::tempdir().expect("temp dir");
+        let folder = target.path().join("moved");
+
+        app.state.update(cx, |state, cx| {
+            state.start_data_dir_migration(folder.clone(), cx);
+        });
+        assert!(app.state.read_with(cx, |state, _| state.is_migrating()));
+        // The user goes on while the copy runs: puts one tile away and closes
+        // an editor with text that cannot be saved right now.
+        cx.update(|cx| crate::views::tile::close_tile_window(closed, cx));
+        assert!(cx.update_window(closing, |_, _, _| ()).is_err());
+        app.state.update(cx, |state, cx| {
+            assert!(state.update_note_body(closed, "typed", cx).is_err());
+            state.keep_unsaved_body(closed, "typed".to_owned(), cx);
+        });
+        cx.run_until_parked();
+
+        app.state.read_with(cx, |state, _| {
+            assert!(!state.is_migrating());
+            assert_eq!(state.store().data_dir(), folder);
+            assert_eq!(state.config().data_dir_override.as_deref(), Some(&*folder));
+            assert_eq!(state.note(closed).expect("note").body, "typed");
+        });
+        let moved = FsNoteStore::open(&folder).expect("open the new folder");
+        let stored = moved.load(closed).expect("load");
+        assert_eq!(stored.body, "typed");
+        assert!(!stored.tile_open);
+        assert_eq!(shown_tiles(&app, cx), [kept_open]);
+    }
+
+    #[gpui_kit::test]
+    fn a_failed_move_picks_up_what_changed_meanwhile(cx: &mut TestAppContext) {
+        let app = TestApp::start(&["before"], cx);
+        let note = app.notes[0];
+        // Not an empty folder: the move is refused.
+        let target = tempfile::tempdir().expect("temp dir");
+        std::fs::create_dir(target.path().join("notes")).expect("dir");
+        std::fs::write(target.path().join("notes/other.md"), "other").expect("write");
+
+        app.state.update(cx, |state, cx| {
+            state.start_data_dir_migration(target.path().to_path_buf(), cx);
+            // Would be reported by the file watcher and refused as a reload.
+        });
+        let file = app
+            .state
+            .read_with(cx, |state, _| state.store().note_path(note));
+        std::fs::write(file, "edited elsewhere").expect("write");
+        app.state.update(cx, |state, cx| {
+            assert!(!state.reload_from_disk(cx), "refused while moving");
+        });
+        cx.run_until_parked();
+
+        app.state.read_with(cx, |state, _| {
+            assert!(!state.is_migrating());
+            assert_eq!(state.config().data_dir_override, None);
+            assert_eq!(state.note(note).expect("note").body, "edited elsewhere");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_write_that_finds_its_note_deleted_closes_the_tile(cx: &mut TestAppContext) {
+        let app = TestApp::start(&["note", "existing"], cx);
+        let main = app.open_main(cx);
+        open_tile(&app, app.notes[0], cx);
+        app.other_process()
+            .delete(app.notes[0], DeleteMode::Permanent)
+            .expect("delete elsewhere");
+        app.state.update(cx, |state, cx| {
+            state.set_note_color(app.notes[0], NoteColor::Blue, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(shown_tiles(&app, cx), []);
+        close(main, cx);
+    }
+
     /// P0 regression guard. Removing a window runs the window-closed
     /// observers synchronously, and those update `AppState`; doing it inside
-    /// an `AppState` update panics with a double lease. GPUI test windows
-    /// are not available here, so this pins the rule at the source level:
+    /// an `AppState` update panics with a double lease. A test only catches
+    /// that on the path it takes, so this pins the rule at the source level:
     /// state code closes windows only through `close_windows_after_update`.
     #[test]
     fn state_code_closes_windows_only_after_the_update() {
