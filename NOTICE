@@ -26,11 +26,24 @@ Rust crates
 -----------
 
 Floret binaries statically link the Rust crates pinned in Cargo.lock, each
-under its own license. They are predominantly permissive (MIT, Apache-2.0,
-BSD, ISC, Zlib, Unicode-3.0 and similar), and GPUI, gpui-component and
-gpui-kit are Apache-2.0. The option-ext crate is MPL-2.0 and is used
-unmodified; its source is available from crates.io. Each crate's license text
-is distributed with its source.
+under its own license. THIRD-PARTY-LICENSES.txt lists them with their license
+texts and comes with every package of Floret. They are permissive (MIT,
+Apache-2.0, BSD, ISC, Zlib, Unicode-3.0 and similar), and GPUI, gpui-component
+and gpui-kit are Apache-2.0, with these exceptions:
+
+- The option-ext crate is MPL-2.0 and is used unmodified. Its source is at
+  https://crates.io/crates/option-ext.
+- On Linux, the wayland-protocols-plasma crate, itself MIT, generates code from
+  the description of KDE's blur protocol, which is LGPL-2.1-or-later. The
+  description is at
+  https://invent.kde.org/libraries/plasma-wayland-protocols.
+
+Syntax definitions
+------------------
+
+The colors in code blocks come from the syntax definitions in the two-face
+crate. They are under the MIT, BSD and Apache-2.0 licenses and similar ones;
+THIRD-PARTY-LICENSES.txt has their notices.
 
 Lucide icons
 ------------

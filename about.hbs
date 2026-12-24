@@ -1,0 +1,486 @@
+{{!--
+The template of THIRD-PARTY-LICENSES.txt, for cargo-about. docs/RELEASING.md says
+when and how to run it.
+
+cargo-about only knows the licenses of crates. What some crates carry inside is
+written out below by hand: icons, syntax definitions and a few notices. Compare
+it with the crate when gpui-kit-assets or two-face gets a new version.
+--}}
+THIRD-PARTY LICENSES
+
+The programs floret and floret-cli are under the MIT License, see LICENSE. They
+contain the third-party software below, each part under its own license. The
+list covers Windows, macOS and Linux together, so some parts are missing from the
+copy for your system. It also names some crates that only help to build Floret.
+
+This file is generated. Do not edit it; see docs/RELEASING.md.
+
+Contents
+
+  1. Rust crates
+  2. More notices for some of these crates
+  3. Icons
+  4. Syntax definitions
+
+
+===============================================================================
+1. Rust crates
+===============================================================================
+
+The source code of every crate is at https://crates.io/crates/<name>.
+
+Licenses, with the number of crates:
+
+{{#each overview}}
+  {{{name}}} ({{{id}}}): {{count}}
+{{/each}}
+
+
+-------------------------------------------------------------------------------
+Apache License 2.0
+-------------------------------------------------------------------------------
+
+Used by:
+
+{{#each licenses}}
+{{#if (eq id "Apache-2.0")}}
+{{#each used_by}}
+  {{{crate.name}}} {{{crate.version}}}
+{{/each}}
+{{/if}}
+{{/each}}
+
+{{!-- The crates repeat this text with small differences in the appendix. The one
+without a file of its own is the original wording. --}}
+{{#each licenses}}
+{{#if (and (eq id "Apache-2.0") (not source_path))}}
+{{{text}}}
+
+{{/if}}
+{{/each}}
+{{#each licenses}}
+{{#if (ne id "Apache-2.0")}}
+
+-------------------------------------------------------------------------------
+{{{name}}}
+-------------------------------------------------------------------------------
+
+Used by:
+
+{{#each used_by}}
+  {{{crate.name}}} {{{crate.version}}}
+{{/each}}
+
+{{{text}}}
+
+{{/if}}
+{{/each}}
+
+===============================================================================
+2. More notices for some of these crates
+===============================================================================
+
+These crates are under the MIT License, but their packages contain no license
+file. The notices come from their repositories.
+
+  harfrust
+      Copyright (c) HarfBuzz developers
+      Copyright (c) 2020 Yevhenii Reizner
+  block2, objc-sys, objc2, objc2-app-kit, objc2-encode, objc2-foundation
+      Copyright 2026 Mads Marquart
+  rust-i18n-macro, rust-i18n-support
+      Copyright (c) 2021 Longbridge
+  seahash
+      (its license has no copyright line)
+  taffy
+      Copyright (c) 2018 Visly Inc.
+      Copyright (c) 2026 Taffy Authors
+  zed-xim-ctext, zed-xim-parser
+      Copyright (c) 2020 Riey
+
+-------------------------------------------------------------------------------
+Part of wayland-protocols-plasma (Linux only)
+-------------------------------------------------------------------------------
+
+This crate generates code from the description of KDE's blur protocol, blur.xml
+of https://invent.kde.org/libraries/plasma-wayland-protocols:
+
+  Copyright 2015 Martin Gräßlin
+  Copyright 2015 Marco Martin
+  LGPL-2.1-or-later
+
+Floret contains the names and numbers of that interface, none of KDE's programs.
+
+-------------------------------------------------------------------------------
+Part of atomic-waker and futures-lite
+-------------------------------------------------------------------------------
+
+Copyright (c) 2016 Alex Crichton
+Copyright (c) 2017 The Tokio Authors
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+-------------------------------------------------------------------------------
+Part of crossbeam-channel
+-------------------------------------------------------------------------------
+
+The Go Programming Language
+https://golang.org/LICENSE
+
+Copyright (c) 2009 The Go Authors. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+   * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+   * Neither the name of Google Inc. nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+
+===============================================================================
+3. Icons
+===============================================================================
+
+Floret contains a selection of the Lucide icons, taken from the crate
+gpui-kit-assets.
+
+ISC License
+
+Copyright (c) 2026 Lucide Icons and Contributors
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+---
+
+The following Lucide icons are derived from the Feather project:
+
+airplay, alert-circle, alert-octagon, alert-triangle, aperture, arrow-down-
+circle, arrow-down-left, arrow-down-right, arrow-down, arrow-left-circle,
+arrow-left, arrow-right-circle, arrow-right, arrow-up-circle, arrow-up-left,
+arrow-up-right, arrow-up, at-sign, calendar, cast, check, chevron-down,
+chevron-left, chevron-right, chevron-up, chevrons-down, chevrons-left,
+chevrons-right, chevrons-up, circle, clipboard, clock, code, columns, command,
+compass, corner-down-left, corner-down-right, corner-left-down, corner-left-up,
+corner-right-down, corner-right-up, corner-up-left, corner-up-right, crosshair,
+database, divide-circle, divide-square, dollar-sign, download, external-link,
+feather, frown, hash, headphones, help-circle, info, italic, key, layout, life-
+buoy, link-2, link, loader, lock, log-in, log-out, maximize, meh, minimize,
+minimize-2, minus-circle, minus-square, minus, monitor, moon, more-horizontal,
+more-vertical, move, music, navigation-2, navigation, octagon, pause-circle,
+percent, plus-circle, plus-square, plus, power, radio, rss, search, server,
+share, shopping-bag, sidebar, smartphone, smile, square, table-2, tablet,
+target, terminal, trash-2, trash, triangle, tv, type, upload, x-circle,
+x-octagon, x-square, x, zoom-in, zoom-out
+
+The MIT License (MIT) (for the icons listed above)
+
+Copyright (c) 2013-present Cole Bemis
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+===============================================================================
+4. Syntax definitions
+===============================================================================
+
+The colors in code blocks come from the syntax definitions in the crate two-face
+0.4.5, which were collected by the bat project (https://github.com/sharkdp/bat).
+Those that ask for a notice are listed here.
+
+-------------------------------------------------------------------------------
+Syntax definitions under the MIT License
+-------------------------------------------------------------------------------
+
+  Rust (no copyright line)
+  AWK
+      Copyright (c) 2012-2014 John Nilsson
+  Ada
+      Copyright (c) 2020 Simon Rowe
+  AsciiDoc
+      Copyright 2014 Matt Neuburg <http://www.apeth.net/matt/default.html>
+      Copyright 2015 Jakub Jirutka <jakub@jirutka.cz> and the Asciidoctor Project.
+  CFML
+      Copyright (c) 2015
+  CMake
+      Copyright (c) 2012-2020 The Sublime CMake authors
+  CoffeeScript
+      Copyright (c) 2019 sustained
+  Crontab
+      Copyright (c) 2018 Varun Nayyar
+      Copyright (c) 2019 Michael Lyons
+  Crontab/cron_descriptor
+      Copyright (c) 2016 Adam Schubert
+  Dart
+      Copyright (c) 2020
+  Docker
+      Copyright 2014 Asbjorn Enge
+  DotENV
+      Copyright (c) 2016 Zayn Ali
+  Elixir
+      Copyright (c) 2017 Po Chen
+  Elm
+      Copyright (c) 2013-2014 Alex Neslusan
+  Email
+      Copyright (c) 2020 Mario Zaizar
+  Fish
+      Copyright (c) 2017 Phidica Veia
+  Groff
+      Copyright (c) 2013 carsonoid
+  JavaScript (Babel)
+      Copyright (c) 2015 Andres Suarez
+  Julia
+      Copyright (c) 2016-2021 Viktor Qvarfordt and other contributors
+  LLVM
+      Copyright (c) 2013 Peter Zotov <whitequark@whitequark.org>
+  LiveScript
+      Copyright (c) 2012 Paul Miller (http://paulmillr.com/), Jeremy Ashkenas
+  MediaWiki
+      Copyright (c) 2012 Anton S. Gnidenko (aka tosher)
+      This project uses code from other open source projects which may include
+      licenses of their own.
+  Nginx
+      Copyright (c) 2014 Brandon Wamboldt
+  Ninja
+      Copyright (c) 2015 K. Adam Christensen
+  Nix
+      Copyright (c) 2016 Wout Mertens
+  PowerShell
+      Copyright (c) Microsoft Corporation
+  Protobuf
+      Copyright (c) 2013-2014 Yuxi Evan You
+  Puppet
+      Copyright (c) 2014 Peter Souter
+  PureScript
+      Copyright (c) 2017 b123400
+  QML
+      Copyright (c) 2013 Sergey Kozlov
+  Robot
+      Copyright (c) 2016 Andriy Hrytskiv Tatu Aalto
+  SCSS_Sass
+      Copyright (c) 2018 Koen Lageveen
+  Slim
+      Copyright (c) 2014 Slim Team
+  Stylus
+      Copyright (c) 2011-2013 Billy Moon <billy@itaccess.org>
+      Copyright (c) 2013 Dmitriy Kubyshkin <dmitriy@kubyshkin.ru>
+  SublimeEthereum
+      Copyright (c) 2015+ uniqpath
+  Svelte
+      Copyright (c) 2018 Cornelius Ukena
+  Swift
+      Copyright (c) 2014 Matthew Alexander <matt@queg.net>
+  TOML
+      Copyright (c) 2021 Jason Williams
+  Terraform
+      Copyright (c) 2016 Alex Louden
+  VimL
+      Copyright (c) 2014 Salvatore Gentile
+  Vue
+      Copyright (c) 2013-2016 Evan You
+  Zig
+      Copyright (c) 2018 Jeff Fowler
+  cmd-help
+      Copyright (c) 2022-2024 Víctor González Prieto
+  gnuplot
+      Copyright (c) 2014 hesstobi
+  hosts
+      Copyright (c) 2015 Brandon Wamboldt
+  http-request-response
+      Copyright (c) 2021 Keith Hall
+  varlink
+      Copyright (c) 2019
+  vscode-wgsl
+      Copyright (c) 2021 Bartłomiej Maryńczak
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+-------------------------------------------------------------------------------
+Syntax definitions under the Apache License 2.0 (text in part 1)
+-------------------------------------------------------------------------------
+
+  Crystal
+      Copyright 2014-2015 Manas Technology Solutions.
+  Jsonnet (no copyright line)
+  Kotlin
+      Copyright 2012-2014 Vladimir Kostyukov
+  Lean (no copyright line)
+  NSIS
+      Copyright 2014 Sublime HQ Pty Ltd
+  SLS
+      Copyright 2014-2015 SaltStack Team
+  SystemVerilog
+      Copyright 2014 Clams
+  TypeScript (no copyright line)
+
+-------------------------------------------------------------------------------
+Apache
+-------------------------------------------------------------------------------
+
+Copyright (c) 2012, Colin T.A. Gray
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
+ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+The views and conclusions contained in the software and documentation are those
+of the authors and should not be interpreted as representing official policies,
+either expressed or implied, of this project.
+
+-------------------------------------------------------------------------------
+HTML (Twig)
+-------------------------------------------------------------------------------
+
+Copyright (c) 2014, Andrew Fricke
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+* Redistributions of source code must retain the above copyright notice, this
+  list of conditions and the following disclaimer.
+
+* Redistributions in binary form must reproduce the above copyright notice,
+  this list of conditions and the following disclaimer in the documentation
+  and/or other materials provided with the distribution.
+
+* The names of its contributors may not be used to endorse or promote products
+  derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+-------------------------------------------------------------------------------
+Org mode
+-------------------------------------------------------------------------------
+
+Copyright (c) 2014, Jez Cope
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+* Redistributions of source code must retain the above copyright notice, this
+  list of conditions and the following disclaimer.
+
+* Redistributions in binary form must reproduce the above copyright notice,
+  this list of conditions and the following disclaimer in the documentation
+  and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.

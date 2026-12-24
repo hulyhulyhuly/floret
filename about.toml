@@ -1,0 +1,79 @@
+# Settings of cargo-about, which writes THIRD-PARTY-LICENSES.txt.
+# docs/RELEASING.md says when and how to run it.
+
+# The licenses Floret may ship in an MIT-licensed binary. A crate under any
+# other license makes the run fail, so that a person looks at it first.
+#
+# The order is the preference where a crate offers a choice. Apache-2.0 comes
+# first because hundreds of crates share its exact text, while every MIT text
+# has its own copyright line.
+accepted = [
+    "Apache-2.0",
+    "MIT",
+    "Zlib",
+    "ISC",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "0BSD",
+    "BSL-1.0",
+    "Unicode-3.0",
+    "CC0-1.0",
+    "Unlicense",
+]
+
+# The platforms of the release packages.
+targets = [
+    "x86_64-pc-windows-msvc",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-unknown-linux-gnu",
+]
+
+# Neither ends up in a binary.
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+
+# Floret's own crates, which are under LICENSE.
+private = { ignore = true }
+
+# MPL-2.0 asks for the source of the crate itself, not of the program around it.
+# It is allowed crate by crate, because a changed copy would have to be
+# published. NOTICE says where to find the source.
+[option-ext]
+accepted = ["MPL-2.0"]
+
+# Part of the dependency graph cargo-about sees, but behind a feature that is
+# off: `cargo tree -i dwrote` finds nothing on any platform.
+[dwrote]
+accepted = ["MPL-2.0"]
+
+# cargo-about does not recognize the license files of these crates on its own.
+# A new version may need a new checksum: `sha256sum` of the file.
+[exr.clarify]
+license = "BSD-3-Clause"
+[[exr.clarify.files]]
+path = "LICENSE.md"
+checksum = "97e4d3aa7a9e8ac31979c16ca8bb2b628a9cb72c3362185ad2bf4ad77f43551f"
+
+[sha1_smol.clarify]
+license = "BSD-3-Clause"
+[[sha1_smol.clarify.files]]
+path = "LICENSE"
+checksum = "282a21b0710441c364025461a447362daf18f5798a7b72ae2f801a2aa536da51"
+
+[libm.clarify]
+license = "MIT"
+[[libm.clarify.files]]
+path = "LICENSE.txt"
+checksum = "3823dda7cf046602f4b4e77ec8e227863dc4736037cc85bb33d9f19febe16bb7"
+
+[dpi.clarify]
+license = "Apache-2.0 AND MIT"
+[[dpi.clarify.files]]
+path = "LICENSE"
+license = "Apache-2.0"
+checksum = "6dc0e068dcf3a5bc8e054205b85b7720e1d49265bbc64bf515d2cf79197df69a"
+[[dpi.clarify.files]]
+path = "LICENSE-LIBM-MIT"
+license = "MIT"
+checksum = "9eff396a99bafd208e7126602420d6864f6066c08b84485a5b032320a9c01997"
