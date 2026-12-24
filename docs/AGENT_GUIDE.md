@@ -11,14 +11,26 @@ For prompt-ready operational instructions to give your agent, see [skills/floret
 
 ---
 
-## 1. Building `floret-cli`
+## 1. Where `floret-cli` is
 
-`floret-cli` needs neither GPUI nor a WebView nor a display server, and runs no async runtime of its own (on Linux, `floret-platform` does compile a D-Bus stack with an async executor):
+Every copy of Floret comes with `floret-cli`, so there is nothing to build or to download separately:
+
+| | Full path |
+| --- | --- |
+| Windows, installer | `%LOCALAPPDATA%\Programs\Floret\floret-cli.exe`, or in the folder chosen while installing |
+| Windows, zip | Next to `floret.exe` |
+| macOS | `/Applications/Floret.app/Contents/MacOS/floret-cli` |
+| Linux | `~/.local/bin/floret-cli` |
+
+To type `floret-cli` in a terminal without its path, use *Settings → Integrations* in the app, or run `setup path add` once with the full path. `setup path status` and `setup path remove` show and undo it:
 
 ```sh
-cargo build --release -p floret-cli
-# target/release/floret-cli (or target\release\floret-cli.exe on Windows)
+/abs/path/to/floret-cli setup path add
 ```
+
+On Windows, this adds the folder to the `Path` of your account. On macOS and Linux, it makes a link in a folder that is on your `PATH`; if there is none, the link goes to `~/.local/bin`, and you are told which line to add to the files of your shell. Open a new terminal afterwards.
+
+From the source code, `cargo build --release -p floret-cli` builds it alone. It needs neither GPUI nor a WebView nor a display server.
 
 Command-line options of the MCP server:
 
@@ -49,6 +61,8 @@ One command registers the MCP server with all of them that are on your `PATH`:
 floret-cli setup mcp add
 ```
 
+*Settings → Integrations* in the app does the same for each tool, and so does the Windows installer if you choose the add-on. Start a new session of the tool afterwards.
+
 It runs the `mcp add` command of each tool, never edits their files, and registers the absolute path of this `floret-cli` under the name `floret` for all your projects. Running it again changes nothing, except that it replaces an entry for another copy of `floret-cli`. An entry with options or environment variables of your own (such as `--read-only`) is never replaced: the command fails with `conflict` and says how to remove it. (Gemini CLI does not show the environment variables of an entry, so there only other options are noticed.)
 
 | Command | What it does |
@@ -59,17 +73,15 @@ It runs the `mcp add` command of each tool, never edits their files, and registe
 
 `--client claude-code`, `--client codex` and `--client gemini` limit the first two and `add` to the tools you name. With `--json`, each tool is reported with a `status` of `registered`, `not_registered`, `registered_elsewhere` (`command` says what it runs) or `not_installed`. If a tool fails, the others are still set up, and the error lists the result of each one under `clients`.
 
-To type `floret-cli` in a terminal without its path, run `setup path add` once with the full path; `setup path status` and `setup path remove` show and undo it:
-
-```sh
-/abs/path/to/floret-cli setup path add
-```
-
 No `setup` command opens or creates a note library.
 
 ### Setting it up by hand
 
-For any other client, or for options of your own, register **`floret-cli`** with the argument `mcp`. Replace `/abs/path/to/floret-cli` with the absolute path to your binary (on Windows, use double backslashes or forward slashes, e.g. `C:/tools/floret-cli.exe`).
+For any other client, or for options of your own such as `--read-only`, register **`floret-cli`** with the argument `mcp`. `floret-cli setup mcp config` prints the JSON that most clients take, with the right path in it; *Other Tools* in the settings copies the same.
+
+In the examples below, replace `/abs/path/to/floret-cli` with the [full path](#1-where-floret-cli-is) of yours. Write it out: not every client resolves `~` or `%LOCALAPPDATA%`. In JSON and TOML on Windows, use forward slashes or double backslashes, e.g. `C:/Users/you/AppData/Local/Programs/Floret/floret-cli.exe`.
+
+An entry made by hand with options or environment variables is yours: `setup mcp add` does not replace it.
 
 ### Claude Desktop
 
@@ -154,7 +166,7 @@ gemini mcp add --scope user floret /abs/path/to/floret-cli mcp
 
 ### Other clients
 
-Most take the same JSON as Claude Desktop; `floret-cli setup mcp config` prints it.
+Most take the same JSON as Claude Desktop: the output of `floret-cli setup mcp config`.
 
 ---
 

@@ -14,6 +14,10 @@ Work safely on a local Floret Markdown notes library using either the **MCP serv
   - Markdown checkbox operations (`task list`, `task toggle`)
   - Category lifecycle management (`category create`, `category rename`, `category delete`)
   - Reading bodies from files or stdin (`--body-file`, `--stdin`)
+  - Earlier texts of a note (`note history`, `note restore`)
+
+- **If there is no MCP connection yet** and the user wants one, `floret-cli setup mcp add` registers the server with Claude Code, Codex CLI and Gemini CLI (`--client <NAME>` limits it to one). It changes the settings of those tools, so ask first. The tools only see it in a new session. For other clients, `floret-cli setup mcp config` prints the JSON.
+- **If `floret-cli` is not found**, it is not on the `PATH`. It comes with the app: `%LOCALAPPDATA%\Programs\Floret\floret-cli.exe` (Windows), `/Applications/Floret.app/Contents/MacOS/floret-cli` (macOS) or `~/.local/bin/floret-cli` (Linux), unless the user chose another folder. Use the full path, or offer to run its `setup path add`.
 
 Always pass `--json` to `floret-cli` so stdout and stderr are machine-readable and match the MCP server's JSON shapes field for field.
 

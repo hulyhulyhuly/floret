@@ -33,12 +33,20 @@ The signature does **not** protect
 - the first installation. The installer and the macOS app are not signed with a
   certificate that Windows or Apple knows, so the system may warn about them.
 
-You can check a file you downloaded yourself. `SHA256SUMS` in each release lists
-the checksums, and GitHub's command line tells whether the file was built from
-this repository:
+## Checking a download
+
+`SHA256SUMS` in each release lists the checksums of its files. On Linux, this
+compares the files you have with the list:
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
+```
+
+`shasum -a 256 <file>` on macOS and `Get-FileHash <file>` in PowerShell on Windows
+print the checksum, to compare it yourself. [GitHub's command
+line](https://cli.github.com/) tells whether a file was built from this repository:
+
+```sh
 gh attestation verify <file> --repo hulyhulyhuly/floret
 ```
 
