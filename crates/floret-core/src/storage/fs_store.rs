@@ -19,7 +19,7 @@ use super::{
     CATEGORIES_FILE_NAME, DeleteMode, HISTORY_DIR_NAME, IMAGE_EXTENSIONS, IMAGES_DIR_NAME,
     LOCK_FILE_NAME, MAX_IMAGE_BYTES, MAX_IMPORT_BYTES, META_DIR_NAME, MOVED_MARKER_FILE_NAME,
     NOTES_DIR_NAME, NoteStore, NoteVersion, SEEDED_MARKER_FILE_NAME, history, is_temp_file_name,
-    read_lock, remove_file, write_atomic, write_lock,
+    json_keeping_unknown_fields, read_lock, remove_file, strip_bom, write_atomic, write_lock,
 };
 use crate::error::{CoreError, Result};
 use crate::i18n::{Locale, TextKey};
@@ -918,8 +918,10 @@ impl FsNoteStore {
 
     fn write_meta_unlocked(&self, id: NoteId, meta: &NoteMeta) -> Result<()> {
         let path = self.meta_path(id);
-        let json = serde_json::to_vec_pretty(meta).map_err(|e| CoreError::json(&path, e))?;
-        if let Ok(existing) = std::fs::read(&path) {
+        let existing = std::fs::read(&path).ok();
+        let json = json_keeping_unknown_fields(meta, existing.as_deref())
+            .map_err(|e| CoreError::json(&path, e))?;
+        if let Some(existing) = existing {
             if existing == json {
                 return Ok(());
             }
@@ -1343,12 +1345,6 @@ fn normalize_category(raw: &str) -> Result<Option<CategoryName>> {
     }
 }
 
-/// `bytes` without the UTF-8 byte-order mark some editors add, which a JSON
-/// parser rejects.
-fn strip_bom(bytes: &[u8]) -> &[u8] {
-    bytes.strip_prefix("\u{feff}".as_bytes()).unwrap_or(bytes)
-}
-
 /// Fingerprint of a note body (64-bit FNV-1a, in hex) to notice edits made
 /// by other programs. It is stored on disk, so it must never change between
 /// versions; std's hashers do not promise that. It is no security feature.
@@ -1761,6 +1757,40 @@ mod tests {
         assert_eq!(reloaded.title_override.as_deref(), Some("Kept"));
         assert_eq!(reloaded.created_at, note.created_at);
         assert!(!store.corrupt_meta_path(note.id).exists());
+    }
+
+    #[test]
+    fn metadata_of_a_newer_version_survives_every_kind_of_edit() {
+        let (_dir, store) = store();
+        let note = note_in("body", "Work");
+        store.save(&note).expect("save");
+        let path = store.meta_path(note.id);
+        let read = || -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("JSON")
+        };
+        let links = serde_json::json!([{ "target": NoteId::new().to_string() }]);
+        let mut newer = read();
+        newer["links"] = links.clone();
+        newer["geometry"]["screen"] = 2.into();
+        std::fs::write(&path, newer.to_string()).expect("write");
+
+        store
+            .update_note(note.id, |note| {
+                note.pinned = true;
+                note.set_body("edited");
+                Ok::<_, CoreError>(true)
+            })
+            .expect("update");
+        store.rename_category("Work", "Play").expect("rename");
+        store
+            .save(&store.load(note.id).expect("load"))
+            .expect("save");
+
+        let json = read();
+        assert_eq!(json["links"], links);
+        assert_eq!(json["geometry"]["screen"], 2);
+        assert_eq!(json["pinned"], true);
+        assert_eq!(json["category"], "Play");
     }
 
     #[test]

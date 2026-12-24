@@ -30,6 +30,9 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
+use serde::Serialize;
+use serde_json::Value;
+
 use crate::error::{CoreError, Result};
 use crate::model::{Note, NoteId};
 
@@ -220,6 +223,55 @@ pub(crate) fn write_lock<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_,
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// `bytes` without the UTF-8 byte-order mark some editors add, which a JSON
+/// parser rejects.
+pub(crate) fn strip_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix("\u{feff}".as_bytes()).unwrap_or(bytes)
+}
+
+/// `value` as JSON to replace a file that now holds `existing`, with the fields
+/// in there that this version of Floret does not know.
+///
+/// Several versions can share a library: a synced folder, an older
+/// `floret-cli`, a downgrade. Each of them rewrites whole files, so an older one
+/// would otherwise delete what a newer one stored in them.
+///
+/// `T` has to serialize every field, empty ones too: one it leaves out looks
+/// unknown, and its old value would come back.
+pub(crate) fn json_keeping_unknown_fields<T: Serialize>(
+    value: &T,
+    existing: Option<&[u8]>,
+) -> serde_json::Result<Vec<u8>> {
+    let mut json = serde_json::to_value(value)?;
+    let adopted = existing
+        .and_then(|bytes| serde_json::from_slice(strip_bom(bytes)).ok())
+        .is_some_and(|existing| adopt_unknown_fields(&mut json, existing));
+    if adopted {
+        serde_json::to_vec_pretty(&json)
+    } else {
+        // Keeps the fields in their usual order, which a `Value` does not.
+        serde_json::to_vec_pretty(value)
+    }
+}
+
+/// Adds the fields only `source` has to `target`, in nested objects too.
+/// Returns whether there were any.
+fn adopt_unknown_fields(target: &mut Value, source: Value) -> bool {
+    let (Value::Object(target), Value::Object(source)) = (target, source) else {
+        return false;
+    };
+    let mut adopted = false;
+    for (name, value) in source {
+        if let Some(known) = target.get_mut(&name) {
+            adopted |= adopt_unknown_fields(known, value);
+        } else {
+            target.insert(name, value);
+            adopted = true;
+        }
+    }
+    adopted
+}
+
 /// Writes `bytes` to `path` atomically: readers observe either the old or the
 /// new content, never a torn file, even if the process dies mid-write.
 ///
@@ -295,7 +347,43 @@ pub(crate) fn is_temp_file_name(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
+
+    #[test]
+    fn unknown_fields_are_kept_and_known_ones_replaced() {
+        let existing = json!({
+            "color": "blue",
+            "size": { "width": 1, "unit": "cm" },
+            "links": [{ "to": "x" }],
+        });
+        let value = json!({ "color": "pink", "size": { "width": 2 } });
+        let kept = json_keeping_unknown_fields(&value, Some(existing.to_string().as_bytes()));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&kept.expect("JSON")).expect("JSON"),
+            json!({
+                "color": "pink",
+                "size": { "width": 2, "unit": "cm" },
+                "links": [{ "to": "x" }],
+            })
+        );
+    }
+
+    #[test]
+    fn without_unknown_fields_the_order_stays_the_usual_one() {
+        #[derive(Serialize)]
+        struct Unsorted {
+            z: u8,
+            a: u8,
+        }
+        let value = Unsorted { z: 1, a: 2 };
+        let usual = serde_json::to_vec_pretty(&value).expect("JSON");
+        for existing in [None, Some("{ not json"), Some("[1]"), Some(r#"{"a": 9}"#)] {
+            let json = json_keeping_unknown_fields(&value, existing.map(str::as_bytes));
+            assert_eq!(json.expect("JSON"), usual, "{existing:?}");
+        }
+    }
 
     #[test]
     fn in_memory_store_crud() {
