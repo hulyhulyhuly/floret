@@ -2,11 +2,12 @@
 //! window lifecycle (close to tray / quit) and OS event dispatch.
 
 use floret_core::config::ZoomStep;
+use floret_core::i18n::{Locale, TextKey};
 use floret_core::model::NoteId;
 use floret_platform::hotkey::HotkeyAction;
 use floret_platform::single_instance::InstanceMessage;
 use floret_platform::tray::TrayCommand;
-use gpui_kit::{AnyWindowHandle, App, Entity, WindowId};
+use gpui_kit::{AnyWindowHandle, App, Entity, Menu, MenuItem, OperatingSystem, WindowId};
 
 use crate::actions::{
     NewNote, OpenAbout, OpenSettings, OpenShortcutsReference, QuickNote, Quit, ZoomIn, ZoomOut,
@@ -32,8 +33,54 @@ pub fn install(state: &Entity<AppState>, cx: &mut App) {
     })
     .detach();
     register_global_actions(cx);
+    let locale = state.read(cx).locale();
+    install_app_menu(locale, cx);
     route_window_requests(state, cx);
     install_window_lifecycle(cx);
+}
+
+/// Fills the macOS menu bar with labels in `locale`; other systems have none.
+///
+/// It is more than a second way to reach these commands: key bindings are
+/// dispatched through a window, so once the last one is closed to the tray,
+/// only the menu still answers ⌘Q, ⌘N and ⌘,.
+pub fn install_app_menu(locale: Locale, cx: &mut App) {
+    if crate::keycaps::host_os(cx) == OperatingSystem::Mac {
+        cx.set_menus([app_menu(locale)]);
+    }
+}
+
+/// The application menu. macOS titles it with the app's own name.
+fn app_menu(locale: Locale) -> Menu {
+    Menu::new(floret_core::APP_NAME).items([
+        MenuItem::action(locale.tr(TextKey::SettingsAbout), OpenAbout),
+        MenuItem::separator(),
+        MenuItem::action(locale.tr(TextKey::TraySettings), OpenSettings),
+        MenuItem::separator(),
+        MenuItem::action(locale.tr(TextKey::NewNote), NewNote),
+        MenuItem::action(locale.tr(TextKey::QuickNote), QuickNote),
+        MenuItem::separator(),
+        MenuItem::action(locale.tr(TextKey::TrayQuit), Quit),
+    ])
+}
+
+/// macOS asked the running app to show itself: its Dock icon was clicked, or
+/// it was opened again from Finder.
+pub fn reopen(cx: &mut App) {
+    // Nothing to show yet while the app is still starting.
+    let Some(state) = FloretAppGlobal::try_state(cx) else {
+        return;
+    };
+    // macOS brings such a window forward by itself, and the main window must
+    // not cover it. Tiles do not count: they stay open while the app is
+    // closed to the tray.
+    let windows = &state.read(cx).windows;
+    let other_window = windows.settings_window.is_some()
+        || windows.about_window.is_some()
+        || !windows.quick_note_windows.is_empty();
+    if !other_window {
+        views::main_window::open_or_focus_main_window(cx);
+    }
 }
 
 /// Fallback handlers: actions bubble up from the focused window to these
@@ -477,7 +524,90 @@ fn set_notes_hidden(hidden: bool, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::{OwnedMenuItem, TestAppContext};
+
     use super::*;
+    use crate::actions::{SHORTCUTS, Scope};
+    use crate::test_app::{self, TestApp};
+
+    #[test]
+    fn the_app_menu_shows_app_wide_shortcuts_and_ends_with_quit() {
+        for locale in Locale::ALL {
+            let mut last = None;
+            for item in app_menu(locale).items {
+                let MenuItem::Action { name, action, .. } = item else {
+                    continue;
+                };
+                assert!(!name.trim().is_empty());
+                // Any other action could not be handled without a window.
+                assert!(
+                    SHORTCUTS.iter().any(|shortcut| {
+                        shortcut.scope == Scope::App && shortcut.action(0).name() == action.name()
+                    }),
+                    "{name}"
+                );
+                last = Some(action);
+            }
+            assert!(last.expect("an action").partial_eq(&Quit));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_app_menu_follows_the_language(cx: &mut TestAppContext) {
+        let app = TestApp::start(&["note"], cx);
+        let quit_label = |cx: &mut TestAppContext| {
+            let menus = cx.update(|cx| cx.get_menus()).unwrap_or_default();
+            menus.first().and_then(|menu| match menu.items.last() {
+                Some(OwnedMenuItem::Action { name, .. }) => Some(name.clone()),
+                _ => None,
+            })
+        };
+        let expected = |locale: Locale| {
+            cfg!(target_os = "macos").then(|| locale.tr(TextKey::TrayQuit).to_owned())
+        };
+        assert_eq!(quit_label(cx), expected(Locale::English));
+
+        app.state.update(cx, |state, cx| {
+            let mut config = state.config().clone();
+            config.locale = Some(Locale::TraditionalChinese);
+            assert!(state.save_config(&config, cx));
+        });
+        assert_eq!(quit_label(cx), expected(Locale::TraditionalChinese));
+    }
+
+    #[gpui_kit::test]
+    fn reopening_the_app_brings_the_main_window_back(cx: &mut TestAppContext) {
+        // Clicked in the Dock before the app has finished starting.
+        cx.update(reopen);
+
+        let app = TestApp::start(&["note"], cx);
+        let main_window = |cx: &mut TestAppContext| {
+            app.state
+                .read_with(cx, |state, _| state.windows.main_window)
+        };
+        cx.update(reopen);
+        cx.run_until_parked();
+        let window = main_window(cx).expect("the main window opened");
+
+        cx.update(reopen);
+        cx.run_until_parked();
+        assert_eq!(main_window(cx), Some(window), "focused, not duplicated");
+
+        // An open tile keeps the app running without a tray.
+        app.open_tile(app.notes[0], cx);
+        test_app::close(window, cx);
+        assert_eq!(main_window(cx), None);
+        cx.update(reopen);
+        cx.run_until_parked();
+        let window = main_window(cx).expect("opened although a tile is visible");
+
+        cx.update(|cx| views::notepad::open_quick_note_window(None, cx));
+        cx.run_until_parked();
+        test_app::close(window, cx);
+        cx.update(reopen);
+        cx.run_until_parked();
+        assert_eq!(main_window(cx), None, "the quick note stays in front");
+    }
 
     #[test]
     fn closing_the_main_window_quits_unless_it_goes_to_the_tray() {

@@ -17,6 +17,7 @@ pub mod autostart;
 pub mod console;
 pub mod hotkey;
 pub mod locale;
+pub mod reopen;
 pub mod single_instance;
 pub mod tray;
 pub mod watcher;

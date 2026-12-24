@@ -160,18 +160,32 @@ fn validate_app_id(app_id: &str) -> Result<()> {
 }
 
 /// Validation for entries about to be written: the login session starts them
-/// from an arbitrary working directory, so the executable must be absolute.
+/// from an arbitrary working directory, so the executable must be absolute,
+/// and it must still be there at the next login.
 fn validate_entry(entry: &AutostartEntry) -> Result<()> {
     validate_app_id(&entry.app_id)?;
-    if entry.executable.is_absolute() {
-        Ok(())
+    let reason = if !entry.executable.is_absolute() {
+        "must be absolute"
+    } else if is_translocated(&entry.executable) {
+        "is a temporary copy made by macOS; move the app to the Applications folder first"
     } else {
-        Err(PlatformError::InvalidArgument {
-            what: "executable path",
-            value: entry.executable.display().to_string(),
-            reason: "must be absolute",
-        })
-    }
+        return Ok(());
+    };
+    Err(PlatformError::InvalidArgument {
+        what: "executable path",
+        value: entry.executable.display().to_string(),
+        reason,
+    })
+}
+
+/// Whether macOS runs the app from a randomized read-only mount ("App
+/// Translocation"), as it does with a downloaded app that was never moved:
+/// `/private/var/folders/.../T/AppTranslocation/<UUID>/d/Floret.app/...`. The
+/// path is gone once the app quits, like an AppImage's mount.
+fn is_translocated(executable: &Path) -> bool {
+    executable
+        .components()
+        .any(|component| component.as_os_str() == "AppTranslocation")
 }
 
 // ---------------------------------------------------------------------------
@@ -1013,6 +1027,43 @@ mod tests {
             })
         ));
         validate_entry(&entry(absolute_exe(), &[])).expect("absolute path accepted");
+    }
+
+    #[test]
+    fn a_translocated_app_never_replaces_a_working_entry() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let backend = FileAutostart {
+            dir: temp.path().to_owned(),
+            mechanism: LAUNCH_AGENT,
+        };
+        let installed = entry(absolute_exe(), &["--hidden"]);
+        backend.set_enabled(&installed, true).expect("enable");
+        let path = backend.path(&installed.app_id).expect("path");
+        let before = std::fs::read_to_string(&path).expect("read");
+
+        let translocated = entry(
+            std::env::temp_dir()
+                .join("AppTranslocation/4A1C0F5E-0000-4000-8000-000000000000/d")
+                .join("Floret.app/Contents/MacOS/floret"),
+            &["--hidden"],
+        );
+        for result in [
+            backend.refresh(&translocated),
+            backend.set_enabled(&translocated, true),
+        ] {
+            assert!(matches!(
+                result,
+                Err(PlatformError::InvalidArgument {
+                    what: "executable path",
+                    ..
+                })
+            ));
+        }
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), before);
+        backend
+            .set_enabled(&translocated, false)
+            .expect("switching it off still works");
+        assert!(!path.exists());
     }
 
     // --- Windows command line -------------------------------------------------

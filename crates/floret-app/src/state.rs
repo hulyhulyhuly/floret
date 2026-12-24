@@ -874,6 +874,7 @@ impl AppState {
             self.locale = locale;
             gpui_kit::component::set_locale(locale.tag());
             crate::platform_runtime::relocalize_tray(locale, cx);
+            crate::commands::install_app_menu(locale, cx);
         }
 
         if old.theme != self.config.theme
