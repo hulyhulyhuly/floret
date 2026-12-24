@@ -596,40 +596,19 @@ bus, so the suite needs no display (the Linux tray-host tests start a private
 `cargo test --workspace` and a release build of `floret` and `floret-cli`, all
 with `--locked`. A separate Ubuntu job runs
 `cargo check --workspace --all-targets --locked` on Rust 1.100, the
-`rust-version` declared in the root `Cargo.toml`. To save CI minutes it runs
-only on pushes to `main` and on manual dispatch, not on pull requests.
+`rust-version` declared in the root `Cargo.toml`.
 
 A commit or pull request that changes only `docs/` or Markdown files does not
 start CI. Remove that exception if the build ever embeds such a file.
 
-### Self-hosted runners
+All jobs run on GitHub's own machines, which are free for a public repository.
+Never add a self-hosted runner: anyone could run code on it through a pull
+request. Pull requests from forks run with a read-only token and without
+secrets, and no check needs more.
 
-Every CI job runs on a GitHub-hosted machine by default. A repository variable
-moves one platform to a self-hosted runner, and deleting the variable moves it
-back, without a commit:
-
-| Variable | Value |
-| --- | --- |
-| `CI_RUNNER_WINDOWS` | `["self-hosted", "Windows", "floret"]` |
-| `CI_RUNNER_MACOS` | `["self-hosted", "macOS", "floret"]` |
-| `CI_RUNNER_LINUX` | `["self-hosted", "Linux", "floret"]` (also runs `rustfmt` and the MSRV check) |
-
-Such a runner needs rustup, Git (with Git Bash on Windows), the platform's C
-and C++ build tools and, on Linux, the packages below. Its `.env` file must set:
-
-- `CARGO_HOME` and `RUSTUP_HOME` to folders of its own, because the toolchain
-  action changes the default toolchain.
-- `CARGO_TARGET_DIR` to a folder outside the checkout, which is cleaned before
-  every run. This is what makes later runs fast; delete it when it gets big.
-
-A job waits up to 24 hours for its runner to come online, then fails; re-run the
-failed jobs once the runner is back. Platforms queue separately, so the others
-are checked meanwhile. On `main`, only the newest commit waiting for a platform
-is checked there; the jobs it replaces show up as cancelled.
-
-Jobs run with the rights of the runner's user, so use self-hosted runners only
-while the repository is private: a public one would let anyone run code there
-through a pull request.
+[`.github/workflows/release.yml`](../.github/workflows/release.yml) calls the same
+workflow for a tagged version, then builds, tests, signs and publishes the
+packages. [RELEASING.md](RELEASING.md) describes how to make a release.
 
 ### Linux build dependencies
 
@@ -653,4 +632,4 @@ These are deliberately **not** needed to build: Wayland (`wayland-sys` with
 (`rfd` uses `xdg-portal`, and the tray uses `ksni`), and the libX11 and
 `libxcb-*` extension libraries (`x11rb` implements extensions in Rust). If a
 dependency update changes any of these features, re-run the audit and update
-both the workflow and the README.
+both workflows and the README.
