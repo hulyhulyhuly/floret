@@ -2,19 +2,23 @@
 //! dialogs, menus). Shared by the main window, tiles and quick notes.
 
 use floret_core::i18n::TextKey;
-use floret_core::model::{NoteColor, NoteId};
-use gpui_kit::component::button::ButtonVariant;
+use floret_core::model::{Note, NoteColor, NoteId};
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
-use gpui_kit::component::{Icon, WindowExt as _};
-use gpui_kit::{App, AppContext as _, ClipboardItem, Context, ParentElement as _, Window};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::{Icon, Sizable as _, Size, WindowExt as _};
+use gpui_kit::{
+    App, AppContext as _, ClipboardItem, Context, Div, InteractiveElement as _, ParentElement as _,
+    SharedString, Styled as _, Window, div, px,
+};
 
 use floret_platform::window_ext::WindowCapabilities;
 
 use crate::assets::Lucide;
 use crate::state::{AppEvent, FloretAppGlobal, TileLayer};
 use crate::text::{AppText, tr, tr_app, tr_fmt};
+use crate::theme::ui_rems;
 use crate::views::history::open_version_history;
 use crate::views::widgets::{export_file_name, markdown_open_dialog, markdown_save_dialog};
 
@@ -192,7 +196,7 @@ pub fn note_menu(
             tr(cx, TextKey::MoveToCategory),
             window,
             cx,
-            move |menu, _, cx| category_items(menu, id, &current_category, cx),
+            move |menu, window, cx| category_items(menu, id, &current_category, window, cx),
         )
         .separator()
         .item(
@@ -216,8 +220,43 @@ pub fn note_menu(
         )
 }
 
-/// "Uncategorized" plus every category, the note's current one checked.
-pub fn category_items(menu: PopupMenu, id: NoteId, current: &str, cx: &App) -> PopupMenu {
+/// The note's category as a button that opens the menu to change it, for the
+/// header of a window. Where room is short the name is cut off, down to the
+/// icon, so a long one cannot push the controls after it out of the window.
+/// How wide it gets otherwise is the caller's to limit.
+pub fn category_button(note: &Note, size: Size, cx: &App) -> Div {
+    let id = note.id;
+    let current = note.category.clone();
+    let label: SharedString = if current.is_empty() {
+        tr(cx, TextKey::Uncategorized).into()
+    } else {
+        current.clone().into()
+    };
+    div()
+        .debug_selector(|| "note-category".into())
+        .min_w(ui_rems(28.))
+        .child(
+            Button::new("note-category")
+                .icon(Lucide::Folder)
+                .label(label)
+                .ghost()
+                .with_size(size)
+                .tooltip(tr(cx, TextKey::MoveToCategory))
+                .dropdown_menu(move |menu, window, cx| {
+                    category_items(menu, id, &current, window, cx)
+                }),
+        )
+}
+
+/// "Uncategorized" and every category, the note's current one checked, then
+/// a way to add one. Scrolls once the window is too low for them all.
+fn category_items(
+    menu: PopupMenu,
+    id: NoteId,
+    current: &str,
+    window: &Window,
+    cx: &App,
+) -> PopupMenu {
     let state = FloretAppGlobal::state(cx);
     let names: Vec<String> = state
         .read(cx)
@@ -226,6 +265,9 @@ pub fn category_items(menu: PopupMenu, id: NoteId, current: &str, cx: &App) -> P
         .map(|name| name.as_str().to_owned())
         .collect();
     let menu = menu
+        .scrollable(true)
+        // Menus keep 8 px off the window's edges and have a border.
+        .max_h(window.viewport_size().height - px(18.))
         .item(
             PopupMenuItem::new(tr(cx, TextKey::Uncategorized))
                 .checked(current.is_empty())
@@ -235,17 +277,41 @@ pub fn category_items(menu: PopupMenu, id: NoteId, current: &str, cx: &App) -> P
                 }),
         )
         .separator();
-    names.into_iter().fold(menu, |menu, name| {
-        let checked = name == current;
-        menu.item(
-            PopupMenuItem::new(name.clone())
-                .checked(checked)
-                .on_click(move |_, _, cx| {
-                    let state = FloretAppGlobal::state(cx);
-                    state.update(cx, |state, cx| state.set_note_category(id, &name, cx));
-                }),
+    names
+        .into_iter()
+        .fold(menu, |menu, name| {
+            let checked = name == current;
+            let item = PopupMenuItem::new(name.clone()).checked(checked);
+            menu.item(item.on_click(move |_, _, cx| {
+                let state = FloretAppGlobal::state(cx);
+                state.update(cx, |state, cx| state.set_note_category(id, &name, cx));
+            }))
+        })
+        .separator()
+        .item(
+            PopupMenuItem::new(tr_app(cx, AppText::NewCategoryMenu))
+                .icon(Icon::new(Lucide::FolderPlus))
+                .on_click(move |_, window, cx| prompt_category_for_note(id, window, cx)),
         )
-    })
+}
+
+/// Asks for a name and files the note under that category, creating it if
+/// there is none by that name.
+fn prompt_category_for_note(id: NoteId, window: &mut Window, cx: &mut App) {
+    prompt_category_name(
+        TextKey::NewCategory,
+        TextKey::Create,
+        String::new(),
+        window,
+        cx,
+        move |name, cx| {
+            let state = FloretAppGlobal::state(cx);
+            state.update(cx, |state, cx| {
+                // With the note deleted elsewhere, there is nothing left to file.
+                state.set_note_category(id, name, cx) || state.note(id).is_none()
+            })
+        },
+    );
 }
 
 /// Asks for a name and creates a category.
@@ -253,7 +319,7 @@ pub fn prompt_new_category(window: &mut Window, cx: &mut App) {
     prompt_category_name(
         TextKey::NewCategory,
         TextKey::Create,
-        "",
+        String::new(),
         window,
         cx,
         |name, cx| {
@@ -267,11 +333,10 @@ pub fn prompt_new_category(window: &mut Window, cx: &mut App) {
 
 /// Asks for a new name and renames `old`.
 pub fn prompt_rename_category(old: String, window: &mut Window, cx: &mut App) {
-    let initial = old.clone();
     prompt_category_name(
         TextKey::RenameCategory,
         TextKey::Rename,
-        &initial,
+        old.clone(),
         window,
         cx,
         move |new, cx| {
@@ -309,10 +374,31 @@ pub fn confirm_delete_category(name: String, window: &mut Window, cx: &mut App) 
 }
 
 /// A dialog with one text field. `submit` returns whether to close it.
+///
+/// It opens once the current event is handled. By then the menu that led here
+/// has closed and given the focus back, usually to the editor, and that is
+/// where the dialog returns it. Opened at once, the dialog would return it to
+/// the menu, which no longer exists.
 fn prompt_category_name(
     title: TextKey,
     ok: TextKey,
-    initial: &str,
+    initial: String,
+    window: &mut Window,
+    cx: &mut App,
+    submit: impl Fn(&str, &mut App) -> bool + 'static,
+) {
+    window
+        .spawn(cx, async move |cx| {
+            cx.update(|window, cx| open_category_dialog(title, ok, initial, window, cx, submit))
+                .ok();
+        })
+        .detach();
+}
+
+fn open_category_dialog(
+    title: TextKey,
+    ok: TextKey,
+    initial: String,
     window: &mut Window,
     cx: &mut App,
     submit: impl Fn(&str, &mut App) -> bool + 'static,
@@ -321,7 +407,7 @@ fn prompt_category_name(
     let input = cx.new(|cx| {
         InputState::new(window, cx)
             .placeholder(placeholder)
-            .default_value(initial.to_owned())
+            .default_value(initial)
     });
     let submit = std::rc::Rc::new(submit);
     window.open_alert_dialog(cx, {
@@ -338,9 +424,15 @@ fn prompt_category_name(
                         .ok_text(tr(cx, ok))
                         .cancel_text(tr(cx, TextKey::Cancel)),
                 )
-                .on_ok(move |_, _, cx| {
+                .on_ok(move |_, window, cx| {
                     let name = input_for_ok.read(cx).value();
-                    !name.trim().is_empty() && submit(&name, cx)
+                    if !name.trim().is_empty() && submit(&name, cx) {
+                        // Gives the focus back at once. If `true` closed the
+                        // dialog, that would wait until it has faded out, and
+                        // whatever is typed until then would be lost.
+                        window.close_dialog(cx);
+                    }
+                    false
                 })
         }
     });

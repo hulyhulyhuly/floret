@@ -5,6 +5,7 @@
 //! [`open_in_slot`]).
 
 pub mod about;
+pub(crate) mod color_orb;
 pub mod command_palette;
 pub mod editor;
 pub(crate) mod font_picker;
@@ -150,6 +151,10 @@ pub(crate) fn title_bar_window_options(scale: f32) -> WindowOptions {
 /// The title bar height at 100 % UI scale (gpui-component's
 /// `TITLE_BAR_HEIGHT`).
 pub(crate) const TITLE_BAR_HEIGHT_AT_100: f32 = 34.;
+
+/// gpui-component's title bar start padding, which does not scale: on macOS
+/// it is the room the native traffic lights take.
+pub(crate) const TITLE_BAR_START_PADDING: f32 = if cfg!(target_os = "macos") { 80. } else { 12. };
 
 /// gpui-component's traffic light inset at 100 % (9, 9), which centers the
 /// 16 px tall native buttons in the 34 px bar.

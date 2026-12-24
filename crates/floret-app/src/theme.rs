@@ -24,7 +24,8 @@ use gpui_kit::{App, Global, Hsla, Pixels, Rems, SharedString, WindowAppearance, 
 pub struct NotePalette {
     /// Paper background of a note surface (tile, quick note, preview card).
     pub surface_bg: Hsla,
-    /// Slightly deeper band for headers and toolbars on that surface.
+    /// Slightly deeper band for the headers on that surface, and what opens
+    /// from them.
     pub header_bg: Hsla,
     pub border: Hsla,
     /// Saturated swatch used for color dots and pickers.

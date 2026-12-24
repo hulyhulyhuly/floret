@@ -5,8 +5,10 @@
 //! file watcher and single-instance handling are absent, which
 //! [`crate::platform_runtime`] treats like a desktop that offers none of them.
 //!
-//! Use it for behavior that only exists between a view and the state (what
-//! happens to typed text when a window closes); rules that can live in
+//! Use it for behavior that only exists in a window: between a view and the
+//! state (what happens to typed text when a window closes), under the pointer,
+//! and in the layout (what still fits into a narrow window; the platform's
+//! stand-in font draws every character equally wide). Rules that can live in
 //! GPUI-free code are tested there.
 
 use std::time::Duration;
@@ -16,7 +18,10 @@ use floret_core::i18n::Locale;
 use floret_core::model::{NoteColor, NoteId};
 use floret_core::storage::{AppDirs, DeleteMode, FsNoteStore, NoteStore as _};
 use gpui_kit::base::Root;
-use gpui_kit::{Action, AnyWindowHandle, AppContext as _, Entity, Render, TestAppContext};
+use gpui_kit::{
+    Action, AnyWindowHandle, AppContext as _, Bounds, Entity, Modifiers, Pixels, Point, Render,
+    Size, TestAppContext, VisualTestContext,
+};
 
 use crate::state::{AppState, FloretAppGlobal, open_library};
 
@@ -73,6 +78,27 @@ impl TestApp {
         self.state
             .read_with(cx, |state, _| state.windows.main_window)
             .expect("the main window opened")
+    }
+
+    /// Opens the note as a desktop tile.
+    pub fn open_tile(&self, id: NoteId, cx: &mut TestAppContext) -> AnyWindowHandle {
+        cx.update(|cx| crate::views::tile::open_tile_window(id, cx));
+        cx.run_until_parked();
+        self.state
+            .read_with(cx, |state, _| state.windows.tile_windows.get(&id).copied())
+            .expect("the tile opened")
+    }
+
+    /// Sets the UI scale, as the settings and the zoom shortcuts do.
+    pub fn zoom(&self, ui_scale: f32, cx: &mut TestAppContext) {
+        self.state.update(cx, |state, cx| {
+            let config = AppConfig {
+                ui_scale,
+                ..state.config().clone()
+            };
+            assert!(state.save_config(&config, cx));
+        });
+        cx.run_until_parked();
     }
 
     /// Another process's view of the data folder.
@@ -154,6 +180,47 @@ pub fn act_and_type(
     cx.run_until_parked();
     cx.simulate_input(window, text);
     cx.run_until_parked();
+}
+
+/// Gives `window` a size, as the user does by dragging its edge.
+pub fn resize(window: AnyWindowHandle, to: Size<Pixels>, cx: &mut TestAppContext) {
+    VisualTestContext::from_window(window, cx).simulate_resize(to);
+    cx.run_until_parked();
+}
+
+/// Gives `window` the size it last asked for and returns it. An OS does so by
+/// itself, the test platform only remembers the request.
+pub fn grant_resize(window: AnyWindowHandle, cx: &mut TestAppContext) -> Size<Pixels> {
+    let asked_for = cx
+        .update_window(window, |_, window, _| window.window_bounds().get_bounds())
+        .expect("the window is open")
+        .size;
+    resize(window, asked_for, cx);
+    asked_for
+}
+
+/// Where the element carrying `debug_selector` was last drawn, if it was.
+pub fn bounds(
+    window: AnyWindowHandle,
+    debug_selector: &'static str,
+    cx: &mut TestAppContext,
+) -> Option<Bounds<Pixels>> {
+    VisualTestContext::from_window(window, cx).debug_bounds(debug_selector)
+}
+
+/// Moves the pointer, no button held, to `position` in the window.
+pub fn point_at(window: AnyWindowHandle, position: Point<Pixels>, cx: &mut TestAppContext) {
+    VisualTestContext::from_window(window, cx).simulate_mouse_move(
+        position,
+        None,
+        Modifiers::none(),
+    );
+}
+
+/// Moves the pointer to `position` in the window and clicks there.
+pub fn click(window: AnyWindowHandle, position: Point<Pixels>, cx: &mut TestAppContext) {
+    point_at(window, position, cx);
+    VisualTestContext::from_window(window, cx).simulate_click(position, Modifiers::none());
 }
 
 /// Closes a window like its close button does.

@@ -34,8 +34,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Axis, Context, Div, Entity, IntoElement, ParentElement as _, Render,
-    SharedString, Styled as _, Subscription, WeakEntity, Window, div, size,
+    App, AppContext as _, Axis, Context, Div, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, WeakEntity, Window, div,
+    size,
 };
 
 use crate::actions::{SHORTCUTS, Shortcut, ShortcutGroup};
@@ -408,6 +409,7 @@ impl SettingsView {
                                     |_, cx| update_config(cx, |c| c.ui_scale = DEFAULT_UI_SCALE),
                                 ),
                         )
+                        .layout(WIDE_FIELD)
                         .description(tr_app(cx, AppText::UiScaleHint)),
                     )
                     .item(font_item(
@@ -453,7 +455,9 @@ impl SettingsView {
                         tr(cx, TextKey::DefaultNoteColor),
                         SettingField::render(|_, _, cx| {
                             let current = read_config(cx, |c| c.default_note_color);
-                            color_swatches(current, ui_rems(14.), cx, |color, _, cx| {
+                            // The color keys do not work here, so only the name.
+                            let hint = |_, name: &str, _: &App| name.to_owned().into();
+                            color_swatches(current, ui_rems(14.), hint, cx, |color, _, cx| {
                                 update_config(cx, |c| c.default_note_color = color);
                             })
                         }),
@@ -550,6 +554,7 @@ impl SettingsView {
                     tr(cx, TextKey::TileOpacity),
                     SettingField::render(move |_, _, cx| percent_slider(&slider, cx)),
                 )
+                .layout(WIDE_FIELD)
                 .description(tr_app(cx, AppText::TileOpacityHint)),
             );
         let page = SettingPage::new(tr(cx, TextKey::SettingsTiles))
@@ -594,7 +599,15 @@ impl SettingsView {
                         SettingField::render(move |_, _, cx| shortcut_keys(shortcut, cx)),
                     )
                 });
-            page.group(SettingGroup::new().title(group.title(cx)).items(rows))
+            // The titles alone are too quiet to tell the groups of a long
+            // list apart.
+            page.group(
+                SettingGroup::new()
+                    .title(group.title(cx))
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .items(rows),
+            )
         })
     }
 
@@ -645,7 +658,7 @@ impl SettingsView {
                                     )
                             }),
                         )
-                        .layout(Axis::Vertical)
+                        .layout(WIDE_FIELD)
                         .description(tr_app(cx, AppText::DataDirectoryHint)),
                     )
                     .item(
@@ -831,6 +844,11 @@ fn switch_item(
     )
 }
 
+/// Where a wide field goes: under the description of its row. A long one takes
+/// 60 % of the row, and beside it the field would end outside a window that is
+/// narrow, or that was open while the UI scale was raised.
+const WIDE_FIELD: Axis = Axis::Vertical;
+
 /// A font picker row; resetting the page goes back to the system default.
 fn font_item(slot: FontSlot, select: &FontSelect, loading: bool, cx: &App) -> SettingItem {
     let (title, hint) = match slot {
@@ -845,6 +863,7 @@ fn font_item(slot: FontSlot, select: &FontSelect, loading: bool, cx: &App) -> Se
             move |_, cx| update_font(slot, None, cx),
         ),
     )
+    .layout(WIDE_FIELD)
     .description(tr_app(cx, hint))
 }
 
@@ -884,11 +903,13 @@ fn percent_slider(slider: &Entity<SliderState>, cx: &App) -> Div {
     let percent = slider.read(cx).value().end().round();
     h_flex()
         .w(ui_rems(240.))
+        .max_w_full()
         .gap_3()
         .items_center()
         .child(div().flex_1().child(Slider::new(slider)))
         .child(
             div()
+                .debug_selector(|| "percent".into())
                 .w(ui_rems(44.))
                 .text_sm()
                 .text_right()
@@ -914,7 +935,42 @@ const fn view_mode_value(mode: ViewMode) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::{TestAppContext, px};
+
     use super::*;
+    use crate::test_app::{TestApp, bounds, resize};
+
+    /// The UI scale is set in this very window, which keeps its size while the
+    /// controls in it grow.
+    #[gpui_kit::test]
+    fn sliders_and_font_pickers_stay_in_the_window(cx: &mut TestAppContext) {
+        let app = TestApp::start(&["existing"], cx);
+        for (page, selectors) in [
+            (SettingsPage::Appearance, &["percent", "font-reset"][..]),
+            (SettingsPage::Tiles, &["percent"][..]),
+        ] {
+            cx.update(|cx| open_settings_window_at(page, cx));
+            cx.run_until_parked();
+            let window = app
+                .state
+                .read_with(cx, |state, _| state.windows.settings_window)
+                .expect("the settings opened");
+            for scale in [1., 1.25, 1.5, 2.] {
+                app.zoom(scale, cx);
+                for width in [px(620.), px(700.), px(820.)] {
+                    // High enough to draw every row.
+                    resize(window, size(width, px(3000.)), cx);
+                    for selector in selectors {
+                        let last = bounds(window, selector, cx).expect("drawn");
+                        assert!(
+                            last.right() < width,
+                            "{selector} at {scale}: {last:?} in {width:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn dropdown_values_are_distinct() {

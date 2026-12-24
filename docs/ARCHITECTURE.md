@@ -403,10 +403,11 @@ matrix.
 | View | File | Slot | Notes |
 | --- | --- | --- | --- |
 | `MainWindow` | `views/main_window.rs` | `Main` | Sidebar (search, categories, tag filter, pinned-first list with task progress), editor and preview workspace, status bar with word count and save state. Hosts the command palette (`views/command_palette.rs`) as an overlay. |
-| `NoteEditorPane` | `views/editor.rs` | — | Shared by the main window and quick notes: debounced auto-save, formatting toolbar, image paste. |
+| `NoteEditorPane` | `views/editor.rs` | — | Shared by the main window, tiles and quick notes: debounced auto-save, image paste and, in the main window, the formatting toolbar. |
 | `MarkdownPreviewPane` | `views/preview.rs` | — | Renders whatever source its host pushes, so Split mode updates while you type. |
-| `TileView` | `views/tile.rs` | `Tile(NoteId)` | Desktop tile: layer toggles, opacity, task progress badge, roll-up to the header bar, inline editing on double-click, and geometry saved shortly after each move or resize. |
-| `QuickNoteView` | `views/notepad.rs` | `QuickNote` (several allowed) | Capture window. It drops its note on close if nothing was written. |
+| `TileView` | `views/tile.rs` | `Tile(NoteId)` | Desktop tile: color, layer toggles, opacity, task progress badge, roll-up to the header bar, inline editing on double-click, and geometry saved shortly after each move or resize. Titles and categories are changed in the main window. |
+| `QuickNoteView` | `views/notepad.rs` | `QuickNote` (several allowed) | Capture window with the note's color and category in its header. It drops its note on close if nothing was written. |
+| `color_orb` | `views/color_orb.rs` | — | The one-dot color picker in the headers of tiles and quick notes. Its palette opens on hover, on a click or from the keyboard. It never covers the dot, and the buttons beside it only if clicked open in a rolled-up tile that is too narrow for the palette to fit over the title. |
 | `SettingsView` | `views/settings.rs` | `Settings` | Pages: General, Appearance, Editor, Desktop Tiles, Shortcuts, Storage. |
 | `HistoryView` | `views/history.rs` | — | Dialog of the main window: the earlier versions of one note, read in the background, with a rendered preview and a restore button. |
 | `AboutView` | `views/about.rs` | `About` | Version, license, source link and the Floral Notepaper credit. |
@@ -580,8 +581,9 @@ A sketch of the change:
   and conflicts on every desktop OS), key-cap formatting, sidebar keyboard
   navigation, and the shortcut recorder. What happens *between* a view and the
   state (does typed text survive closing the window, a failed save, a folder
-  move?) is tested in real windows on GPUI's headless test platform; see
-  `test_app`.
+  move?), under the pointer and in the layout (do all buttons of a header fit
+  into the narrowest window?) is tested in real windows on GPUI's headless test
+  platform; see `test_app`.
 
 No test opens a visible window or a tray icon, or talks to the user's session
 bus, so the suite needs no display (the Linux tray-host tests start a private

@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use floret_core::config::{AppConfig, ZoomStep, ui_scale_percent};
-use floret_core::i18n::Locale;
+use floret_core::i18n::{Locale, TextKey};
 use floret_core::model::{CategoryName, Note, NoteColor, NoteGeometry, NoteId, NoteKind, ViewMode};
 use floret_core::storage::{AppDirs, DeleteMode, FsNoteStore, WriterHold};
 use floret_core::{CoreError, Result};
@@ -514,7 +514,7 @@ impl AppState {
         if !self.library.keep_unsaved_body(id, body) {
             return;
         }
-        let untitled = self.locale.tr(floret_core::i18n::TextKey::Untitled);
+        let untitled = self.locale.tr(TextKey::Untitled);
         let title = self
             .note(id)
             .map(|note| note.display_title(untitled))
@@ -564,9 +564,21 @@ impl AppState {
         self.apply(result, cx);
     }
 
-    pub fn set_note_category(&mut self, id: NoteId, category: &str, cx: &mut Context<Self>) {
+    /// Files a note under `category` (`""` for none), which need not exist yet.
+    /// Returns whether the note is filed there now. Failures are toasted, except
+    /// for a note that no longer exists.
+    pub fn set_note_category(
+        &mut self,
+        id: NoteId,
+        category: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let result = self.library.set_category(id, category);
-        self.apply(result, cx);
+        let changed = self.report(result, cx);
+        if changed == Some(true) {
+            self.notes_changed(cx);
+        }
+        changed.is_some()
     }
 
     pub fn toggle_note_pinned(&mut self, id: NoteId, cx: &mut Context<Self>) {
@@ -1229,6 +1241,15 @@ impl AppState {
                 self.reload_from_disk(cx);
                 None
             }
+            // The user typed these names; tell what is wrong with them.
+            Err(CoreError::InvalidCategory(_)) => {
+                self.toast(self.locale.tr(TextKey::CategoryNameInvalid), true, cx);
+                None
+            }
+            Err(CoreError::CategoryExists(_)) => {
+                self.toast(self.locale.tr(TextKey::CategoryAlreadyExists), true, cx);
+                None
+            }
             Err(error) => {
                 self.toast_error(AppText::ActionFailed, &error, cx);
                 None
@@ -1348,6 +1369,9 @@ fn open_store(data_dir: &Path) -> Result<FsNoteStore> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
     use floret_core::storage::NoteStore as _;
     use gpui_kit::{AppContext as _, TestAppContext};
 
@@ -1384,6 +1408,49 @@ mod tests {
         );
         registry.finish_open(WindowSlot::Settings, None);
         assert!(registry.is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn a_note_can_be_filed_under_a_new_or_an_existing_name(cx: &mut TestAppContext) {
+        let app = TestApp::start(&["first", "second"], cx);
+        app.state.update(cx, |state, cx| {
+            let category = |state: &AppState, id| state.note(id).expect("note").category.clone();
+            assert!(state.set_note_category(app.notes[0], " Work ", cx));
+            assert!(state.set_note_category(app.notes[1], "Work", cx));
+            assert!(
+                state.set_note_category(app.notes[1], "Work", cx),
+                "already filed there"
+            );
+            assert_eq!(category(state, app.notes[0]), "Work");
+            assert_eq!(category(state, app.notes[1]), "Work");
+
+            assert!(!state.set_note_category(app.notes[1], "a/b", cx));
+            assert_eq!(category(state, app.notes[1]), "Work");
+            assert_eq!(state.categories().len(), 1);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_refused_category_name_is_explained(cx: &mut TestAppContext) {
+        let app = TestApp::start(&["note"], cx);
+        let toasts = Rc::new(RefCell::new(Vec::new()));
+        let _subscription = cx.update(|cx| {
+            let toasts = toasts.clone();
+            cx.subscribe(&app.state, move |_, event: &AppEvent, _| {
+                if let AppEvent::Toast { message, .. } = event {
+                    toasts.borrow_mut().push(message.to_string());
+                }
+            })
+        });
+        app.state.update(cx, |state, cx| {
+            assert!(!state.set_note_category(app.notes[0], "a/b", cx));
+            assert!(state.create_category("Work", cx).is_some());
+            assert!(state.create_category("Work", cx).is_none());
+        });
+        cx.run_until_parked();
+        let explained = [TextKey::CategoryNameInvalid, TextKey::CategoryAlreadyExists]
+            .map(|text| Locale::English.tr(text));
+        assert_eq!(*toasts.borrow(), explained);
     }
 
     #[test]

@@ -15,8 +15,8 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex};
 use gpui_kit::{
-    App, AppContext as _, Context, Div, Entity, ParentElement as _, SharedString, Styled as _,
-    Subscription, Task, Window, div,
+    App, AppContext as _, Context, Div, Entity, InteractiveElement as _, ParentElement as _,
+    SharedString, Styled as _, Subscription, Task, Window, div,
 };
 
 use crate::assets::Lucide;
@@ -207,12 +207,14 @@ pub(crate) fn sync_font_select(
 pub(crate) fn font_field(select: &FontSelect, slot: FontSlot, loading: bool, cx: &App) -> Div {
     let customized = configured_value(slot, cx).is_some();
     h_flex()
+        .w(ui_rems(248.))
+        .max_w_full()
         .gap_1()
         .items_center()
         .child(
             Select::new(select)
                 .small()
-                .w(ui_rems(220.))
+                .w_full()
                 .menu_width(ui_rems(260.))
                 .search_placeholder(tr_app(cx, AppText::SearchFonts))
                 .empty(move |_, cx| {
@@ -232,6 +234,7 @@ pub(crate) fn font_field(select: &FontSelect, slot: FontSlot, loading: bool, cx:
         )
         .child(
             Button::new(slot.reset_button_id())
+                .debug_selector(|| "font-reset".into())
                 .icon(Lucide::RotateCcw)
                 .ghost()
                 .small()

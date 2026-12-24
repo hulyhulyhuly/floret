@@ -3,10 +3,11 @@
 //!
 //! A tile is floral note paper (optionally translucent, see
 //! `AppConfig::tile_opacity`) under a compact drag header: the live title,
-//! an optional task progress badge, color dots, the window layer toggles
-//! (always on top / pinned to the desktop), inline editing, "open in main
-//! window", roll-up / shade mode (double-clicking the title or pressing
-//! `ToggleTileShade`), and close. The body is rendered Markdown (tasks
+//! a task progress badge where it fits, the note's color ([`color_orb`]), the
+//! window layer toggles (always on top / pinned to the desktop), inline
+//! editing, "open in main window", roll-up / shade mode (double-clicking the
+//! title or pressing `ToggleTileShade`), and close. Titles and categories are
+//! changed in the main window. The body is rendered Markdown (tasks
 //! clickable) or plain text, both selectable, and switches to an inline editor
 //! on double click.
 //!
@@ -29,14 +30,11 @@ use std::time::Duration;
 use floret_core::config::step_tile_opacity;
 use floret_core::i18n::TextKey;
 use floret_core::markdown::TaskProgress;
-use floret_core::model::{Note, NoteColor, NoteGeometry, NoteId};
+use floret_core::model::{Note, NoteGeometry, NoteId};
 use floret_platform::window_ext::{self, WindowCapabilities, WindowHints, WindowLayer};
 use gpui_kit::base::{Root, SelectableText};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{
-    ActiveTheme as _, Selectable as _, Sizable as _, StyledExt as _, h_flex, v_flex,
-};
+use gpui_kit::component::{Selectable as _, Sizable as _, StyledExt as _, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, AsyncWindowContext, Bounds, Context, Entity, FocusHandle,
@@ -57,19 +55,20 @@ use crate::markdown_plugins::{PreparedMarkdown, TaskToggleHandler};
 use crate::state::{AppEvent, AppState, FloretAppGlobal, TileLayer, WindowSlot};
 use crate::text::{AppText, tr, tr_app, tr_app_fmt};
 use crate::theme::{NotePalette, note_palette_for, note_text_size, scaled_px, ui_rems};
+use crate::views::color_orb::{PaletteSide, color_orb};
 use crate::views::editor::NoteEditorPane;
 use crate::views::widgets::{
-    color_dot, color_swatches, empty_state, show_window_toast, task_progress_badge, title_bar,
-    title_bar_controls,
+    empty_state, show_window_toast, task_progress_badge, title_bar, title_bar_controls,
+    title_bar_row, title_bar_separator,
 };
 use crate::views::{
-    TITLE_BAR_HEIGHT_AT_100, note_actions, open_in_slot_with, title_bar_window_options,
+    TITLE_BAR_HEIGHT_AT_100, TITLE_BAR_START_PADDING, note_actions, open_in_slot_with,
+    title_bar_window_options,
 };
 
 /// Geometry is written this long after the last move or resize.
 const GEOMETRY_SAVE_DELAY: Duration = Duration::from_millis(600);
-/// The smallest unshaded tile at 100 % UI scale.
-const TILE_MIN_WIDTH: f32 = 200.;
+/// The lowest unshaded tile at 100 % UI scale; see [`tile_min_width`].
 const TILE_MIN_HEIGHT: f32 = 120.;
 /// Outer `border_1()` on the tile root (1 px top + 1 px bottom), fixed pixels.
 const TILE_BORDER_VERTICAL: f32 = 2.;
@@ -77,32 +76,26 @@ const TILE_BORDER_VERTICAL: f32 = 2.;
 /// lights (the title bar keeps them), so a second close button would only
 /// duplicate the red one.
 const SHOW_CLOSE_BUTTON: bool = !cfg!(target_os = "macos");
-/// gpui-component's title bar start padding, which does not scale: on macOS
-/// it is the room the native traffic lights take.
-const HEADER_START_PADDING: f32 = if cfg!(target_os = "macos") { 80. } else { 12. };
-/// The width the header's title and controls want at 100 % UI scale before
-/// the color dots fold into a menu. macOS has no close button on the right
-/// (see [`SHOW_CLOSE_BUTTON`]).
-const COMPACT_HEADER_CONTENT_WIDTH: f32 = if cfg!(target_os = "macos") {
-    288.
-} else {
-    310.
-};
-/// Extra room the task progress pill wants at 100 % UI scale before the color
-/// dots fold into a menu.
-const COMPACT_HEADER_PROGRESS_WIDTH: f32 = 44.;
+/// The header's controls and the padding after them at 100 % UI scale: the
+/// color dot, a separator and a button each for the two layers, editing, the
+/// main window, rolling up and (see [`SHOW_CLOSE_BUTTON`]) closing.
+const HEADER_CONTROLS_WIDTH: f32 = if SHOW_CLOSE_BUTTON { 165. } else { 143. };
+/// What even the narrowest tile leaves for its title, and to drag it by.
+const HEADER_MIN_TITLE_WIDTH: f32 = 23.;
+/// The task progress badge and as much of the title as it should not displace.
+const TASK_BADGE_AND_TITLE_WIDTH: f32 = 90.;
 
-/// Below this tile width the color dots fold into a menu so the title keeps
-/// some room. The controls (and optional task badge) grow with the UI scale
-/// (`rem`); the start padding does not.
-fn compact_header_width(rem: Pixels, has_tasks: bool) -> Pixels {
-    let content = COMPACT_HEADER_CONTENT_WIDTH
-        + if has_tasks {
-            COMPACT_HEADER_PROGRESS_WIDTH
-        } else {
-            0.
-        };
-    px(HEADER_START_PADDING) + ui_rems(content).to_pixels(rem)
+/// The narrowest tile at `scale`: every control stays in the window. They grow
+/// with the UI scale, the padding before the title does not.
+fn tile_min_width(scale: f32) -> Pixels {
+    px(TITLE_BAR_START_PADDING) + scaled_px(HEADER_CONTROLS_WIDTH + HEADER_MIN_TITLE_WIDTH, scale)
+}
+
+/// Whether a tile this wide shows its task progress next to the title. Its body
+/// shows the tasks themselves.
+fn has_room_for_task_badge(tile_width: Pixels, rem: Pixels) -> bool {
+    let content = ui_rems(HEADER_CONTROLS_WIDTH + TASK_BADGE_AND_TITLE_WIDTH);
+    tile_width >= px(TITLE_BAR_START_PADDING) + content.to_pixels(rem)
 }
 
 /// The window height of a rolled-up tile at `scale`: the scaled header bar
@@ -114,10 +107,7 @@ fn shaded_tile_height(scale: f32) -> Pixels {
 /// The smallest unshaded tile at `scale`, so the header controls and body
 /// stay reachable.
 fn tile_unshaded_min_size(scale: f32) -> Size<Pixels> {
-    size(
-        scaled_px(TILE_MIN_WIDTH, scale),
-        scaled_px(TILE_MIN_HEIGHT, scale),
-    )
+    size(tile_min_width(scale), scaled_px(TILE_MIN_HEIGHT, scale))
 }
 
 /// The minimum size passed to the OS when opening a tile.
@@ -126,7 +116,7 @@ fn tile_unshaded_min_size(scale: f32) -> Size<Pixels> {
 /// `WM_GETMINMAXINFO`), so its height must allow rolling the tile up to its
 /// header bar; [`TILE_MIN_HEIGHT`] is enforced whenever the tile is unshaded.
 fn tile_window_min_size(scale: f32) -> Size<Pixels> {
-    size(scaled_px(TILE_MIN_WIDTH, scale), shaded_tile_height(scale))
+    size(tile_min_width(scale), shaded_tile_height(scale))
 }
 
 /// Height to restore when unshading a tile with stored `stored_height`.
@@ -172,25 +162,12 @@ fn is_collapsed(window_height: f32, scale: f32) -> bool {
     window_height < f32::from(tile_unshaded_min_size(scale).height) - 2.
 }
 
-/// What to do with a tile the user left collapsed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CollapseFix {
-    /// It was dragged to about the header height, which reads as rolling up.
-    RollUp,
-    /// Only part of the body was squeezed away: give the minimum back.
-    Grow,
-}
-
-fn collapse_fix(window_height: f32, scale: f32) -> Option<CollapseFix> {
+/// Whether the user dragged a tile to about the height of its header, which
+/// reads as rolling it up. Above that, only part of the body was squeezed away.
+fn reads_as_rolled_up(window_height: f32, scale: f32) -> bool {
     let shaded = f32::from(shaded_tile_height(scale));
     let min = f32::from(tile_unshaded_min_size(scale).height);
-    is_collapsed(window_height, scale).then(|| {
-        if window_height <= (shaded + min) / 2. {
-            CollapseFix::RollUp
-        } else {
-            CollapseFix::Grow
-        }
-    })
+    window_height <= (shaded + min) / 2.
 }
 
 /// Geometry to persist for `note` when its window reports `window` bounds.
@@ -724,27 +701,26 @@ impl TileView {
             cx.background_executor().timer(GEOMETRY_SAVE_DELAY).await;
             this.update_in(cx, |this, window, cx| {
                 this.flush_geometry(cx);
-                this.fix_collapsed(window, cx);
+                this.enforce_min_size(window, cx);
             })
             .ok();
         }));
     }
 
-    /// Rolls up or grows back a tile the user resized below its minimum. Only
-    /// called once the bounds have settled, so it does not fight the drag.
-    fn fix_collapsed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pending_unshade_height.is_some() || self.is_shaded(cx) {
+    /// Rolls up or grows back a tile the user resized below its minimum. The
+    /// OS lets them: it only knows the size of a rolled-up tile, at the UI scale
+    /// the tile was opened with. Only called once the bounds have settled, so it
+    /// does not fight the drag.
+    fn enforce_min_size(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_unshade_height.is_some() {
             return;
         }
         let scale = self.app.read(cx).config().ui_scale;
-        let bounds = window_geometry(window);
-        match collapse_fix(bounds.height, scale) {
-            Some(CollapseFix::RollUp) => self.set_shaded(true, window, cx),
-            Some(CollapseFix::Grow) => window.resize(size(
-                window.viewport_size().width,
-                tile_unshaded_min_size(scale).height,
-            )),
-            None => {}
+        let height = window_geometry(window).height;
+        if !self.is_shaded(cx) && reads_as_rolled_up(height, scale) {
+            self.set_shaded(true, window, cx);
+        } else {
+            self.fit_min_size(window, cx);
         }
     }
 
@@ -1036,55 +1012,31 @@ impl TileView {
         note: &Note,
         palette: &NotePalette,
         opacity: f32,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let note_id = self.note_id;
-        let current_color = note.color;
         let layer = TileLayer::of(note);
         let shaded = note.shaded;
         let editing = self.editor.is_some();
         let progress = self.task_progress;
-        let compact = window.viewport_size().width
-            < compact_header_width(cx.theme().font_size, progress.has_tasks());
+        let show_progress = progress.has_tasks()
+            && has_room_for_task_badge(window.viewport_size().width, window.rem_size());
         let title = note.display_title(tr(cx, TextKey::Untitled));
-        let set_color = move |color: NoteColor, cx: &mut App| {
+
+        let palette_side = if shaded {
+            PaletteSide::OverTitle
+        } else {
+            PaletteSide::Below
+        };
+        let color = color_orb(note.color, palette_side, window, cx, move |color, _, cx| {
             let state = FloretAppGlobal::state(cx);
             state.update(cx, |state, cx| state.set_note_color(note_id, color, cx));
-        };
-
-        let colors = if compact {
-            Button::new("tile-color")
-                .ghost()
-                .xsmall()
-                .child(color_dot(current_color, ui_rems(10.), cx))
-                .tooltip(tr(cx, TextKey::ColorLabel))
-                .dropdown_menu(move |menu, _, cx| {
-                    NoteColor::ALL.into_iter().fold(menu, |menu, color| {
-                        menu.item(
-                            PopupMenuItem::new(tr(cx, TextKey::from(color)))
-                                .checked(color == current_color)
-                                .on_click(move |_, _, cx| set_color(color, cx)),
-                        )
-                    })
-                })
-                .into_any_element()
-        } else {
-            color_swatches(current_color, ui_rems(9.), cx, move |color, _, cx| {
-                set_color(color, cx);
-            })
-            .into_any_element()
-        };
+        });
 
         let tool = |id: &'static str, icon: Lucide, tooltip: SharedString| {
             Button::new(id).icon(icon).ghost().xsmall().tooltip(tooltip)
         };
-        let separator = div()
-            .flex_none()
-            .w(px(1.))
-            .h(ui_rems(14.))
-            .mx_0p5()
-            .bg(palette.border);
 
         // A touch more opaque than the paper so the header reads as a band.
         let header_bg = palette.header_bg.opacity((opacity + 0.15).min(1.0));
@@ -1095,12 +1047,9 @@ impl TileView {
             .border_color(palette.border)
             .text_color(palette.foreground)
             .child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
+                title_bar_row()
                     .pr_1p5()
                     .gap_1p5()
-                    .items_center()
                     .child(
                         div()
                             .id("tile-title")
@@ -1122,14 +1071,14 @@ impl TileView {
                             )
                             .child(title),
                     )
-                    .when(progress.has_tasks(), |this| {
+                    .when(show_progress, |this| {
                         this.child(task_progress_badge(progress, palette, true, cx))
                     })
                     .child(
                         title_bar_controls()
                             .gap_0p5()
-                            .child(colors)
-                            .child(separator)
+                            .child(color)
+                            .child(title_bar_separator(palette))
                             .when(self.capabilities.always_on_top, |this| {
                                 this.child(
                                     tool(
@@ -1363,7 +1312,48 @@ fn step_opacity(steps: i32, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::TestAppContext;
+
     use super::*;
+    use crate::test_app::{TestApp, bounds, grant_resize, resize};
+
+    #[gpui_kit::test]
+    fn every_header_control_stays_in_the_window(cx: &mut TestAppContext) {
+        let title = "A title that goes on and on. ".repeat(10);
+        let app = TestApp::start(&[&format!("{title}\n- [ ] a task")], cx);
+        let window = app.open_tile(app.notes[0], cx);
+        let min = tile_unshaded_min_size(1.0);
+        for width in [min.width, px(260.), px(320.), px(500.)] {
+            resize(window, size(width, min.height), cx);
+            let controls = bounds(window, "title-bar-controls", cx).expect("drawn");
+            assert!(
+                controls.left() >= px(0.) && controls.right() <= width,
+                "{controls:?} in {width:?}"
+            );
+            // Counted by hand, so easily forgotten when a button is added. The
+            // row ends 6 px before the window does.
+            assert!(controls.size.width + px(6.) <= px(HEADER_CONTROLS_WIDTH));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_tile_dragged_below_its_minimum_grows_back(cx: &mut TestAppContext) {
+        let app = TestApp::start(&["note"], cx);
+        let window = app.open_tile(app.notes[0], cx);
+        app.zoom(1.5, cx);
+        // The OS only knows the minimum from when the tile opened.
+        let os_min_width = tile_min_width(1.);
+        resize(window, size(os_min_width, px(150.)), cx);
+        app.wait(GEOMETRY_SAVE_DELAY, cx);
+        assert_eq!(grant_resize(window, cx), tile_unshaded_min_size(1.5));
+
+        cx.dispatch_action(window, ToggleTileShade);
+        cx.run_until_parked();
+        let rolled_up = grant_resize(window, cx);
+        resize(window, size(os_min_width, rolled_up.height), cx);
+        app.wait(GEOMETRY_SAVE_DELAY, cx);
+        assert_eq!(grant_resize(window, cx), rolled_up);
+    }
 
     #[test]
     fn only_full_opacity_keeps_an_opaque_window() {
@@ -1382,31 +1372,24 @@ mod tests {
     }
 
     #[test]
-    fn compact_header_threshold_scales_all_but_the_start_padding() {
-        // The thresholds the header was tuned with at 100 %.
-        let at_100 = HEADER_START_PADDING + COMPACT_HEADER_CONTENT_WIDTH;
-        assert_eq!(compact_header_width(px(16.), false), px(at_100));
-        // At 150 % the controls need half as much room again; the traffic
-        // light padding stays.
-        let at_150 = HEADER_START_PADDING + COMPACT_HEADER_CONTENT_WIDTH * 1.5;
-        assert_eq!(compact_header_width(px(24.), false), px(at_150));
-        assert!(compact_header_width(px(12.), false) < px(at_100));
-        // A task progress pill folds the swatches earlier so the title keeps room.
-        assert_eq!(
-            compact_header_width(px(16.), true),
-            px(at_100 + COMPACT_HEADER_PROGRESS_WIDTH)
-        );
-        assert_eq!(
-            compact_header_width(px(24.), true),
-            px(HEADER_START_PADDING
-                + (COMPACT_HEADER_CONTENT_WIDTH + COMPACT_HEADER_PROGRESS_WIDTH) * 1.5)
-        );
+    fn the_task_badge_needs_room_beside_the_title() {
+        let min = tile_min_width(1.0);
+        assert!(!has_room_for_task_badge(min, px(16.)));
+        assert!(has_room_for_task_badge(px(320.), px(16.)));
+        // Bigger text needs a wider tile.
+        assert!(!has_room_for_task_badge(px(320.), px(24.)));
     }
 
     #[test]
     fn tile_minimum_follows_the_ui_scale() {
-        assert_eq!(tile_unshaded_min_size(1.0), size(px(200.), px(120.)));
-        assert_eq!(tile_unshaded_min_size(1.5), size(px(300.), px(180.)));
+        // The controls grow with the scale. The padding before the title (on
+        // macOS the traffic lights) does not.
+        let content = tile_min_width(1.0) - px(TITLE_BAR_START_PADDING);
+        for scale in [0.75, 1.5, 2.0] {
+            let width = px(TITLE_BAR_START_PADDING) + content * scale;
+            assert_eq!(tile_min_width(scale), width);
+            assert_eq!(tile_unshaded_min_size(scale), size(width, px(120.) * scale));
+        }
         assert_eq!(
             tile_unshaded_min_size(f32::NAN),
             tile_unshaded_min_size(1.0)
@@ -1414,10 +1397,11 @@ mod tests {
 
         // The OS window minimum allows shrinking down to the header bar so
         // rolling up a tile is never clamped by WM_GETMINMAXINFO.
-        assert_eq!(tile_window_min_size(1.0), size(px(200.), px(36.)));
-        assert_eq!(tile_window_min_size(1.5), size(px(300.), px(53.)));
-        assert_eq!(tile_window_min_size(2.0), size(px(400.), px(70.)));
-        assert_eq!(tile_window_min_size(0.75), size(px(150.), px(27.5)));
+        assert_eq!(tile_window_min_size(1.0).height, px(36.));
+        assert_eq!(tile_window_min_size(1.5).height, px(53.));
+        assert_eq!(tile_window_min_size(2.0).height, px(70.));
+        assert_eq!(tile_window_min_size(0.75).height, px(27.5));
+        assert_eq!(tile_window_min_size(1.5).width, tile_min_width(1.5));
         assert_eq!(tile_window_min_size(f32::NAN), tile_window_min_size(1.0));
     }
 
@@ -1427,7 +1411,7 @@ mod tests {
         note.geometry = NoteGeometry {
             x: 10.0,
             y: 20.0,
-            width: 300.0,
+            width: 400.0,
             height: 240.0,
         };
         note.shaded = true;
@@ -1435,11 +1419,11 @@ mod tests {
         // Opening a persisted shaded tile uses the header-bar height.
         assert_eq!(
             tile_window_size(note.geometry, true, 1.0),
-            size(px(300.), px(36.))
+            size(px(400.), px(36.))
         );
         assert_eq!(
             tile_window_size(note.geometry, true, 1.5),
-            size(px(300.), px(53.))
+            size(px(400.), px(53.))
         );
 
         // Moving and widening while shaded updates x, y, width and keeps the
@@ -1497,16 +1481,16 @@ mod tests {
 
     #[test]
     fn a_collapsed_unshaded_tile_is_fixed_and_never_stored() {
-        assert_eq!(collapse_fix(36.0, 1.0), Some(CollapseFix::RollUp));
-        assert_eq!(collapse_fix(78.0, 1.0), Some(CollapseFix::RollUp));
-        assert_eq!(collapse_fix(79.0, 1.0), Some(CollapseFix::Grow));
-        assert_eq!(collapse_fix(117.0, 1.0), Some(CollapseFix::Grow));
+        assert!(reads_as_rolled_up(36.0, 1.0));
+        assert!(reads_as_rolled_up(78.0, 1.0));
+        assert!(!reads_as_rolled_up(79.0, 1.0));
+        assert!(is_collapsed(117.0, 1.0));
         // Rounding at fractional DPI is not a collapse.
-        assert_eq!(collapse_fix(119.0, 1.0), None);
-        assert_eq!(collapse_fix(120.0, 1.0), None);
+        assert!(!is_collapsed(119.0, 1.0));
+        assert!(!is_collapsed(120.0, 1.0));
         // The thresholds follow the UI scale.
-        assert_eq!(collapse_fix(53.0, 1.5), Some(CollapseFix::RollUp));
-        assert_eq!(collapse_fix(150.0, 1.5), Some(CollapseFix::Grow));
+        assert!(reads_as_rolled_up(53.0, 1.5));
+        assert!(!reads_as_rolled_up(150.0, 1.5) && is_collapsed(150.0, 1.5));
 
         let mut note = Note::new("body");
         note.geometry.height = 240.0;
@@ -1548,22 +1532,22 @@ mod tests {
         // Shaded tiles follow the scaled header height on zoom in and zoom out,
         // never blowing up to the unshaded minimum height.
         assert_eq!(
-            fitted_tile_size(size(px(300.), px(36.)), true, 1.5),
-            size(px(300.), px(53.))
+            fitted_tile_size(size(px(400.), px(36.)), true, 1.5),
+            size(px(400.), px(53.))
         );
         assert_eq!(
-            fitted_tile_size(size(px(300.), px(53.)), true, 1.0),
-            size(px(300.), px(36.))
+            fitted_tile_size(size(px(400.), px(53.)), true, 1.0),
+            size(px(400.), px(36.))
         );
         assert_eq!(
             fitted_tile_size(size(px(220.), px(36.)), true, 1.5),
-            size(px(300.), px(53.))
+            size(tile_min_width(1.5), px(53.))
         );
 
         // Unshaded tiles grow to the scaled minimum without shrinking larger ones.
         assert_eq!(
             fitted_tile_size(size(px(220.), px(140.)), false, 1.5),
-            size(px(300.), px(180.))
+            size(tile_min_width(1.5), px(180.))
         );
         assert_eq!(
             fitted_tile_size(size(px(400.), px(300.)), false, 1.5),

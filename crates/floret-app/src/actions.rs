@@ -397,6 +397,13 @@ impl ShortcutId {
     }
 }
 
+/// `label (key)` for the color at `index` of the palette, like
+/// [`ShortcutId::hint`]. The keys are the same in every window that shows a
+/// note, and color that note.
+pub fn color_hint(index: usize, label: &str, cx: &App) -> SharedString {
+    keycaps::with_shortcut(label, COLOR_KEYS[index], keycaps::host_os(cx)).into()
+}
+
 /// Registers every row of [`SHORTCUTS`] with the application.
 ///
 /// GPUI 0.3's `KeyBinding::new` only accepts explicit modifiers and panics on

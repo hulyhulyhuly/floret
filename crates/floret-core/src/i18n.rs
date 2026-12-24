@@ -381,7 +381,7 @@ fn main() {
 > Notes are ordinary `.md` files in your data directory, so any editor can open them.
 
 > [!TIP]
-> Switch between **Edit**, **Split** and **Preview** from the toolbar, and organize notes with categories in the sidebar.
+> Switch between **Edit**, **Split** and **Preview** from the toolbar, and organize notes with categories in the sidebar. Write a #tag in any note to find it by that tag later.
 "#;
 
 const WELCOME_ZH_TW: &str = r#"# 歡迎使用 Floret
@@ -413,7 +413,7 @@ fn main() {
 > 筆記就是資料目錄中的一般 `.md` 檔案，任何編輯器都能開啟。
 
 > [!TIP]
-> 可以從工具列切換「編輯」、「分割」與「預覽」模式，並在側邊欄用分類整理筆記。
+> 可以從工具列切換「編輯」、「分割」與「預覽」模式，並在側邊欄用分類整理筆記。在任何筆記中輸入 #標籤，之後就能依標籤找到它。
 "#;
 
 const WELCOME_ZH_CN: &str = r#"# 欢迎使用 Floret
@@ -445,7 +445,7 @@ fn main() {
 > 笔记就是数据目录中的普通 `.md` 文件，任何编辑器都能打开。
 
 > [!TIP]
-> 可以从工具栏切换“编辑”“分栏”和“预览”模式，并在侧边栏用分类整理笔记。
+> 可以从工具栏切换“编辑”“分栏”和“预览”模式，并在侧边栏用分类整理笔记。在任何笔记中输入 #标签，之后就能按标签找到它。
 "#;
 
 #[cfg(test)]
@@ -616,6 +616,8 @@ mod tests {
             assert!(body.contains("```rust\n"), "{locale:?}: code block");
             assert!(body.contains("\n> "), "{locale:?}: blockquote");
             assert!(body.contains("> [!TIP]\n"), "{locale:?}: alert");
+            // A real tag, so the sidebar has one to show from the start.
+            assert_eq!(crate::search::extract_tags(body).len(), 1, "{locale:?}");
             // Every task in the welcome note must be toggleable.
             for index in 0..4 {
                 assert!(

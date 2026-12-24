@@ -7,18 +7,23 @@
 //! was written, unless the user kept it on purpose (pinned it as a tile or
 //! moved it to the main window).
 //!
+//! The one header row holds the note's color ([`color_orb`]) and category and
+//! what can be done with the window. In a narrow window "Save & Close" shows
+//! only its icon first, then the title is cut off, then the category: every
+//! control stays in reach.
+//!
 //! Keyboard: the root carries [`QUICK_NOTE_CONTEXT`]; `Ctrl/Cmd+Enter`,
 //! `Ctrl/Cmd+W` and Escape save and close (see [`crate::actions`]).
 
 use floret_core::i18n::TextKey;
 use floret_core::model::NoteId;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::menu::DropdownMenu as _;
-use gpui_kit::component::{Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{self, Icon, Sizable as _, StyledExt as _, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, WeakEntity,
-    Window, div, size,
+    IntoElement, ParentElement as _, Pixels, Render, SharedString, Size, Styled as _, Subscription,
+    WeakEntity, Window, div, px,
 };
 
 use crate::actions::{
@@ -29,10 +34,29 @@ use crate::assets::Lucide;
 use crate::state::{AppEvent, AppState, FloretAppGlobal, WindowSlot};
 use crate::text::{AppText, tr, tr_app};
 use crate::theme::{note_palette_for, ui_rems};
+use crate::views::color_orb::{PaletteSide, color_orb};
 use crate::views::editor::NoteEditorPane;
 use crate::views::note_actions;
-use crate::views::widgets::{color_swatches, show_window_toast, title_bar, title_bar_controls};
-use crate::views::{centered_window_options, open_in_slot};
+use crate::views::widgets::{
+    show_window_toast, title_bar, title_bar_controls, title_bar_row, title_bar_separator,
+};
+use crate::views::{
+    TITLE_BAR_START_PADDING, centered_window_options, open_in_slot, rescaled_window_size,
+};
+
+/// The smallest window at 100 % UI scale.
+const MIN_SIZE: Size<f32> = Size {
+    width: 300.,
+    height: 220.,
+};
+/// What the header holds at 100 % UI scale when the title and "Save & Close"
+/// are spelled out next to a category of ordinary length.
+const LABELED_HEADER_WIDTH: f32 = 380.;
+
+/// Whether a window this wide spells out "Save & Close".
+fn has_room_for_save_label(width: Pixels, rem: Pixels) -> bool {
+    width >= px(TITLE_BAR_START_PADDING) + ui_rems(LABELED_HEADER_WIDTH).to_pixels(rem)
+}
 
 /// Opens a quick-note window for `note_id`, or for a new note when `None`.
 pub fn open_quick_note_window(note_id: Option<NoteId>, cx: &mut App) {
@@ -44,7 +68,7 @@ pub fn open_quick_note_window(note_id: Option<NoteId>, cx: &mut App) {
             None => return, // Already toasted.
         },
     };
-    let options = centered_window_options(440., 380., size(300., 220.), cx);
+    let options = centered_window_options(440., 380., MIN_SIZE, cx);
     open_in_slot(WindowSlot::QuickNote, options, cx, move |window, cx| {
         window.set_window_title(tr(cx, TextKey::QuickNote));
         cx.new(|cx| QuickNoteView::new(note_id, window, cx))
@@ -141,7 +165,10 @@ impl QuickNoteView {
         cx: &mut Context<Self>,
     ) {
         match event {
-            AppEvent::ConfigChanged => window.set_window_title(tr(cx, TextKey::QuickNote)),
+            AppEvent::ConfigChanged => {
+                window.set_window_title(tr(cx, TextKey::QuickNote));
+                self.fit_min_size(window, cx);
+            }
             // Deleted from another window or by another process: there is
             // nothing left to show or to write to.
             AppEvent::NotesChanged if self.app.read(cx).note(self.note_id).is_none() => {
@@ -151,6 +178,19 @@ impl QuickNoteView {
                 show_window_toast(message.clone(), *is_error, window, cx);
             }
             _ => {}
+        }
+    }
+
+    /// Grows the window to the minimum at the current UI scale. The OS knows
+    /// only the one the window opened with, so after zooming in the header's
+    /// controls could end up out of reach.
+    fn fit_min_size(&self, window: &mut Window, cx: &App) {
+        let scale = self.app.read(cx).config().ui_scale;
+        let min = rescaled_window_size(MIN_SIZE, scale, window, cx);
+        let viewport = window.viewport_size();
+        let fitted = viewport.max(&min);
+        if fitted != viewport {
+            window.resize(fitted);
         }
     }
 
@@ -221,22 +261,28 @@ impl QuickNoteView {
 }
 
 impl Render for QuickNoteView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(note) = self.app.read(cx).note(self.note_id).cloned() else {
             return div().size_full().into_any_element();
         };
         let note_id = self.note_id;
         let palette = note_palette_for(note.color, cx);
-        let category_label: SharedString = if note.category.is_empty() {
-            tr(cx, TextKey::Uncategorized).into()
-        } else {
-            note.category.clone().into()
-        };
-        let current_category = note.category.clone();
 
         let tool = |id: &'static str, icon: Lucide, tooltip: SharedString| {
             Button::new(id).icon(icon).ghost().xsmall().tooltip(tooltip)
         };
+        let show_save_label =
+            has_room_for_save_label(window.viewport_size().width, window.rem_size());
+        let color = color_orb(
+            note.color,
+            PaletteSide::Below,
+            window,
+            cx,
+            move |color, _, cx| {
+                let state = FloretAppGlobal::state(cx);
+                state.update(cx, |state, cx| state.set_note_color(note_id, color, cx));
+            },
+        );
 
         let header = title_bar()
             .window_controls(false)
@@ -244,21 +290,20 @@ impl Render for QuickNoteView {
             .border_color(palette.border)
             .text_color(palette.foreground)
             .child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
+                title_bar_row()
                     .pr_1p5()
                     .gap_2()
-                    .items_center()
                     .child(
                         Icon::new(Lucide::NotebookPen)
+                            .flex_none()
                             .small()
                             .text_color(palette.accent),
                     )
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
+                            // To drag the window by, however long the category.
+                            .min_w(ui_rems(28.))
                             .truncate()
                             .text_sm()
                             .font_semibold()
@@ -267,7 +312,15 @@ impl Render for QuickNoteView {
                     )
                     .child(
                         title_bar_controls()
+                            .flex_shrink_1()
+                            .min_w_0()
                             .gap_0p5()
+                            .child(color)
+                            .child(
+                                note_actions::category_button(&note, component::Size::XSmall, cx)
+                                    .max_w(ui_rems(140.)),
+                            )
+                            .child(title_bar_separator(&palette))
                             .child(
                                 tool(
                                     "qn-tile",
@@ -294,51 +347,23 @@ impl Render for QuickNoteView {
                                 )),
                             )
                             .child(
-                                Button::new("qn-save-close")
-                                    .icon(Lucide::Save)
-                                    .label(tr_app(cx, AppText::SaveAndClose))
-                                    .tooltip(
-                                        ShortcutId::QuickNoteClose
-                                            .hint(tr_app(cx, AppText::SaveAndClose), cx),
-                                    )
-                                    .ghost()
-                                    .xsmall()
-                                    .on_click(cx.listener(|this, _, window, cx| {
+                                tool(
+                                    "qn-save-close",
+                                    Lucide::Save,
+                                    ShortcutId::QuickNoteClose
+                                        .hint(tr_app(cx, AppText::SaveAndClose), cx),
+                                )
+                                .when(show_save_label, |this| {
+                                    this.label(tr_app(cx, AppText::SaveAndClose))
+                                })
+                                .debug_selector(|| "qn-save-close".into())
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
                                         this.save_and_close(window, cx);
-                                    })),
+                                    },
+                                )),
                             ),
                     ),
-            );
-
-        let toolbar = h_flex()
-            .flex_none()
-            .px_3()
-            .py_1()
-            .gap_2()
-            .items_center()
-            .justify_between()
-            .bg(palette.header_bg.opacity(0.45))
-            .border_b_1()
-            .border_color(palette.border)
-            .child(color_swatches(
-                note.color,
-                ui_rems(11.),
-                cx,
-                move |color, _, cx| {
-                    let state = FloretAppGlobal::state(cx);
-                    state.update(cx, |state, cx| state.set_note_color(note_id, color, cx));
-                },
-            ))
-            .child(
-                Button::new("qn-category")
-                    .icon(Lucide::Tag)
-                    .label(category_label)
-                    .ghost()
-                    .xsmall()
-                    .tooltip(tr(cx, TextKey::MoveToCategory))
-                    .dropdown_menu(move |menu, _, cx| {
-                        note_actions::category_items(menu, note_id, &current_category, cx)
-                    }),
             );
 
         v_flex()
@@ -354,7 +379,6 @@ impl Render for QuickNoteView {
             .bg(palette.surface_bg)
             .text_color(palette.foreground)
             .child(header)
-            .child(toolbar)
             .child(div().flex_1().min_h_0().px_1().child(self.editor.clone()))
             .into_any_element()
     }
@@ -363,11 +387,12 @@ impl Render for QuickNoteView {
 #[cfg(test)]
 mod tests {
     use floret_core::storage::NoteStore as _;
-    use gpui_kit::{AnyWindowHandle, TestAppContext};
+    use gpui_kit::base::test_support;
+    use gpui_kit::{AnyWindowHandle, TestAppContext, size};
 
     use super::*;
     use crate::state::SAVE_RETRY_DELAY;
-    use crate::test_app::{TestApp, close, view};
+    use crate::test_app::{TestApp, bounds, click, close, grant_resize, resize, view};
 
     fn open(app: &TestApp, cx: &mut TestAppContext) -> (AnyWindowHandle, NoteId) {
         cx.update(|cx| open_quick_note_window(None, cx));
@@ -405,6 +430,110 @@ mod tests {
         app.refuse_saves(false, cx);
         app.wait(SAVE_RETRY_DELAY, cx);
         assert_eq!(app.body_on_disk(note), "milk");
+    }
+
+    #[gpui_kit::test]
+    fn every_header_control_stays_in_the_window(cx: &mut TestAppContext) {
+        let app = TestApp::start(&["existing"], cx);
+        let (window, note) = open(&app, cx);
+        app.state.update(cx, |state, cx| {
+            state.set_note_category(note, &"long category ".repeat(4), cx);
+        });
+        for width in [px(MIN_SIZE.width), px(360.), px(440.)] {
+            resize(window, size(width, px(MIN_SIZE.height)), cx);
+            let category = bounds(window, "note-category", cx).expect("drawn");
+            let last = bounds(window, "qn-save-close", cx).expect("drawn");
+            assert!(category.right() < last.left(), "{category:?} {last:?}");
+            assert!(last.right() <= width, "{last:?} in {width:?}");
+        }
+
+        // Zooming in makes room for the bigger controls.
+        resize(window, size(px(MIN_SIZE.width), px(MIN_SIZE.height)), cx);
+        app.zoom(2., cx);
+        let asked_for = grant_resize(window, cx);
+        let last = bounds(window, "qn-save-close", cx).expect("drawn");
+        assert!(last.size.width > px(30.), "zoomed: {last:?}");
+        assert!(last.right() <= asked_for.width, "{last:?} in {asked_for:?}");
+    }
+
+    #[test]
+    fn save_and_close_is_spelled_out_only_with_room_beside_the_title() {
+        let rem = px(16.);
+        assert!(!has_room_for_save_label(px(MIN_SIZE.width), rem));
+        assert!(has_room_for_save_label(px(480.), rem));
+        // Bigger text needs a wider window.
+        assert!(!has_room_for_save_label(px(480.), px(24.)));
+    }
+
+    #[gpui_kit::test]
+    fn a_long_category_menu_stays_in_the_window(cx: &mut TestAppContext) {
+        let app = TestApp::start(&["existing"], cx);
+        app.state.update(cx, |state, cx| {
+            for i in 0..14 {
+                state.create_category(&format!("Category {i}"), cx);
+            }
+        });
+        let (window, _) = open(&app, cx);
+        for height in [px(MIN_SIZE.height), px(380.)] {
+            resize(window, size(px(440.), height), cx);
+            let button = bounds(window, "note-category", cx).expect("drawn");
+            click(window, button.center(), cx);
+            let menu = cx
+                .update_window(window, |_, window, _| {
+                    test_support::find(window, &[], &"popup-menu".into())
+                })
+                .expect("window")
+                .expect("open")
+                .bounds();
+            assert!(
+                menu.top() >= px(0.) && menu.bottom() <= height,
+                "{menu:?} in {height:?}"
+            );
+            cx.simulate_keystrokes(window, "escape");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_note_is_filed_under_a_category_named_on_the_spot(cx: &mut TestAppContext) {
+        let app = TestApp::start(&["existing"], cx);
+        let (window, note) = open(&app, cx);
+        cx.simulate_input(window, "milk");
+        let category = |cx: &mut TestAppContext| {
+            app.state.read_with(cx, |state, _| {
+                state.note(note).expect("the note").category.clone()
+            })
+        };
+        // "New Category…" is the last entry of the menu.
+        let name_category = |cx: &mut TestAppContext| {
+            let button = bounds(window, "note-category", cx).expect("drawn");
+            click(window, button.center(), cx);
+            cx.simulate_keystrokes(window, "up enter");
+        };
+
+        // Escape leaves the dialog, not the note.
+        name_category(cx);
+        cx.simulate_input(window, "Recipes");
+        cx.simulate_keystrokes(window, "escape");
+        assert_eq!(category(cx), "");
+        assert!(bounds(window, "note-category", cx).is_some(), "still open");
+
+        name_category(cx);
+        cx.simulate_input(window, "Recipes");
+        cx.simulate_keystrokes(window, "enter");
+        assert_eq!(category(cx), "Recipes");
+        // It outlives its last note, like one created in the sidebar.
+        app.state.update(cx, |state, cx| {
+            state.set_note_category(note, "", cx);
+            assert_eq!(state.categories()[0].as_str(), "Recipes");
+        });
+
+        // Typing goes on where it stopped.
+        cx.simulate_input(window, " and eggs");
+        cx.simulate_keystrokes(window, "escape");
+        app.state.read_with(cx, |state, _| {
+            assert!(state.windows.quick_note_windows.is_empty());
+        });
+        assert_eq!(app.body_on_disk(note), "milk and eggs");
     }
 
     #[gpui_kit::test]

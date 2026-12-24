@@ -15,26 +15,26 @@ use floret_core::model::{Note, NoteId, ViewMode};
 use floret_core::search::{SearchQuery, toggle_tag_in_query};
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, ResizableState, Selectable as _,
+    self, ActiveTheme as _, Disableable as _, Icon, IconName, ResizableState, Selectable as _,
     Sizable as _, StyledExt as _, h_flex, h_resizable, resizable_panel, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
-    px, size,
+    SharedString, Size, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
+    div, px, relative,
 };
 
 use crate::actions::{
     CloseWindow, CopyMarkdown, DeleteActiveNote, ExportMarkdown, FocusSearch, FocusTitle,
     ImportMarkdown, MAIN_CONTEXT, NewNote, OpenAsTile, OpenCommandPalette, OpenShortcutsReference,
     SaveNote, SelectNextNote, SelectPreviousNote, SetEditMode, SetNoteColor, SetPreviewMode,
-    SetSplitMode, ShortcutId, TogglePinNote, ToggleSidebar,
+    SetSplitMode, ShortcutId, TogglePinNote, ToggleSidebar, color_hint,
 };
 use crate::assets::Lucide;
 use crate::library::CategoryFilter;
@@ -48,10 +48,15 @@ use crate::views::note_actions;
 use crate::views::preview::{MarkdownPreviewPane, PreviewEvent};
 use crate::views::widgets::{
     blossom_badge, color_dot, color_swatches, empty_state, relative_time, row_excerpt,
-    task_progress_badge, title_bar, title_bar_controls,
+    task_progress_badge, title_bar, title_bar_controls, title_bar_row,
 };
 use crate::views::{centered_window_options, open_in_slot};
 
+/// The smallest window at 100 % UI scale.
+const MIN_SIZE: Size<f32> = Size {
+    width: 640.,
+    height: 420.,
+};
 /// How long a toast stays in the status bar.
 const TOAST_DURATION: Duration = Duration::from_millis(3500);
 const EXCERPT_CHARS: usize = 90;
@@ -73,7 +78,7 @@ fn rescale_length(length: Pixels, from_rem: Pixels, to_rem: Pixels) -> Pixels {
 
 /// Opens the main window, or focuses it if it is already open.
 pub fn open_or_focus_main_window(cx: &mut App) {
-    let options = centered_window_options(1080., 720., size(640., 420.), cx);
+    let options = centered_window_options(1080., 720., MIN_SIZE, cx);
     open_in_slot(WindowSlot::Main, options, cx, |window, cx| {
         cx.new(|cx| MainWindow::new(window, cx))
     });
@@ -771,9 +776,7 @@ impl MainWindow {
         );
 
         title_bar().child(
-            h_flex()
-                .w_full()
-                .min_w_0()
+            title_bar_row()
                 .pr_2()
                 .gap_3()
                 .justify_between()
@@ -914,7 +917,7 @@ impl MainWindow {
                 ),
             )
             .child(self.render_categories(cx))
-            .when_some(self.render_tags(cx), |this, tags| this.child(tags))
+            .child(self.render_tags(cx))
             .child(div().flex_none().h(px(1.)).mx_2().bg(theme.sidebar_border))
             .child(self.render_note_list(cx))
     }
@@ -938,7 +941,7 @@ impl MainWindow {
             (
                 CategoryFilter::Named(name.as_str().to_owned()),
                 SharedString::from(name.as_str().to_owned()),
-                Lucide::Tag,
+                Lucide::Folder,
             )
         }));
         let counts: Vec<usize> = rows
@@ -1055,15 +1058,13 @@ impl MainWindow {
             )
     }
 
-    fn render_tags(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// The `#tags` written in the notes, as search filters. They cannot be
+    /// added here, so while there are none the section says how to get one.
+    fn render_tags(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let (tags, parsed_query) = {
             let state = self.app.read(cx);
-            let tags = state.tags();
-            if tags.is_empty() {
-                return None;
-            }
             let parsed = SearchQuery::parse(state.search_query());
-            (tags, parsed)
+            (state.tags(), parsed)
         };
         let theme = cx.theme().clone();
 
@@ -1134,25 +1135,36 @@ impl MainWindow {
             })
             .collect();
 
-        Some(
+        let content = if pills.is_empty() {
+            div()
+                .debug_selector(|| "tags-hint".into())
+                .px_3()
+                .pb_2()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(tr_app(cx, AppText::TagsHint))
+                .into_any_element()
+        } else {
             v_flex()
-                .flex_none()
-                .max_h(ui_rems(136.))
-                .child(div().flex_none().h(px(1.)).mx_2().bg(theme.sidebar_border))
-                .child(header)
+                .id("tag-list")
+                .overflow_y_scrollbar()
                 .child(
-                    v_flex().id("tag-list").overflow_y_scrollbar().child(
-                        h_flex()
-                            .w_full()
-                            .px_2()
-                            .pb_2()
-                            .gap_1()
-                            .flex_wrap()
-                            .children(pills),
-                    ),
+                    h_flex()
+                        .w_full()
+                        .px_2()
+                        .pb_2()
+                        .gap_1()
+                        .flex_wrap()
+                        .children(pills),
                 )
-                .into_any_element(),
-        )
+                .into_any_element()
+        };
+        v_flex()
+            .flex_none()
+            .max_h(ui_rems(136.))
+            .child(div().flex_none().h(px(1.)).mx_2().bg(theme.sidebar_border))
+            .child(header)
+            .child(content)
     }
 
     fn render_note_list(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1378,16 +1390,16 @@ impl MainWindow {
         let id = note.id;
         let theme = cx.theme().clone();
         let tile_open = self.app.read(cx).windows.tile_windows.contains_key(&id);
-        let category_label: SharedString = if note.category.is_empty() {
-            tr(cx, TextKey::Uncategorized).into()
-        } else {
-            note.category.clone().into()
-        };
-        let current_category = note.category.clone();
-        let colors = color_swatches(note.color, ui_rems(12.), cx, move |color, _, cx| {
-            let state = FloretAppGlobal::state(cx);
-            state.update(cx, |state, cx| state.set_note_color(id, color, cx));
-        });
+        let colors = color_swatches(
+            note.color,
+            ui_rems(12.),
+            color_hint,
+            cx,
+            move |color, _, cx| {
+                let state = FloretAppGlobal::state(cx);
+                state.update(cx, |state, cx| state.set_note_color(id, color, cx));
+            },
+        );
 
         h_flex()
             .flex_none()
@@ -1398,7 +1410,7 @@ impl MainWindow {
             .border_b_1()
             .border_color(theme.border)
             .child(
-                div().flex_1().min_w_0().child(
+                div().flex_1().min_w(ui_rems(48.)).child(
                     Input::new(&self.title_input)
                         .appearance(false)
                         .bordered(false),
@@ -1406,15 +1418,8 @@ impl MainWindow {
             )
             .child(colors)
             .child(
-                Button::new("note-category")
-                    .icon(Lucide::Tag)
-                    .label(category_label)
-                    .ghost()
-                    .small()
-                    .tooltip(tr(cx, TextKey::MoveToCategory))
-                    .dropdown_menu(move |menu, _, cx| {
-                        note_actions::category_items(menu, id, &current_category, cx)
-                    }),
+                note_actions::category_button(note, component::Size::Small, cx)
+                    .max_w(relative(0.3)),
             )
             .child(
                 Button::new("note-pin")
@@ -1472,6 +1477,7 @@ impl MainWindow {
             )
             .child(
                 Button::new("note-delete")
+                    .debug_selector(|| "note-delete".into())
                     .icon(Lucide::Trash)
                     .ghost()
                     .small()
@@ -1659,10 +1665,34 @@ impl Render for MainWindow {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::TestAppContext;
+    use floret_core::model::CategoryName;
+    use gpui_kit::component::WindowExt as _;
+    use gpui_kit::{AnyWindowHandle, TestAppContext, size};
 
     use super::*;
-    use crate::test_app::{TestApp, act_and_type, close, view};
+    use crate::test_app::{TestApp, act_and_type, bounds, click, close, resize, view};
+
+    fn focus_editor(window: AnyWindowHandle, cx: &mut TestAppContext) -> Entity<NoteEditorPane> {
+        let editor = view::<MainWindow>(window, cx).read_with(cx, |main, _| main.editor.clone());
+        cx.update_window(window, |_, window, cx| {
+            editor.update(cx, |editor, cx| editor.focus(window, cx));
+        })
+        .expect("the window is open");
+        editor
+    }
+
+    fn has_dialog(window: AnyWindowHandle, cx: &mut TestAppContext) -> bool {
+        cx.update_window(window, |_, window, cx| window.has_active_dialog(cx))
+            .expect("the window is open")
+    }
+
+    /// Picks "New Category…", the last entry of the active note's category menu.
+    fn open_category_dialog(window: AnyWindowHandle, cx: &mut TestAppContext) {
+        let button = bounds(window, "note-category", cx).expect("drawn");
+        click(window, button.center(), cx);
+        cx.simulate_keystrokes(window, "up enter");
+        assert!(has_dialog(window, cx));
+    }
 
     #[test]
     fn only_a_title_the_user_changed_counts_as_edited() {
@@ -1684,6 +1714,66 @@ mod tests {
         // Another note: always.
         assert!(loaded.needs_reload(Some(NoteId::new()), "Plan", "Plan B"));
         assert!(loaded.needs_reload(None, "", "Plan"));
+    }
+
+    #[gpui_kit::test]
+    fn a_long_title_leaves_the_title_bar_controls_in_the_window(cx: &mut TestAppContext) {
+        let app = TestApp::start(&["A title that goes on and on. ".repeat(20).trim()], cx);
+        let window = app.open_main(cx);
+        let controls = bounds(window, "title-bar-controls", cx).expect("drawn");
+        let width = cx
+            .update_window(window, |_, window, _| window.viewport_size().width)
+            .expect("window");
+        assert!(controls.right() <= width, "{controls:?} in {width:?}");
+    }
+
+    #[gpui_kit::test]
+    fn a_long_category_leaves_the_note_actions_in_the_window(cx: &mut TestAppContext) {
+        let app = TestApp::start(&["a note"], cx);
+        app.state.update(cx, |state, cx| {
+            let longest = "category".repeat(CategoryName::MAX_CHARS / 8);
+            assert!(state.set_note_category(app.notes[0], &longest, cx));
+        });
+        let window = app.open_main(cx);
+        for width in [px(MIN_SIZE.width), px(800.), px(1080.)] {
+            resize(window, size(width, px(MIN_SIZE.height)), cx);
+            let last = bounds(window, "note-delete", cx).expect("drawn");
+            assert!(last.right() <= width, "{last:?} in {width:?}");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn typing_goes_on_after_naming_a_category(cx: &mut TestAppContext) {
+        let app = TestApp::start(&["milk"], cx);
+        let window = app.open_main(cx);
+        focus_editor(window, cx);
+        cx.simulate_input(window, "warm ");
+        open_category_dialog(window, cx);
+        cx.simulate_input(window, "Recipes");
+        cx.simulate_keystrokes(window, "enter");
+        cx.simulate_input(window, "oat ");
+        close(window, cx);
+        assert_eq!(app.body_on_disk(app.notes[0]), "warm oat milk");
+    }
+
+    #[gpui_kit::test]
+    fn the_category_dialog_closes_if_its_note_is_gone(cx: &mut TestAppContext) {
+        let app = TestApp::start(&["older", "newer"], cx);
+        let window = app.open_main(cx);
+        open_category_dialog(window, cx);
+        app.delete_elsewhere(app.notes[1], cx);
+        cx.simulate_input(window, "Recipes");
+        cx.simulate_keystrokes(window, "enter");
+        assert!(!has_dialog(window, cx));
+    }
+
+    #[gpui_kit::test]
+    fn without_tags_the_sidebar_says_how_to_get_one(cx: &mut TestAppContext) {
+        let app = TestApp::start(&["plain"], cx);
+        let window = app.open_main(cx);
+        assert!(bounds(window, "tags-hint", cx).is_some());
+        app.edit_elsewhere(app.notes[0], "now with a #tag", cx);
+        assert!(bounds(window, "tags-hint", cx).is_none());
     }
 
     #[gpui_kit::test]
@@ -1728,12 +1818,7 @@ mod tests {
         let window = app.open_main(cx);
         app.edit_elsewhere(note, "second", cx);
         app.edit_elsewhere(note, "third", cx);
-        let main = view::<MainWindow>(window, cx);
-        let editor = main.read_with(cx, |main, _| main.editor.clone());
-        cx.update_window(window, |_, window, cx| {
-            editor.update(cx, |editor, cx| editor.focus(window, cx));
-        })
-        .expect("the window is open");
+        let editor = focus_editor(window, cx);
         cx.simulate_input(window, "typed ");
         assert_eq!(app.body_on_disk(note), "third", "not saved yet");
 

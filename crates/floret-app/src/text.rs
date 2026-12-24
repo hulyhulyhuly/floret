@@ -49,8 +49,12 @@ app_text_catalog! {
     TitlePlaceholderHint => "Title (optional)", "標題（選填）", "标题（可选）";
     EditorPlaceholder => "Start writing in Markdown…", "開始用 Markdown 書寫…", "开始用 Markdown 书写…";
 
+    // The entry in the "Move to Category" menus.
+    NewCategoryMenu => "New Category…", "新增分類…", "新建分类…";
+
     // Sidebar tags. Placeholders: `{tag}`.
     Tags => "Tags", "標籤", "标签";
+    TagsHint => "Write #tag in a note to list it here.", "在筆記中輸入 #標籤，就會列在這裡。", "在笔记中输入 #标签，就会列在这里。";
     FilterByTag => "Filter by #{tag}", "依 #{tag} 篩選", "按 #{tag} 筛选";
     ClearTagFilter => "Remove #{tag} filter", "移除 #{tag} 篩選", "移除 #{tag} 筛选";
 

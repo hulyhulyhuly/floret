@@ -55,7 +55,7 @@ browser engine anywhere in the stack.
 - **Command palette / quick switcher** (`Ctrl/Cmd+J`): fuzzy search over notes
   and built-in commands. Start with `>` to list commands only.
 - **Task progress badges**: notes with checklists show how many tasks are done,
-  in the sidebar and in tile headers.
+  in the sidebar and, where there is room, in tile headers.
 - **Syntax-highlighted code blocks** powered by [syntect](https://crates.io/crates/syntect).
 - **Optional raw HTML rendering** (on by default, toggle in *Settings →
   Editor*).
@@ -71,11 +71,12 @@ browser engine anywhere in the stack.
 ### Desktop tiles and quick notes
 
 - **Desktop tiles**: any note can open in its own small window with a compact
-  drag header. It shows the live title, color dots, layer toggles, *open in
-  main window* and *close*.
+  drag header. It shows the live title, the note's color, layer toggles, *open
+  in main window* and *close*.
 - **Floral stationery palette**: six paper colors (Buttercup, Sage leaf,
   Forget-me-not, Cherry blossom, Lavender and Pebble linen), each with light
-  and dark variants.
+  and dark variants. Tiles and quick notes show the color as a single dot: rest
+  the pointer on it, or click it, to pick another one.
 - **Translucency**: tile opacity is adjustable from 40 % to 100 %.
 - **Window layers**: keep a tile *always on top*, or *pin it to the desktop*
   beneath your other windows (Windows and macOS, see [Platform support](#platform-support)).
@@ -87,8 +88,8 @@ browser engine anywhere in the stack.
 - **Roll-up**: shrink a tile to its header bar by double-clicking the title or
   pressing `Ctrl/Cmd+Shift+S`; the same again restores its height.
 - **Quick notes**: a small capture window, opened from the tray, a global
-  shortcut or `Ctrl/Cmd+Shift+N`. A quick note you leave empty is discarded
-  when its window closes.
+  shortcut or `Ctrl/Cmd+Shift+N`, with the note's color and category in its
+  header. A quick note you leave empty is discarded when its window closes.
 
 ### Local-first, plain-file storage
 
@@ -100,7 +101,8 @@ browser engine anywhere in the stack.
   self-healing: a note whose sidecar is missing or damaged still loads.
 - **Categories, pinning and search**: the sidebar filters by category and has
   a case-insensitive search with phrases, exclusions and filters (see
-  [Search and tags](#search-and-tags)). Pinned notes sort first.
+  [Search and tags](#search-and-tags)). Add a category in the sidebar or from
+  the category menu of any note. Pinned notes sort first.
 - **Tags**: write `#tag` in a note or list `tags:` in its front matter. The
   sidebar lists the tags in use; click one to filter by it.
 - **Live reload**: edits made to the files by other programs (an editor, Git, a
