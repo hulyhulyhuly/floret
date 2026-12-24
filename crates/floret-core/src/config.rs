@@ -123,6 +123,9 @@ pub struct AppConfig {
     pub hotkeys: HotkeyConfig,
     /// Closing the main window hides it to the tray instead of quitting.
     pub close_to_tray: bool,
+    /// Asks once a day whether there is a new version. Nothing is downloaded
+    /// unless the user says so.
+    pub check_for_updates: bool,
     pub default_view_mode: ViewMode,
     /// See [`FONT_SIZE_RANGE`].
     pub font_size: u16,
@@ -163,6 +166,7 @@ impl Default for AppConfig {
             default_note_color: NoteColor::default(),
             hotkeys: HotkeyConfig::default(),
             close_to_tray: true,
+            check_for_updates: true,
             default_view_mode: ViewMode::Split,
             font_size: 14,
             tab_indent_size: 2,
@@ -626,6 +630,7 @@ mod tests {
                 toggle_main: Some("Alt+M".into()),
             },
             close_to_tray: false,
+            check_for_updates: false,
             default_view_mode: ViewMode::Preview,
             font_size: 18,
             tab_indent_size: 4,

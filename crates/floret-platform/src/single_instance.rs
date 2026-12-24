@@ -33,7 +33,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -72,6 +72,8 @@ pub enum InstanceMessage {
     CloseTile(String),
     /// Re-read the notes, select this one and show the main window.
     FocusNote(String),
+    /// Save everything and quit; see [`quit_running_primary`].
+    Quit,
 }
 
 /// IPC transport used to detect and reach the primary instance.
@@ -149,6 +151,8 @@ const MAX_CONNECTION_BYTES: usize = 4 * MAX_FRAME_BYTES;
 const CONNECTION_DEADLINE: Duration = Duration::from_secs(2);
 /// Pause between connection attempts while the primary is starting up.
 const CONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(20);
+/// Pause between looks whether the primary has quit.
+const ELECTION_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Single-instance guard backed by [`InstanceTransport::current`].
 ///
@@ -197,6 +201,31 @@ impl NativeInstanceGuard {
                 };
                 Ok((guard, None))
             }
+        }
+    }
+
+    /// Like [`Self::acquire`], but gives a primary that is about to quit up to
+    /// `timeout` for that. If it stays, this process is a secondary as usual.
+    pub fn acquire_within(
+        app_id: &str,
+        timeout: Duration,
+    ) -> Result<(Self, Option<Receiver<InstanceMessage>>)> {
+        Self::acquire_with_key_within(&instance_key(app_id, &current_user()), timeout)
+    }
+
+    /// [`Self::acquire_within`] with an explicit key; see
+    /// [`Self::acquire_with_key`].
+    pub fn acquire_with_key_within(
+        key: &str,
+        timeout: Duration,
+    ) -> Result<(Self, Option<Receiver<InstanceMessage>>)> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let (guard, receiver) = Self::acquire_with_key(key)?;
+            if guard.role == InstanceRole::Primary || Instant::now() >= deadline {
+                return Ok((guard, receiver));
+            }
+            std::thread::sleep(ELECTION_RETRY_INTERVAL);
         }
     }
 
@@ -252,6 +281,24 @@ pub fn notify_running_primary_with_key(
         tracing::debug!(endpoint = %endpoint, "no primary instance is listening");
     }
     Ok(delivered)
+}
+
+/// Asks the running primary for `app_id` to save everything and quit, and
+/// waits up to `timeout` until it has. Returns whether none runs any more, so
+/// also `true` if there was none.
+///
+/// A primary from before this message existed ignores it and keeps running.
+pub fn quit_running_primary(app_id: &str, timeout: Duration) -> Result<bool> {
+    quit_running_primary_with_key(&instance_key(app_id, &current_user()), timeout)
+}
+
+/// [`quit_running_primary`] with an explicit key, for tests.
+pub fn quit_running_primary_with_key(key: &str, timeout: Duration) -> Result<bool> {
+    notify_running_primary_with_key(key, &InstanceMessage::Quit, DEFAULT_NOTIFY_TIMEOUT)?;
+    // Being elected is the proof that nobody else is. The guard is dropped
+    // right away, so the next one to start can have it.
+    let (guard, _) = NativeInstanceGuard::acquire_with_key_within(key, timeout)?;
+    Ok(guard.role == InstanceRole::Primary)
 }
 
 /// What a sender does when no listener exists at the endpoint yet.
@@ -1465,6 +1512,7 @@ mod tests {
                 InstanceMessage::FocusNote("0193a4b2-c3d4-7e5f-8a6b-1c2d3e4f5a6b".to_owned()),
                 r#"{"focus_note":"0193a4b2-c3d4-7e5f-8a6b-1c2d3e4f5a6b"}"#,
             ),
+            (InstanceMessage::Quit, r#""quit""#),
         ];
         for (message, json) in cases {
             let frame = encode_frame(&message).expect("encode");

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use floret_platform::PlatformError;
 use floret_platform::single_instance::{
     InstanceGuard, InstanceMessage, InstanceRole, NativeInstanceGuard,
-    notify_running_primary_with_key,
+    notify_running_primary_with_key, quit_running_primary_with_key,
 };
 
 const RECEIVE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -103,6 +103,59 @@ fn dropping_the_primary_releases_the_instance() {
         receiver.recv_timeout(RECEIVE_TIMEOUT).expect("delivered"),
         InstanceMessage::NewNote
     );
+}
+
+#[test]
+fn a_primary_is_asked_to_quit_and_waited_for() {
+    let key = unique_key();
+    let timeout = Duration::from_secs(10);
+    let quit = || quit_running_primary_with_key(&key, timeout).expect("asked");
+    assert!(quit(), "nobody runs");
+
+    let (primary, receiver) = acquire_primary(&key);
+    let app = thread::spawn(move || {
+        let message = receiver.recv_timeout(RECEIVE_TIMEOUT).expect("delivered");
+        // Saving takes a while.
+        thread::sleep(Duration::from_millis(300));
+        drop(primary);
+        message
+    });
+    let started = Instant::now();
+    assert!(quit());
+    assert!(started.elapsed() >= Duration::from_millis(300), "waited");
+    assert_eq!(app.join().expect("app"), InstanceMessage::Quit);
+
+    // Asking leaves nothing behind that would keep the next one from starting.
+    acquire_primary(&key);
+}
+
+#[test]
+fn a_primary_that_stays_is_reported_after_the_timeout() {
+    let key = unique_key();
+    let (_primary, _receiver) = acquire_primary(&key);
+    let timeout = Duration::from_millis(200);
+    assert!(!quit_running_primary_with_key(&key, timeout).expect("asked"));
+
+    let (guard, receiver) =
+        NativeInstanceGuard::acquire_with_key_within(&key, timeout).expect("acquire");
+    assert_eq!(guard.role(), InstanceRole::Secondary);
+    assert!(receiver.is_none());
+}
+
+#[test]
+fn a_successor_takes_over_as_soon_as_the_primary_is_gone() {
+    let key = unique_key();
+    let (primary, _receiver) = acquire_primary(&key);
+    let app = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(200));
+        drop(primary);
+    });
+    let (guard, receiver) =
+        NativeInstanceGuard::acquire_with_key_within(&key, Duration::from_secs(10))
+            .expect("acquire");
+    assert_eq!(guard.role(), InstanceRole::Primary);
+    assert!(receiver.is_some());
+    app.join().expect("app");
 }
 
 #[test]

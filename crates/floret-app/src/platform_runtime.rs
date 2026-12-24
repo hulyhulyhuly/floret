@@ -442,12 +442,16 @@ pub fn set_portable_home(home: Option<PathBuf>) {
     }
 }
 
+/// The folder that [`set_portable_home`] recorded.
+pub fn portable_home() -> Option<&'static Path> {
+    PORTABLE_HOME.get().and_then(Option::as_deref)
+}
+
 /// Adds or removes the launch-at-login entry, as the user just chose.
 pub fn sync_autostart(enabled: bool) -> anyhow::Result<()> {
     // Removing needs no arguments, so an unwritable folder name cannot
     // stand in the way.
-    let home = PORTABLE_HOME.get().and_then(Option::as_deref);
-    let entry = current_autostart_entry(home.filter(|_| enabled))?;
+    let entry = current_autostart_entry(portable_home().filter(|_| enabled))?;
     NativeAutostart::new().set_enabled(&entry, enabled)?;
     Ok(())
 }
@@ -455,7 +459,7 @@ pub fn sync_autostart(enabled: bool) -> anyhow::Result<()> {
 /// Points the existing entry at the running executable without re-enabling
 /// one that was switched off outside Floret.
 pub fn repair_autostart() -> anyhow::Result<()> {
-    let entry = current_autostart_entry(PORTABLE_HOME.get().and_then(Option::as_deref))?;
+    let entry = current_autostart_entry(portable_home())?;
     NativeAutostart::new().refresh(&entry)?;
     Ok(())
 }
@@ -653,11 +657,10 @@ mod tests {
         let parsed = crate::cli::parse(entry.args.iter().map(std::ffi::OsString::from));
         assert_eq!(
             parsed,
-            Ok(crate::cli::CliAction::Run {
-                open_file: None,
+            Ok(crate::cli::CliAction::Run(crate::cli::GuiStart {
                 hidden: true,
-                home: None,
-            })
+                ..Default::default()
+            }))
         );
     }
 
@@ -668,11 +671,11 @@ mod tests {
         let parsed = crate::cli::parse(entry.args.iter().map(std::ffi::OsString::from));
         assert_eq!(
             parsed,
-            Ok(crate::cli::CliAction::Run {
-                open_file: None,
+            Ok(crate::cli::CliAction::Run(crate::cli::GuiStart {
                 hidden: true,
                 home: Some(home.to_path_buf()),
-            })
+                ..Default::default()
+            }))
         );
     }
 

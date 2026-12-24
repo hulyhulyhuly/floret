@@ -228,6 +228,7 @@ fn handle_instance_message(message: InstanceMessage, reloaded: &mut bool, cx: &m
                 focus_note_from_elsewhere(id, reloaded, cx);
             }
         }
+        InstanceMessage::Quit => quit(cx),
     }
 }
 

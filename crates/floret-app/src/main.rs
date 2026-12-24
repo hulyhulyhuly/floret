@@ -24,12 +24,13 @@ mod state;
 mod test_app;
 mod text;
 mod theme;
+mod updates;
 mod views;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::mpsc::Receiver;
+use std::time::Duration;
 
 use anyhow::Context as _;
 use floret_core::CoreError;
@@ -37,29 +38,42 @@ use floret_core::config::{AppConfig, DATA_DIR_OVERRIDE, LoadedConfig};
 use floret_core::i18n::Locale;
 use floret_core::storage::{AppDirs, HOME_ENV};
 use floret_platform::single_instance::{
-    InstanceGuard as _, InstanceMessage, InstanceRole, NativeInstanceGuard,
+    InstanceGuard as _, InstanceMessage, InstanceRole, NativeInstanceGuard, quit_running_primary,
 };
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{App, AppContext as _};
 
+use crate::cli::GuiStart;
 use crate::state::{AppState, FloretAppGlobal};
 use crate::text::{AppText, format_template};
 
+/// How long `--quit` waits for the running instance.
+const QUIT_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a new version waits for the one it replaces.
+const PREDECESSOR_TIMEOUT: Duration = Duration::from_secs(30);
+
 fn main() -> ExitCode {
-    match cli::run(std::env::args_os().skip(1)) {
-        cli::Invocation::Gui {
-            open_file,
-            hidden,
-            home,
-        } => {
-            if let Err(err) = run(open_file, hidden, home) {
-                cli::print_stderr(&format!("floret: {err:#}"));
-                return ExitCode::FAILURE;
-            }
-            ExitCode::SUCCESS
-        }
-        cli::Invocation::Exit(code) => code,
+    let result = match cli::run(std::env::args_os().skip(1)) {
+        cli::Invocation::Gui(start) => run(start),
+        cli::Invocation::Quit => quit_running_instance(),
+        cli::Invocation::Exit(code) => return code,
+    };
+    if let Err(err) = result {
+        cli::print_stderr(&format!("floret: {err:#}"));
+        return ExitCode::FAILURE;
     }
+    ExitCode::SUCCESS
+}
+
+/// `--quit`, for installers, which are about to replace the program.
+fn quit_running_instance() -> anyhow::Result<()> {
+    if !quit_running_primary(floret_core::APP_ID, QUIT_TIMEOUT)? {
+        anyhow::bail!("the running Floret did not quit");
+    }
+    // It is no longer the running instance, but its process may take a moment
+    // longer to end, and its program file is in use until then.
+    std::thread::sleep(Duration::from_millis(500));
+    Ok(())
 }
 
 /// `--home`, else a non-empty `FLORET_HOME`, made absolute: the login entry
@@ -69,19 +83,28 @@ fn portable_home(flag: Option<PathBuf>, env: Option<OsString>) -> Option<PathBuf
         .map(|home| std::path::absolute(&home).unwrap_or(home))
 }
 
-fn run(open_file: Option<PathBuf>, hidden: bool, home: Option<PathBuf>) -> anyhow::Result<()> {
+fn run(mut start_as: GuiStart) -> anyhow::Result<()> {
     init_tracing()?;
     tracing::info!(
         version = floret_core::VERSION,
         os = ?floret_platform::Os::current(),
-        hidden,
+        hidden = start_as.hidden,
+        after_update = start_as.after_update,
         "starting {}",
         floret_core::APP_NAME,
     );
     // Resolve against our working directory: the primary has its own.
-    let open_file = open_file.map(|path| std::path::absolute(&path).unwrap_or(path));
+    start_as.open_file = start_as
+        .open_file
+        .map(|path| std::path::absolute(&path).unwrap_or(path));
 
-    let (guard, instance_messages) = match NativeInstanceGuard::acquire(floret_core::APP_ID) {
+    let wait_for_predecessor = if start_as.after_update {
+        PREDECESSOR_TIMEOUT
+    } else {
+        Duration::ZERO
+    };
+    let election = NativeInstanceGuard::acquire_within(floret_core::APP_ID, wait_for_predecessor);
+    let (guard, instance_messages) = match election {
         Ok((guard, receiver)) => (Some(guard), receiver),
         Err(error) => {
             // Better two windows than none.
@@ -93,11 +116,11 @@ fn run(open_file: Option<PathBuf>, hidden: bool, home: Option<PathBuf>) -> anyho
         .as_ref()
         .filter(|guard| guard.role() == InstanceRole::Secondary)
     {
-        let message = match open_file {
+        let message = match start_as.open_file {
             Some(path) => InstanceMessage::OpenFile(path),
             // A login item starting while Floret already runs must not pop
             // the main window up.
-            None if hidden => {
+            None if start_as.hidden => {
                 tracing::info!("already running; nothing to do for a hidden start");
                 return Ok(());
             }
@@ -113,8 +136,8 @@ fn run(open_file: Option<PathBuf>, hidden: bool, home: Option<PathBuf>) -> anyho
     // `--home` and `FLORET_HOME` relocate every folder (portable installs,
     // smoke tests); `floret-cli` resolves the same way, so both see one
     // library.
-    let home = portable_home(home, std::env::var_os(HOME_ENV));
-    platform_runtime::set_portable_home(home.clone());
+    start_as.home = portable_home(start_as.home, std::env::var_os(HOME_ENV));
+    platform_runtime::set_portable_home(start_as.home.clone());
 
     // Explicit: GPUI would otherwise quit when the last window closes (on
     // Windows and Linux), even while the tray icon keeps the app reachable
@@ -132,13 +155,12 @@ fn run(open_file: Option<PathBuf>, hidden: bool, home: Option<PathBuf>) -> anyho
         }
     });
     application.run(move |cx: &mut App| {
-        let launch = Launch {
-            open_file,
-            hidden,
-            home,
+        let inbox = platform_runtime::Inbox {
+            instance_guard: guard,
+            instance_messages,
             opened_files,
         };
-        if let Err(error) = start(guard, instance_messages, launch, cx) {
+        if let Err(error) = start(start_as, inbox, cx) {
             tracing::error!("failed to start: {error:#}");
             cli::print_stderr(&format!("floret: {error:#}"));
             cx.quit();
@@ -147,27 +169,14 @@ fn run(open_file: Option<PathBuf>, hidden: bool, home: Option<PathBuf>) -> anyho
     Ok(())
 }
 
-/// What this launch was asked to do.
-struct Launch {
-    open_file: Option<PathBuf>,
-    hidden: bool,
-    home: Option<PathBuf>,
-    opened_files: Receiver<PathBuf>,
-}
-
 /// Everything after the event loop is up, in dependency order.
-fn start(
-    guard: Option<NativeInstanceGuard>,
-    instance_messages: Option<Receiver<InstanceMessage>>,
-    launch: Launch,
-    cx: &mut App,
-) -> anyhow::Result<()> {
-    let Launch {
+fn start(start_as: GuiStart, inbox: platform_runtime::Inbox, cx: &mut App) -> anyhow::Result<()> {
+    let GuiStart {
         open_file,
         hidden,
         home,
-        opened_files,
-    } = launch;
+        after_update,
+    } = start_as;
     gpui_kit::init(cx);
     actions::register_keybindings(cx);
 
@@ -203,8 +212,13 @@ fn start(
     let hotkeys = config.hotkeys.clone();
     let state = cx.new(|_| {
         let mut state = AppState::new(dirs, config, locale, library);
+        if after_update {
+            let version = [("version", &floret_core::VERSION as &dyn std::fmt::Display)];
+            let message = format_template(AppText::UpdateDone.get(locale), &version);
+            state.push_startup_notice(message, false);
+        }
         if let Some(problem) = &config_problem {
-            state.push_startup_notice(problem.notice(locale));
+            state.push_startup_notice(problem.notice(locale), true);
         }
         state
     });
@@ -213,19 +227,10 @@ fn start(
     });
     let data_dir = state.read(cx).store().data_dir().to_path_buf();
     commands::install(&state, cx);
-    platform_runtime::install(
-        platform_runtime::Inbox {
-            instance_guard: guard,
-            instance_messages,
-            opened_files,
-        },
-        locale,
-        &hotkeys,
-        &data_dir,
-        cx.theme().is_dark(),
-        cx,
-    );
+    platform_runtime::install(inbox, locale, &hotkeys, &data_dir, cx.theme().is_dark(), cx);
     platform_runtime::start_platform_event_pump(cx);
+    updates::install(cx);
+    updates::run_in_background(cx);
 
     let restored_tiles = commands::restore_tiles(cx);
     match open_file {

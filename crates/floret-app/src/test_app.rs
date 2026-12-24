@@ -62,6 +62,8 @@ impl TestApp {
                 state: state.clone(),
             });
             crate::commands::install(&state, cx);
+            // Without the part that would ask the network.
+            crate::updates::install(cx);
             state
         });
         Self {
