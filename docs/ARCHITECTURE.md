@@ -577,6 +577,31 @@ bus, so the suite needs no display (the Linux tray-host tests start a private
 `rust-version` declared in the root `Cargo.toml`. To save CI minutes it runs
 only on pushes to `main` and on manual dispatch, not on pull requests.
 
+### Self-hosted runners
+
+Every CI job runs on a GitHub-hosted machine by default. A repository variable
+moves one platform to a self-hosted runner, and deleting the variable moves it
+back, without a commit:
+
+| Variable | Value |
+| --- | --- |
+| `CI_RUNNER_WINDOWS` | `["self-hosted", "Windows", "floret"]` |
+| `CI_RUNNER_MACOS` | `["self-hosted", "macOS", "floret"]` |
+| `CI_RUNNER_LINUX` | `["self-hosted", "Linux", "floret"]` (also runs `rustfmt` and the MSRV check) |
+
+Such a runner needs rustup, Git (with Git Bash on Windows), the platform's C
+and C++ build tools and, on Linux, the packages below. Its `.env` file must set:
+
+- `CARGO_HOME` and `RUSTUP_HOME` to folders of its own, because the toolchain
+  action changes the default toolchain.
+- `CARGO_TARGET_DIR` to a folder outside the checkout, which is cleaned before
+  every run. This is what makes later runs fast; delete it when it gets big.
+
+A job waits up to 24 hours for its runner to come online, then fails. Jobs run
+with the rights of the runner's user, so use self-hosted runners only while the
+repository is private: a public one would let anyone run code there through a
+pull request.
+
 ### Linux build dependencies
 
 The apt packages in CI are derived from the Linux dependency graph
