@@ -5,6 +5,7 @@ use std::fmt;
 use chrono::{DateTime, Utc};
 use floret_core::CoreError;
 use floret_core::model::{NoteId, NoteIdLookupError};
+use floret_mcp::ServiceError;
 use serde_json::{Map, Value, json};
 
 /// What kind of failure ended the command; decides the exit code and the
@@ -130,6 +131,26 @@ impl CliError {
         error.insert("retryable".into(), json!(self.kind.is_retryable()));
         error.extend(self.details.clone());
         json!({ "error": error })
+    }
+}
+
+impl From<ServiceError> for CliError {
+    fn from(error: ServiceError) -> Self {
+        use floret_mcp::ErrorKind as Service;
+        let kind = match error.kind {
+            Service::InvalidInput | Service::ReadOnly => ErrorKind::InvalidInput,
+            Service::NotFound => ErrorKind::NotFound,
+            Service::Ambiguous => ErrorKind::Ambiguous,
+            Service::Conflict => ErrorKind::Conflict,
+            Service::Busy => ErrorKind::Busy,
+            Service::AppNotRunning => ErrorKind::AppNotRunning,
+            Service::Io => ErrorKind::Io,
+        };
+        Self {
+            kind,
+            details: error.details().clone(),
+            message: error.message,
+        }
     }
 }
 

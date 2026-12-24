@@ -1,21 +1,21 @@
 ---
 name: floret-notes
-description: Read, search, create, update, append, organize, and manage local Floret Markdown sticky notes and desktop tiles safely using either MCP (`floret-mcp` or `floret-cli mcp`) or `floret-cli --json`. Use when the user asks to work with their Floret notes, checklists, categories, or desktop tiles.
+description: Read, search, create, update, append, organize, and manage local Floret Markdown sticky notes and desktop tiles safely using either MCP (`floret-cli mcp`) or `floret-cli --json`. Use when the user asks to work with their Floret notes, checklists, categories, or desktop tiles.
 ---
 
 # Floret Notes Agent Skill
 
-Work safely on a local Floret Markdown notes library using either the **MCP server (`floret-mcp` or `floret-cli mcp [--read-only]`)** or the **CLI (`floret-cli --json`)**. Both operate directly on the same plain-file storage (`notes/<uuid>.md` + `meta/<uuid>.json`) under `FsNoteStore`'s cross-process advisory lock and notify a running Floret desktop app over local IPC.
+Work safely on a local Floret Markdown notes library using either the **MCP server (`floret-cli mcp [--read-only]`)** or the **CLI (`floret-cli --json`)**. Both operate directly on the same plain-file storage (`notes/<uuid>.md` + `meta/<uuid>.json`) under `FsNoteStore`'s cross-process advisory lock and notify a running Floret desktop app over local IPC.
 
 ## 1. Choosing MCP vs CLI
 
-- **Prefer MCP (`floret-mcp` or `floret-cli mcp`)** when an MCP connection is available: structured JSON schemas, single stdio process, live GUI notifications (disable with `--no-notify`), no shell quoting issues, and read-only enforcement via `--read-only`.
+- **Prefer MCP (`floret-cli mcp`)** when an MCP connection is available: structured JSON schemas, single stdio process, live GUI notifications (disable with `--no-notify`), no shell quoting issues, and read-only enforcement via `--read-only`.
 - **Use `floret-cli --json`** when working in a shell without MCP, or when you need CLI-only features:
   - Markdown checkbox operations (`task list`, `task toggle`)
   - Category lifecycle management (`category create`, `category rename`, `category delete`)
   - Reading bodies from files or stdin (`--body-file`, `--stdin`)
 
-Always pass `--json` to `floret-cli` so stdout and stderr are machine-readable and match `floret-mcp` JSON shapes field for field.
+Always pass `--json` to `floret-cli` so stdout and stderr are machine-readable and match the MCP server's JSON shapes field for field.
 
 ## 2. Mandatory Safety Rules
 
@@ -65,9 +65,9 @@ Follow these rules on every mutating operation:
 
 To search for text that looks like an operator, quote it: `-v` returns every note **without** `v`, while `"-v"` finds the text `-v`. In a shell, the quotes must reach the program: `floret-cli --json note search '"-v"'` (PowerShell 7.3+ and POSIX shells).
 
-## 4. `floret-mcp` / `floret-cli mcp` Tools & Resources
+## 4. `floret-cli mcp` Tools & Resources
 
-Launch the stdio MCP server via either `floret-mcp [--home <PATH>] [--data-dir <PATH>] [--read-only] [--no-notify]` or `floret-cli [--home <PATH>] [--data-dir <PATH>] [--no-notify] mcp [--read-only]`.
+Launch the stdio MCP server with `floret-cli [--home <PATH>] [--data-dir <PATH>] [--no-notify] mcp [--read-only]`.
 
 ### Read-Only Tools (always available, including under `--read-only`)
 
@@ -144,7 +144,7 @@ floret-cli --json tile list
 floret-cli --json tile open <ID> [--layer normal|always-on-top|desktop]
 floret-cli --json tile close <ID>
 
-# MCP stdio server (same protocol & tools as standalone `floret-mcp`)
+# MCP stdio server
 floret-cli mcp
 floret-cli mcp --read-only
 floret-cli --home <PATH> --no-notify mcp
@@ -152,7 +152,7 @@ floret-cli --home <PATH> --no-notify mcp
 
 ## 6. Error Contract & Exit Codes
 
-Both `floret-mcp` (`isError: true` text body) and `floret-cli --json` (stderr) use the same error envelope:
+Both `floret-cli mcp` (`isError: true` text body) and `floret-cli --json` (stderr) use the same error envelope:
 
 ```json
 {

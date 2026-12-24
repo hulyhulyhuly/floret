@@ -144,4 +144,4 @@ jobs:
         run: rm -rf target/debug
 
       - name: Build release binaries
-        run: cargo build --release --locked -p floret-app --bin floret -p floret-cli --bin floret-cli -p floret-mcp --bin floret-mcp
+        run: cargo build --release --locked -p floret-app --bin floret -p floret-cli --bin floret-cli

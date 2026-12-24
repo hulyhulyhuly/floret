@@ -1,16 +1,15 @@
 //! Pure-Rust, GUI-free Model Context Protocol (MCP) server for a Floret library.
 //!
-//! `floret-mcp` speaks line-delimited JSON-RPC 2.0 over stdio and works directly
-//! on Floret's plain-file storage (`notes/<uuid>.md` + `meta/<uuid>.json`) via
+//! It speaks line-delimited JSON-RPC 2.0 over stdio and works directly on
+//! Floret's plain-file storage (`notes/<uuid>.md` + `meta/<uuid>.json`) via
 //! `floret-core`. It requires no async runtime, no GPUI, and no running desktop
-//! session.
+//! session. `floret-cli mcp` is the process that runs it.
 //!
 //! # Embedding and Live IPC Notifications
 //!
 //! [`McpService`] defaults to [`NoopNotifier`] so library callers and tests
-//! stay purely file-based. Both the standalone `floret-mcp` binary and
-//! `floret-cli mcp` inject Floret's single-instance IPC notifier with
-//! [`McpService::with_notifier`]:
+//! stay purely file-based. `floret-cli mcp` injects Floret's single-instance IPC
+//! notifier with [`McpService::with_notifier`]:
 //!
 //! ```no_run
 //! use floret_mcp::{ChangeEvent, McpService, ServiceOptions, run_process_stdio};

@@ -7,9 +7,8 @@
 //! [`crate::tools`] and [`crate::resources`] modules adapt it to MCP.
 //!
 //! A running Floret app learns about changes through a [`NoteNotifier`].
-//! Library callers default to [`NoopNotifier`]; binaries that own the IPC
-//! transport (both standalone `floret-mcp` and `floret-cli mcp`) inject a real
-//! notifier with [`McpService::with_notifier`].
+//! Library callers default to [`NoopNotifier`]; `floret-cli mcp`, which owns the
+//! IPC transport, injects a real notifier with [`McpService::with_notifier`].
 
 use std::fmt;
 use std::path::{Path, PathBuf};

@@ -1,7 +1,7 @@
 //! Line-delimited JSON-RPC 2.0 stdio transport for the Floret MCP server.
 //!
 //! Stdout is reserved exclusively for valid, single-line JSON-RPC 2.0 responses;
-//! all diagnostics go through `tracing` (configured on stderr by the binary).
+//! all diagnostics go through `tracing` (sent to stderr by `floret-cli mcp`).
 
 use std::io::{self, BufRead, Write};
 
@@ -228,6 +228,11 @@ pub fn run_stdio(service: &McpService, reader: impl BufRead, writer: impl Write)
 
 /// Runs the MCP server on the current process's stdin and stdout until EOF.
 pub fn run_process_stdio(service: &McpService) -> io::Result<()> {
+    tracing::info!(
+        data_dir = %service.data_dir().display(),
+        read_only = service.is_read_only(),
+        "MCP server ready on stdio"
+    );
     let stdin = io::stdin();
     let stdout = io::stdout();
     run_stdio(service, stdin.lock(), stdout.lock())

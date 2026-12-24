@@ -30,9 +30,8 @@ floret/
 │   ├── floret-platform/    lib: tray, hotkeys, autostart, single instance, file watcher, window hints
 │   │   └── tests/          single-instance and file-watcher tests against the real OS
 │   ├── floret-cli/         bin `floret-cli`: GUI-free CLI for scripts and AI agents
-│   │   └── tests/          end-to-end binary tests (JSON, exit codes, optimistic locks, IPC)
-│   ├── floret-mcp/         lib + bin `floret-mcp`: GUI-free stdio MCP server
-│   │   └── tests/          end-to-end JSON-RPC tests over the binary's stdin and stdout
+│   │   └── tests/          end-to-end binary tests (JSON, exit codes, optimistic locks, IPC, MCP)
+│   ├── floret-mcp/         lib: GUI-free stdio MCP server, run by `floret-cli mcp`
 │   └── floret-app/         bin `floret`: GPUI application
 ├── docs/
 │   ├── AGENT_GUIDE.md      MCP client setup and the CLI / MCP capability matrix
@@ -47,7 +46,7 @@ floret/
 flowchart TD
     app["floret-app<br/>bin: floret"]
     cli["floret-cli<br/>bin: floret-cli"]
-    mcp["floret-mcp<br/>lib + bin: floret-mcp"]
+    mcp["floret-mcp<br/>stdio MCP server"]
     core["floret-core<br/>GUI-free domain, storage, i18n"]
     platform["floret-platform<br/>OS integration boundary"]
 
@@ -68,7 +67,6 @@ flowchart TD
     cli --> clap
     cli --> mcp
     mcp --> core
-    mcp --> platform
     core --> md
     core --> persist
     platform --> osapi
@@ -169,7 +167,7 @@ Around that primitive, `FsNoteStore` adds:
 - **In-process and cross-process serialization.** An in-process `RwLock`
   layered with a cross-process advisory file lock on `<data dir>/.floret.lock`
   (shared locks for reads, exclusive locks for writes) serializes mutations
-  across both threads and processes (`floret`, `floret-cli` and `floret-mcp`), so
+  across both threads and processes (`floret` and `floret-cli`), so
   read-modify-write cycles (categories, optimistic concurrency updates, image
   clean-up) cannot interleave. `.floret.lock` holds no data and is ignored by
   migration.
@@ -202,8 +200,8 @@ Around that primitive, `FsNoteStore` adds:
 
 ## Cross-process concurrency
 
-`floret` and any number of `floret-cli` and `floret-mcp` processes may use one
-data folder at the same time. There is no server: each process opens its own
+`floret` and any number of `floret-cli` processes, MCP servers included, may use
+one data folder at the same time. There is no server: each process opens its own
 `FsNoteStore`, and the rules below keep the files consistent.
 
 ### Invariants
@@ -248,10 +246,11 @@ data folder at the same time. There is no server: each process opens its own
    new folder is in use, the old one gets a `.floret-moved` marker naming the
    new location, and every later operation on it fails with `DataDirMoved`.
    A caller that takes the folder from the settings finds the new one by
-   trying again: `floret-mcp` does so by itself, `floret-cli` reports `busy`
-   (exit `5`, `retryable: true`). One started with `--data-dir` would only
-   find the old folder again, so it gets a non-retryable `io` error with
-   `moved_to` instead.
+   trying again: `floret-cli mcp` does so by itself, any other command reports
+   `busy` (exit `5`, `retryable: true`). One started with `--data-dir` would only
+   find the old folder again, and an MCP server started with `--home` does not
+   read the settings again; both get a non-retryable `io` error with `moved_to`
+   instead.
 8. **Tile flags are edge-triggered.** A reload opens or closes tiles only
    for notes whose `tile_open` changed since the previous snapshot, so tiles
    hidden with "hide notes" stay hidden.
@@ -335,7 +334,7 @@ Notes on the less obvious parts:
   a test and may only be extended, because an updated binary may talk to an
   older primary. A file path that is not valid Unicode is sent as raw OS units
   (`open_file_bytes` or `open_file_wide`), which an older primary skips.
-  Non-electing clients (`floret-cli`, `floret-mcp`) use
+  `floret-cli`, a non-electing client, uses
   `notify_running_primary` to deliver notifications without participating in
   primary election. The primary bounds every connection in size and time, and
   both election primitives are released by the kernel when a process dies, so a
@@ -361,9 +360,9 @@ Notes on the less obvious parts:
 ## `floret-mcp`: the MCP server
 
 A synchronous, GUI-free server that speaks line-delimited JSON-RPC 2.0 over
-stdio, with no async runtime. It is both a library, which `floret-cli mcp`
-runs, and the standalone `floret-mcp` binary. Stdout carries only protocol
-messages; logs go to stderr.
+stdio, with no async runtime. It is a library: `floret-cli mcp` runs it, tells a
+running app about its changes and sends its logs to stderr. Stdout carries only
+protocol messages.
 
 | Module | Responsibility |
 | --- | --- |
@@ -573,9 +572,9 @@ A sketch of the change:
   Unix socket), each with its own random key. `tests/watcher.rs` runs the file
   watcher against real temp directories.
 - `floret-cli`: argument and output handling, plus `tests/cli.rs`, which runs
-  the binary against temporary libraries and a test primary instance.
-- `floret-mcp`: protocol, tools, resources and the service, plus
-  `tests/stdio_e2e.rs`, which drives the binary over its stdin and stdout.
+  the binary against temporary libraries and a test primary instance, and drives
+  `floret-cli mcp` over its stdin and stdout.
+- `floret-mcp`: protocol, tools, resources and the service.
 - `floret-app`: CLI parsing, `NoteLibrary`, `WindowRegistry`, `TileLayer`,
   Markdown preview preparation and task mapping, the shortcut table (parsing
   and conflicts on every desktop OS), key-cap formatting, sidebar keyboard
@@ -590,8 +589,8 @@ bus, so the suite needs no display (the Linux tray-host tests start a private
 `dbus-daemon` and skip without one). [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) runs
 `cargo fmt --check` once, then on Windows, macOS and Linux it runs
 `cargo clippy --workspace --all-targets -- -D warnings`,
-`cargo test --workspace` and a release build of `floret`, `floret-cli` and
-`floret-mcp`, all with `--locked`. A separate Ubuntu job runs
+`cargo test --workspace` and a release build of `floret` and `floret-cli`, all
+with `--locked`. A separate Ubuntu job runs
 `cargo check --workspace --all-targets --locked` on Rust 1.100, the
 `rust-version` declared in the root `Cargo.toml`. To save CI minutes it runs
 only on pushes to `main` and on manual dispatch, not on pull requests.

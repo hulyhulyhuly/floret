@@ -24,6 +24,46 @@ pub enum NotifyMode {
     CustomKey(String),
 }
 
+impl NotifyMode {
+    /// Whom to tell about changes in the library at `data_dir`, which `--home`
+    /// or `--data-dir` may have chosen.
+    pub fn resolve(
+        home: Option<&Path>,
+        data_dir_override: Option<&Path>,
+        data_dir: &Path,
+        no_notify: bool,
+        instance_key: Option<String>,
+    ) -> Self {
+        if no_notify {
+            Self::Disabled
+        } else if let Some(key) = instance_key {
+            Self::CustomKey(key)
+        } else if (home.is_some() || data_dir_override.is_some())
+            && !matches_default_library(data_dir)
+        {
+            // Explicit `--home` or `--data-dir` pointing at a different library
+            // must not send notifications to a GUI serving the default library.
+            Self::Disabled
+        } else {
+            Self::DefaultApp
+        }
+    }
+
+    /// Sends `message` to a running Floret app without taking part in
+    /// single-instance election. Returns `Ok(false)` when notifications are
+    /// disabled or no app is listening.
+    pub fn notify(&self, message: &InstanceMessage) -> CliResult<bool> {
+        let result = match self {
+            Self::Disabled => return Ok(false),
+            Self::DefaultApp => notify_running_primary(floret_core::APP_ID, message),
+            Self::CustomKey(key) => {
+                notify_running_primary_with_key(key, message, DEFAULT_NOTIFY_TIMEOUT)
+            }
+        };
+        result.map_err(|error| platform_error(&error))
+    }
+}
+
 /// Everything a command needs once arguments are parsed.
 pub struct Context {
     pub config_path: PathBuf,
@@ -61,19 +101,8 @@ impl Context {
             }
         };
         let store = FsNoteStore::open(&data_dir)?;
-        let notify_mode = if no_notify {
-            NotifyMode::Disabled
-        } else if let Some(key) = instance_key {
-            NotifyMode::CustomKey(key)
-        } else if (home.is_some() || data_dir_override.is_some())
-            && !matches_default_library(&data_dir)
-        {
-            // Explicit `--home` or `--data-dir` pointing at a different library
-            // must not send notifications to a GUI serving the default library.
-            NotifyMode::Disabled
-        } else {
-            NotifyMode::DefaultApp
-        };
+        let notify_mode =
+            NotifyMode::resolve(home, data_dir_override, &data_dir, no_notify, instance_key);
         Ok(Self {
             config_path,
             data_dir,
@@ -83,24 +112,10 @@ impl Context {
         })
     }
 
-    /// Sends `message` to a running Floret app without taking part in
-    /// single-instance election. Returns `Ok(false)` when notifications are
-    /// disabled or no app is listening.
-    pub fn notify(&self, message: &InstanceMessage) -> CliResult<bool> {
-        let result = match &self.notify_mode {
-            NotifyMode::Disabled => return Ok(false),
-            NotifyMode::DefaultApp => notify_running_primary(floret_core::APP_ID, message),
-            NotifyMode::CustomKey(key) => {
-                notify_running_primary_with_key(key, message, DEFAULT_NOTIFY_TIMEOUT)
-            }
-        };
-        result.map_err(|error| platform_error(&error))
-    }
-
     /// Notifies a running app after a disk write has already succeeded.
     /// IPC hiccups never turn a completed write into an error.
     pub fn notify_best_effort(&self, message: &InstanceMessage) -> bool {
-        self.notify(message).unwrap_or(false)
+        self.notify_mode.notify(message).unwrap_or(false)
     }
 
     /// Lists every note and resolves `query` (full UUID or unique prefix).
@@ -226,22 +241,27 @@ mod tests {
     }
 
     #[test]
-    fn non_default_data_dir_disables_default_app_notifications() {
+    fn only_the_app_that_serves_the_library_is_notified() {
         let data = tempfile::tempdir().expect("data");
+        let resolve = |pinned: bool, no_notify, key: Option<&str>| {
+            NotifyMode::resolve(
+                None,
+                pinned.then_some(data.path()),
+                data.path(),
+                no_notify,
+                key.map(str::to_owned),
+            )
+        };
+        assert_eq!(resolve(false, false, None), NotifyMode::DefaultApp);
+        assert_eq!(resolve(true, false, None), NotifyMode::Disabled);
+        assert_eq!(
+            resolve(true, false, Some("key")),
+            NotifyMode::CustomKey("key".into())
+        );
+        assert_eq!(resolve(true, true, Some("key")), NotifyMode::Disabled);
+
         let ctx = Context::open(None, Some(data.path()), false, None).expect("open");
         assert_eq!(ctx.notify_mode, NotifyMode::Disabled);
-
-        let keyed = Context::open(
-            None,
-            Some(data.path()),
-            false,
-            Some("custom-test-key".into()),
-        )
-        .expect("open with key");
-        assert_eq!(
-            keyed.notify_mode,
-            NotifyMode::CustomKey("custom-test-key".into())
-        );
     }
 
     #[test]

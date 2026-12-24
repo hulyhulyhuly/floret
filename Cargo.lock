@@ -1988,6 +1988,8 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 
@@ -2013,13 +2015,10 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "floret-core",
- "floret-platform",
  "serde",
  "serde_json",
  "tempfile",
  "tracing",
- "tracing-subscriber",
- "uuid",
 ]
 
 [[package]]

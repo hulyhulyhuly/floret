@@ -443,7 +443,9 @@ fn cmd_note_open(query: &str, ctx: &Context) -> CliResult<Report> {
     let (id, notes) = ctx.resolve_note(query)?;
     let short_ids = ShortIds::for_notes(&notes);
     let short_id = short_ids.of(id);
-    let delivered = ctx.notify(&InstanceMessage::FocusNote(id.to_string()))?;
+    let delivered = ctx
+        .notify_mode
+        .notify(&InstanceMessage::FocusNote(id.to_string()))?;
     if !delivered {
         return Err(CliError::new(
             ErrorKind::AppNotRunning,

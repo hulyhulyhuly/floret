@@ -431,6 +431,9 @@ fn init_tracing() -> anyhow::Result<()> {
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
         .with_ansi(std::io::stderr().is_terminal())
+        // Whoever started Floret may be gone and stderr with it. Reporting
+        // the failed write, the default, would then panic in `eprintln!`.
+        .log_internal_errors(false)
         .try_init()
         .map_err(|err| anyhow::anyhow!(err))
 }

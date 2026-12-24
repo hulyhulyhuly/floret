@@ -127,9 +127,9 @@ browser engine anywhere in the stack.
 
 ### Native OS integration
 
-- **CLI and MCP server**: `floret-cli` and `floret-mcp` let scripts and AI
-  agents work on the same library (see
-  [Usage](#cli-and-mcp-server-for-scripts-and-ai-agents-floret-cli--floret-mcp)).
+- **CLI and MCP server**: `floret-cli` lets scripts and AI agents work on the
+  same library (see
+  [Usage](#cli-and-mcp-server-for-scripts-and-ai-agents-floret-cli)).
 - **System tray** menu: *Open main window*, *New note*, *Show notes*,
   *Hide notes*, *Settings* and *Quit*. Closing the main window can hide Floret
   to the tray (on by default).
@@ -319,16 +319,16 @@ Tags are part of the note's Markdown, not of the metadata sidecar:
 - **Front matter**: a top-level YAML `tags:` entry, as `[a, b]`, as a `- a`
   list or as comma-separated text.
 
-### CLI and MCP server for scripts and AI agents (`floret-cli` & `floret-mcp`)
+### CLI and MCP server for scripts and AI agents (`floret-cli`)
 
-Floret ships GUI-free companions for automation and AI agents — `floret-cli`
-(scriptable CLI + built-in `floret-cli mcp [--read-only]` stdio server) and the
-standalone `floret-mcp` Model Context Protocol binary — operating directly on
-the same Markdown library and automatically notifying a running Floret GUI
-instance over local IPC so changes appear immediately.
+Floret ships a GUI-free companion for automation and AI agents: `floret-cli`, a
+scriptable command line with a Model Context Protocol (MCP) server built in,
+`floret-cli mcp`. It operates directly on the same Markdown library and
+automatically notifies a running Floret GUI instance over local IPC so changes
+appear immediately.
 
 ```sh
-cargo build --release -p floret-cli --bin floret-cli -p floret-mcp --bin floret-mcp
+cargo build --release -p floret-cli
 
 floret-cli info --json
 floret-cli note list --pinned --json
@@ -340,9 +340,8 @@ floret-cli task list <id-or-prefix> --json
 floret-cli task toggle <id-or-prefix> 0 --if-unmodified-since <updated_at> --json
 floret-cli tile open <id-or-prefix> --layer always-on-top --json
 
-# Run as a stdio MCP server (either via `floret-cli mcp` or standalone `floret-mcp`)
+# Run as a stdio MCP server
 floret-cli mcp [--read-only]
-floret-mcp [--read-only]
 ```
 
 See **[docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md)** for Claude Desktop, Claude
@@ -458,8 +457,8 @@ floret-app  (bin: floret)       GPUI + gpui-kit UI, app state, windows, commands
 ├── floret-core                 GUI-free domain model, storage, config, i18n, Markdown helpers
 └── floret-platform             OS integration: tray, hotkeys, autostart, single instance, locale, window hints
 
-floret-mcp  (bin: floret-mcp)   GUI-free stdio MCP server for AI agents (depends on floret-core & floret-platform)
 floret-cli  (bin: floret-cli)   GUI-free CLI + `floret-cli mcp` (depends on floret-core, floret-platform & floret-mcp)
+floret-mcp                      GUI-free stdio MCP server for AI agents, as a library (depends on floret-core)
 ```
 
 `floret-core` and `floret-platform` do not depend on each other, and neither
@@ -477,10 +476,9 @@ cargo test --workspace
 ```
 
 [GitHub Actions](.github/workflows/ci.yml) runs `rustfmt`, then Clippy (with
-warnings denied), the full test suite and release builds of `floret`,
-`floret-cli`, and `floret-mcp` on
-Windows, macOS and Linux for every push and pull request to `main`. No test
-needs a display, so Linux CI runs headless without `xvfb`.
+warnings denied), the full test suite and release builds of `floret` and
+`floret-cli` on Windows, macOS and Linux for every push and pull request to
+`main`. No test needs a display, so Linux CI runs headless without `xvfb`.
 
 ## Acknowledgements
 

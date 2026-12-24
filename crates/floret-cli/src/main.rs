@@ -9,17 +9,17 @@ mod output;
 
 use std::ffi::OsString;
 use std::io::{self, IsTerminal as _, Read};
-use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser as _;
-use floret_mcp::{ChangeEvent, McpService, ServiceError, ServiceOptions};
+use floret_mcp::{ChangeEvent, McpService, ServiceOptions};
 use floret_platform::single_instance::InstanceMessage;
+use tracing_subscriber::EnvFilter;
 
 use crate::args::{Cli, Command, NoteCommand};
 use crate::commands::CommandOutput;
-use crate::context::Context;
-use crate::error::{CliError, ErrorKind};
+use crate::context::{Context, NotifyMode};
+use crate::error::{CliError, CliResult, ErrorKind};
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().collect();
@@ -32,14 +32,15 @@ fn main() -> ExitCode {
     // stdout remains strictly pure JSON-RPC 2.0 and `run_process_stdio` owns
     // the sole stdin/stdout locks.
     if let Command::Mcp { read_only } = cli.command {
-        return run_mcp(
-            cli.home,
-            cli.data_dir,
-            cli.no_notify,
-            cli.instance_key,
+        let options = ServiceOptions {
+            home: cli.home,
+            data_dir: cli.data_dir,
             read_only,
-            cli.json,
-        );
+        };
+        return match run_mcp(&options, cli.no_notify, cli.instance_key) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => report_error(&error, cli.json),
+        };
     }
 
     let stdin = io::stdin();
@@ -107,70 +108,59 @@ fn print_output(text: &str, json_mode: bool) -> ExitCode {
     }
 }
 
+/// Serves MCP on stdin and stdout until the client closes them.
 fn run_mcp(
-    home: Option<PathBuf>,
-    data_dir: Option<PathBuf>,
+    options: &ServiceOptions,
     no_notify: bool,
     instance_key: Option<String>,
-    read_only: bool,
-    json_mode: bool,
-) -> ExitCode {
-    let ctx = match Context::open(
-        home.as_deref(),
-        data_dir.as_deref(),
+) -> CliResult<()> {
+    log_to_stderr();
+    let service = McpService::open(options)?;
+    let app = NotifyMode::resolve(
+        options.home.as_deref(),
+        options.data_dir.as_deref(),
+        &service.data_dir(),
         no_notify,
         instance_key,
-    ) {
-        Ok(ctx) => ctx,
-        Err(error) => return report_error(&error, json_mode),
-    };
-
-    let options = ServiceOptions {
-        home,
-        data_dir,
-        read_only,
-    };
-    let service = match McpService::open(&options) {
-        Ok(service) => service,
-        Err(error) => return report_error(&service_error_to_cli(error), json_mode),
-    }
-    .with_notifier(move |event: &ChangeEvent| match event {
-        ChangeEvent::Reload => ctx.notify_best_effort(&InstanceMessage::Reload),
-        ChangeEvent::OpenTile(id) => {
-            ctx.notify_best_effort(&InstanceMessage::OpenTile(id.to_string()))
-        }
-        ChangeEvent::CloseTile(id) => {
-            ctx.notify_best_effort(&InstanceMessage::CloseTile(id.to_string()))
-        }
-        ChangeEvent::OpenMain(Some(id)) => ctx
-            .notify(&InstanceMessage::FocusNote(id.to_string()))
-            .unwrap_or(false),
-        ChangeEvent::OpenMain(None) => ctx.notify(&InstanceMessage::Activate).unwrap_or(false),
+    );
+    let service = service.with_notifier(move |event: &ChangeEvent| {
+        app.notify(&instance_message(event))
+            .unwrap_or_else(|error| {
+                tracing::warn!(?event, %error, "failed to notify the running Floret app");
+                false
+            })
     });
-
-    if let Err(error) = floret_mcp::run_process_stdio(&service) {
-        let cli_err = CliError::new(
+    floret_mcp::run_process_stdio(&service).map_err(|error| {
+        CliError::new(
             ErrorKind::Io,
             format!("MCP stdio transport failed: {error}"),
-        );
-        return report_error(&cli_err, json_mode);
-    }
-    ExitCode::SUCCESS
+        )
+    })
 }
 
-fn service_error_to_cli(error: ServiceError) -> CliError {
-    let kind = match error.kind {
-        floret_mcp::ErrorKind::InvalidInput | floret_mcp::ErrorKind::ReadOnly => {
-            ErrorKind::InvalidInput
-        }
-        floret_mcp::ErrorKind::NotFound => ErrorKind::NotFound,
-        floret_mcp::ErrorKind::Ambiguous => ErrorKind::Ambiguous,
-        floret_mcp::ErrorKind::Conflict => ErrorKind::Conflict,
-        floret_mcp::ErrorKind::Busy => ErrorKind::Busy,
-        floret_mcp::ErrorKind::AppNotRunning => ErrorKind::AppNotRunning,
-        floret_mcp::ErrorKind::Io => ErrorKind::Io,
-    };
-    CliError::new(kind, error.message)
+/// Only for the MCP server, which runs unattended for hours. Any other command
+/// says what went wrong in its result, and scripts parse its stderr.
+fn log_to_stderr() {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
+    tracing_subscriber::fmt()
+        .with_writer(io::stderr)
+        .with_ansi(false)
+        .with_env_filter(filter)
+        // A client may close its end of stderr and stay connected. Reporting
+        // the failed write, the default, would then panic in `eprintln!`.
+        .log_internal_errors(false)
+        .init();
+}
+
+/// What the running app is told about `event`.
+fn instance_message(event: &ChangeEvent) -> InstanceMessage {
+    match event {
+        ChangeEvent::Reload => InstanceMessage::Reload,
+        ChangeEvent::OpenTile(id) => InstanceMessage::OpenTile(id.to_string()),
+        ChangeEvent::CloseTile(id) => InstanceMessage::CloseTile(id.to_string()),
+        ChangeEvent::OpenMain(Some(id)) => InstanceMessage::FocusNote(id.to_string()),
+        ChangeEvent::OpenMain(None) => InstanceMessage::Activate,
+    }
 }
 
 fn report_error(error: &CliError, json_mode: bool) -> ExitCode {

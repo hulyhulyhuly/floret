@@ -74,6 +74,9 @@ pub enum Command {
     #[command(subcommand)]
     Tile(TileCommand),
     /// Run the Model Context Protocol (MCP) stdio server for AI agents
+    ///
+    /// Stdout carries only protocol messages. Logs go to stderr; RUST_LOG
+    /// filters them [default: warn], for example RUST_LOG=floret=debug.
     Mcp {
         /// Refuse every write and expose only read-only tools
         #[arg(long)]

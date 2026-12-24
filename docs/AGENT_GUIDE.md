@@ -2,29 +2,27 @@
 
 Floret stores every note as a plain Markdown file (`notes/<uuid>.md`) paired with a JSON metadata sidecar (`meta/<uuid>.json`). Because storage is local-first and file-based, AI agents can safely read and update the same library as the Floret desktop app through either:
 
-- **`floret-mcp` / `floret-cli mcp`**: A pure-Rust, GUI-free Model Context Protocol (MCP) server over stdio, available both as a standalone binary (`floret-mcp`) and as a built-in subcommand (`floret-cli mcp [--read-only]`). Both wire live GUI notifications over local IPC.
+- **`floret-cli mcp`**: A pure-Rust, GUI-free Model Context Protocol (MCP) server over stdio, with live GUI notifications over local IPC.
 - **`floret-cli`**: A scriptable CLI with `--json` output, deterministic exit codes, and live GUI notifications.
+
+Both are the same binary.
 
 For prompt-ready operational instructions to give your agent, see [skills/floret-notes/SKILL.md](../skills/floret-notes/SKILL.md).
 
 ---
 
-## 1. Building `floret-mcp` and `floret-cli`
+## 1. Building `floret-cli`
 
-`floret-mcp` depends on `floret-core` and `floret-platform` (for single-instance IPC); `floret-cli` additionally depends on the `floret-mcp` library for its `mcp` subcommand. Neither needs GPUI, a WebView or a display server, and neither runs an async runtime of its own (on Linux, `floret-platform` does compile a D-Bus stack with an async executor):
+`floret-cli` needs neither GPUI nor a WebView nor a display server, and runs no async runtime of its own (on Linux, `floret-platform` does compile a D-Bus stack with an async executor):
 
 ```sh
-cargo build --release -p floret-mcp --bin floret-mcp
-# Standalone MCP binary: target/release/floret-mcp (or target\release\floret-mcp.exe on Windows)
-
-cargo build --release -p floret-cli --bin floret-cli
-# Single binary with both CLI commands and `floret-cli mcp`: target/release/floret-cli(.exe)
+cargo build --release -p floret-cli
+# target/release/floret-cli (or target\release\floret-cli.exe on Windows)
 ```
 
-Command-line options (standalone `floret-mcp` or `floret-cli mcp`):
+Command-line options of the MCP server:
 
 ```text
-floret-mcp [--home <PATH>] [--data-dir <PATH>] [--read-only] [--no-notify]
 floret-cli [--home <PATH>] [--data-dir <PATH>] [--no-notify] mcp [--read-only]
 ```
 
@@ -35,30 +33,19 @@ floret-cli [--home <PATH>] [--data-dir <PATH>] [--no-notify] mcp [--read-only]
 | `--read-only` | Refuse every write and omit mutating tools from `tools/list`. |
 | `--no-notify` | Do not send live reload / tile / focus notifications to a running Floret app. |
 
-Stdout carries strictly single-line JSON-RPC 2.0 messages. All diagnostic logs go to stderr (in standalone `floret-mcp`, filter with `RUST_LOG`, default `warn`, e.g. `RUST_LOG=floret_mcp=debug`).
+Stdout carries strictly single-line JSON-RPC 2.0 messages. All diagnostic logs go to stderr; filter them with `RUST_LOG` (default `warn`, e.g. `RUST_LOG=floret=debug`). A client that pipes stderr must keep reading it or set `RUST_LOG=off`; once the pipe is full, the server stops until someone does.
+
+A server that cannot open the library says why on stderr (as JSON with `--json`) and exits with a code of [section 6](#6-shared-error-codes). Log lines may come before that error; `RUST_LOG=off` leaves only the error.
 
 ---
 
 ## 2. MCP Client Configuration
 
-You can register either the standalone **`floret-mcp`** binary or **`floret-cli`** with `args: ["mcp"]` (useful if you prefer installing a single binary for both shell scripts and MCP). Replace `/abs/path/to/floret-mcp` (or `/abs/path/to/floret-cli`) with the absolute path to your built binary (on Windows, use double backslashes or forward slashes, e.g. `C:/tools/floret-mcp.exe`).
+Register **`floret-cli`** with the argument `mcp`. Replace `/abs/path/to/floret-cli` with the absolute path to your built binary (on Windows, use double backslashes or forward slashes, e.g. `C:/tools/floret-cli.exe`).
 
 ### Claude Desktop
 
 Add to `claude_desktop_config.json` (`%APPDATA%\Claude\claude_desktop_config.json` on Windows, `~/Library/Application Support/Claude/claude_desktop_config.json` on macOS):
-
-```json
-{
-  "mcpServers": {
-    "floret": {
-      "command": "/abs/path/to/floret-mcp",
-      "args": []
-    }
-  }
-}
-```
-
-Or using `floret-cli mcp` (single binary for CLI + MCP):
 
 ```json
 {
@@ -77,11 +64,11 @@ For a read-only or isolated sandbox profile:
 {
   "mcpServers": {
     "floret": {
-      "command": "/abs/path/to/floret-mcp",
-      "args": ["--read-only", "--no-notify"],
+      "command": "/abs/path/to/floret-cli",
+      "args": ["--no-notify", "mcp", "--read-only"],
       "env": {
         "FLORET_HOME": "/abs/path/to/floret-sandbox",
-        "RUST_LOG": "floret_mcp=info"
+        "RUST_LOG": "floret=info"
       }
     }
   }
@@ -90,26 +77,26 @@ For a read-only or isolated sandbox profile:
 
 ### Claude Code
 
-Add a project-scoped `.mcp.json` (or register globally with `claude mcp add`):
+Register it for all your projects (without `--scope user`, only the current project gets it):
+
+```sh
+claude mcp add --scope user --transport stdio floret -- /abs/path/to/floret-cli mcp
+# Or without write access:
+claude mcp add --scope user --transport stdio floret -- /abs/path/to/floret-cli mcp --read-only
+```
+
+Or add a project-scoped `.mcp.json`:
 
 ```json
 {
   "mcpServers": {
     "floret": {
       "type": "stdio",
-      "command": "/abs/path/to/floret-mcp",
-      "args": []
+      "command": "/abs/path/to/floret-cli",
+      "args": ["mcp"]
     }
   }
 }
-```
-
-Or register via CLI:
-
-```sh
-claude mcp add --transport stdio floret -- /abs/path/to/floret-mcp
-# Or via the unified CLI binary (read-only example):
-claude mcp add --transport stdio floret -- /abs/path/to/floret-cli mcp --read-only
 ```
 
 ### OpenAI Codex
@@ -118,17 +105,13 @@ Add to `~/.codex/config.toml` (or project `.codex/config.toml`):
 
 ```toml
 [mcp_servers.floret]
-command = "/abs/path/to/floret-mcp"
-args = []
-
-# Or use the unified CLI binary:
-# command = "/abs/path/to/floret-cli"
-# args = ["mcp"]
+command = "/abs/path/to/floret-cli"
+args = ["mcp"]
 
 # Optional: isolate notes or enable debug logs on stderr
 # [mcp_servers.floret.env]
 # FLORET_HOME = "/abs/path/to/floret-sandbox"
-# RUST_LOG = "floret_mcp=debug"
+# RUST_LOG = "floret=debug"
 ```
 
 Or in JSON-based MCP configurations that accept `mcpServers`:
@@ -137,8 +120,8 @@ Or in JSON-based MCP configurations that accept `mcpServers`:
 {
   "mcpServers": {
     "floret": {
-      "command": "/abs/path/to/floret-mcp",
-      "args": []
+      "command": "/abs/path/to/floret-cli",
+      "args": ["mcp"]
     }
   }
 }
@@ -148,7 +131,7 @@ Or in JSON-based MCP configurations that accept `mcpServers`:
 
 ## 3. Library Isolation (`FLORET_HOME`)
 
-Both `floret-mcp` and `floret-cli` resolve directories identically to the desktop app, in descending precedence:
+`floret-cli` resolves directories identically to the desktop app, in descending precedence:
 
 1. `--data-dir <PATH>`: uses `<PATH>` directly for notes (an unreadable `config.json` only falls back to the default note color).
 2. `--home <PATH>`: roots config at `<PATH>/config/config.json` and notes at `<PATH>/data/` (unless `data_dir_override` is set inside that config).
@@ -158,7 +141,7 @@ Both `floret-mcp` and `floret-cli` resolve directories identically to the deskto
 Use `FLORET_HOME` or `--home` whenever evaluating an agent or running automated tests so experimental notes never pollute your personal library:
 
 ```sh
-FLORET_HOME="$PWD/.floret-agent" floret-mcp --no-notify
+FLORET_HOME="$PWD/.floret-agent" floret-cli --no-notify mcp
 ```
 
 Add `--no-notify` when `FLORET_HOME` is set for the agent but not for the app: notifications would still reach the GUI serving the default library (only an explicit `--home` / `--data-dir` suppresses them automatically).
@@ -177,10 +160,10 @@ Floret is designed so the desktop GUI, CLI, and MCP server can share one folder 
 - **Crash-safe atomic writes**: Every note and metadata write goes to a sibling temp file, is `fsync`ed, and is atomically renamed into place. A reader never sees a half-written file.
 - **Optimistic concurrency (`if_unmodified_since`)**: Every note exposes a full-precision RFC 3339 `updated_at` timestamp. Passing it back as `if_unmodified_since` on `update_note`, `append_note`, `delete_note`, `floret-cli note restore`, or `floret-cli task toggle` causes the operation to fail without writing (`code: "conflict"`, CLI exit code `4`) if the note's content changed since it was read. The error includes the stored `updated_at` so the agent can re-read, merge, and retry.
 - **Metadata edits preserve `updated_at`**: Filing into a category, recoloring, pinning, or toggling desktop tiles does not bump `updated_at`; only `title` and `body` edits do.
-- **Recoverable deletion**: Deleting through `floret-mcp`, `floret-cli mcp`, or `floret-cli note delete` moves the note to the OS trash/Recycle Bin by default. Permanent deletion (`floret-cli note delete --permanent`) requires a full note UUID (any standard spelling) rather than a short prefix.
+- **Recoverable deletion**: Deleting through `floret-cli mcp` or `floret-cli note delete` moves the note to the OS trash/Recycle Bin by default. Permanent deletion (`floret-cli note delete --permanent`) requires a full note UUID (any standard spelling) rather than a short prefix.
 - **Version history**: Every body change made through the CLI or MCP keeps the text it replaces (the 50 newest versions per note, at most 4 MiB). `floret-cli note history <ID>` lists them, `note history <ID> <VERSION>` prints one, and `note restore <ID> <VERSION>` brings one back while keeping the text it replaces. MCP has no history tools yet. Titles, colors and other metadata are not versioned, and deleting a note deletes its history.
-- **Read-only guard**: Starting `floret-mcp --read-only` or `floret-cli mcp --read-only` hides all mutating tools from `tools/list` and rejects any direct write call with `code: "read_only"`.
-- **Live GUI refresh (`NoteNotifier` hook)**: Both standalone `floret-mcp` and `floret-cli mcp` wire Floret's non-electing single-instance IPC notifier by default, forwarding `Reload`, `OpenTile`, `CloseTile`, and `FocusNote` events to a running Floret GUI. Pass `--no-notify` to disable IPC; explicit `--home` or `--data-dir` overrides targeting a non-default library suppress default-app notifications automatically. Library consumers of the `floret-mcp` crate still default to `NoopNotifier` and can inject any custom `NoteNotifier`.
+- **Read-only guard**: Starting `floret-cli mcp --read-only` hides all mutating tools from `tools/list` and rejects any direct write call with `code: "read_only"`.
+- **Live GUI refresh (`NoteNotifier` hook)**: `floret-cli mcp` wires Floret's non-electing single-instance IPC notifier by default, forwarding `Reload`, `OpenTile`, `CloseTile`, and `FocusNote` events to a running Floret GUI. Pass `--no-notify` to disable IPC; explicit `--home` or `--data-dir` overrides targeting a non-default library suppress default-app notifications automatically. Library consumers of the `floret-mcp` crate still default to `NoopNotifier` and can inject any custom `NoteNotifier`.
 
 ---
 
@@ -189,7 +172,7 @@ Floret is designed so the desktop GUI, CLI, and MCP server can share one folder 
 Searching (`search_notes`, `list_notes` `search`, `note search`, `note list --search`) takes a structured query, not a plain word list: words and `"quoted phrases"`, `-` negation, `#tag` / `tag:`, `color:`, `is:pinned|tile`, `has:todo|open|done`, `cat:` / `category:`. So `-v` returns every note **without** `v`; quote it (`"-v"`) to search literally. See [the skill](../skills/floret-notes/SKILL.md#search-syntax) for details. Category names are at most 64 characters.
 
 
-| Capability | `floret-mcp` / `floret-cli mcp` (MCP stdio) | `floret-cli --json` (Shell CLI) |
+| Capability | `floret-cli mcp` (MCP stdio) | `floret-cli --json` (Shell CLI) |
 | --- | :---: | :---: |
 | Transport | Persistent stdio JSON-RPC 2.0 | One-shot process invocation |
 | GUI / display required | No | No |
@@ -208,7 +191,7 @@ Searching (`search_notes`, `list_notes` `search`, `note search`, `note list --se
 | Category create / rename / delete | Auto-created on note save | Native (`category create/rename/delete`) |
 | Desktop tile open / close & layer | Yes (`open_tile`, `close_tile`) | Yes (`tile list`, `tile open`, `tile close`) |
 | Focus note in running app | Yes (`open_note`, reports `app_not_running` offline) | Yes (`note open`) |
-| Live GUI reload notifications | Built-in IPC in `floret-mcp` & `floret-cli mcp` (disable with `--no-notify`) | Built-in IPC (disable with `--no-notify`) |
+| Live GUI reload notifications | Built-in IPC (disable with `--no-notify`) | Built-in IPC (disable with `--no-notify`) |
 | Shared JSON error envelope + `retryable` | Yes (`isError: true` content) | Yes (stderr JSON + exit codes `0`–`6`) |
 
 ---

@@ -1,6 +1,6 @@
 [package]
 name = "floret-mcp"
-description = "Model Context Protocol server for a Floret library: stdio JSON-RPC, GUI-free, for AI agents."
+description = "Model Context Protocol server for a Floret library, run by `floret-cli mcp`: stdio JSON-RPC, GUI-free, for AI agents."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,29 +9,18 @@ authors.workspace = true
 repository.workspace = true
 publish.workspace = true
 
-[[bin]]
-name = "floret-mcp"
-path = "src/main.rs"
-
-# Deliberately small: no GPUI and no async runtime of its own (on Linux,
-# `floret-platform` still compiles a D-Bus stack with an async executor).
-# The stdio transport is synchronous line-delimited JSON-RPC; `floret-platform`
-# supplies non-electing single-instance IPC notifications for the standalone
-# binary, while library callers can inject any `NoteNotifier`.
+# Deliberately small: no GPUI and no async runtime. The stdio transport is
+# synchronous line-delimited JSON-RPC. How a running app learns about changes is
+# up to the caller, who passes in a `NoteNotifier`.
 [dependencies]
 floret-core.workspace = true
-floret-platform.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
 tracing.workspace = true
-# Only the binary installs a subscriber (stderr, never stdout); the library
-# just emits events, like floret-core does.
-tracing-subscriber.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-uuid.workspace = true
 
 [lints]
 workspace = true

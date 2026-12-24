@@ -3,8 +3,9 @@
 //! concurrency, tasks, categories, tiles, and live IPC delivery to a test
 //! primary instance.
 
-use std::io::Write as _;
-use std::process::{Command, Output, Stdio};
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::path::Path;
+use std::process::{Child, Command, Output, Stdio};
 use std::time::Duration;
 
 use floret_platform::single_instance::{InstanceMessage, NativeInstanceGuard};
@@ -753,6 +754,23 @@ fn mcp_subcommand_forwards_live_ipc_and_reports_app_not_running() {
     let (_guard, rx) = NativeInstanceGuard::acquire_with_key(&key).expect("acquire primary");
     let rx = rx.expect("primary receiver");
 
+    let created_out = run_cli(
+        &["--data-dir", data_str, "--instance-key", &key, "mcp"],
+        Some(&create_req),
+    );
+    let created: Value = json_stdout(&created_out);
+    let created: Value = serde_json::from_str(
+        created["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text"),
+    )
+    .expect("created json");
+    assert_eq!(created["gui_notified"], true);
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(2)).expect("reload"),
+        InstanceMessage::Reload
+    );
+
     let mut online_reqs = String::new();
     for (id, name) in [(1, "open_tile"), (2, "open_note"), (3, "close_tile")] {
         online_reqs.push_str(
@@ -797,6 +815,160 @@ fn mcp_subcommand_forwards_live_ipc_and_reports_app_not_running() {
         rx.recv_timeout(Duration::from_secs(2)).expect("close_tile"),
         InstanceMessage::CloseTile(note_id)
     );
+
+    // 3. `--no-notify` wins over a key: the app hears nothing.
+    let muted_out = run_cli(
+        &[
+            "--data-dir",
+            data_str,
+            "--instance-key",
+            &key,
+            "--no-notify",
+            "mcp",
+        ],
+        Some(&open_offline_req),
+    );
+    let muted = json_stdout(&muted_out);
+    assert_eq!(muted["result"]["isError"], true);
+    assert!(rx.try_recv().is_err());
+}
+
+/// Starts `floret-cli mcp` with a piped stderr and `RUST_LOG` set to `filter`.
+/// Settings and notes are those under `home`, never the developer's own.
+fn spawn_mcp(home: &Path, filter: Option<&str>) -> Child {
+    let mut command = Command::new(bin());
+    command
+        .args(["--home", home.to_str().expect("utf8 path")])
+        .args(["--no-notify", "mcp"])
+        .env_remove("RUST_LOG")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(filter) = filter {
+        command.env("RUST_LOG", filter);
+    }
+    command.spawn().expect("spawn floret-cli mcp")
+}
+
+/// Sends a single request, then waits for the server to end.
+fn request_and_wait(mut child: Child, request: &Value) -> Output {
+    writeln!(child.stdin.take().expect("stdin"), "{request}").expect("write request");
+    child.wait_with_output().expect("wait")
+}
+
+#[test]
+fn mcp_logs_go_to_stderr_and_never_to_stdout() {
+    let home = tempfile::tempdir().expect("home");
+    let ping = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"});
+
+    let verbose = request_and_wait(spawn_mcp(home.path(), Some("floret=debug")), &ping);
+    assert_eq!(json_stdout(&verbose)["id"], 1, "one line of JSON-RPC");
+    let log = stderr_str(&verbose);
+    assert!(log.contains("ready on stdio"), "{log:?}");
+    assert!(!log.contains('\u{1b}'), "no color codes: {log:?}");
+
+    let quiet = request_and_wait(spawn_mcp(home.path(), None), &ping);
+    assert_eq!(json_stdout(&quiet)["id"], 1);
+    assert_eq!(stderr_str(&quiet), "", "warnings and errors only");
+}
+
+#[test]
+fn mcp_answers_even_if_its_warnings_cannot_be_written() {
+    let home = tempfile::tempdir().expect("home");
+    let notes = home.path().join("data").join("notes");
+    std::fs::create_dir_all(&notes).expect("mkdir");
+    // Listing the notes warns about a file that is not one.
+    std::fs::write(notes.join("stray.txt"), "").expect("write stray file");
+    let create = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "create_note", "arguments": { "body": "# Kept" } }
+    });
+
+    let read = request_and_wait(spawn_mcp(home.path(), None), &create);
+    assert!(json_stdout(&read)["result"].get("isError").is_none());
+    let log = stderr_str(&read);
+    assert!(log.contains("stray.txt"), "warnings by default: {log:?}");
+
+    let mut child = spawn_mcp(home.path(), None);
+    drop(child.stderr.take());
+    let closed = request_and_wait(child, &create);
+    assert!(json_stdout(&closed)["result"].get("isError").is_none());
+}
+
+#[test]
+fn mcp_reports_why_it_cannot_start() {
+    let home = tempfile::tempdir().expect("home");
+    let config = home.path().join("config");
+    std::fs::create_dir_all(&config).expect("mkdir");
+    std::fs::write(config.join("config.json"), "{ broken").expect("write config");
+    let out = run_cli(
+        &[
+            "--home",
+            home.path().to_str().expect("utf8 path"),
+            "--no-notify",
+            "--json",
+            "mcp",
+        ],
+        Some(""),
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty(), "stdout is for the protocol");
+    let error: Value = serde_json::from_slice(&out.stderr).expect("json stderr");
+    assert_eq!(error["error"]["code"], "io");
+    let message = error["error"]["message"].as_str().expect("message");
+    assert!(message.contains("config.json"), "{message}");
+}
+
+#[test]
+fn mcp_follows_a_library_moved_in_its_settings() {
+    let home = tempfile::tempdir().expect("home");
+    let target = tempfile::tempdir().expect("target");
+    // No --home / --data-dir: the settings under FLORET_HOME decide. Without
+    // --no-notify this would reach the developer's own running app.
+    let mut child = Command::new(bin())
+        .args(["--no-notify", "mcp"])
+        .env("FLORET_HOME", home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn floret-cli mcp");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
+    let mut info = || -> Value {
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "get_info", "arguments": {} }
+        });
+        writeln!(stdin, "{request}").expect("write");
+        let mut line = String::new();
+        stdout.read_line(&mut line).expect("read");
+        let response: Value = serde_json::from_str(&line).expect("response");
+        let text = response["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text");
+        serde_json::from_str(text).expect("payload")
+    };
+
+    let old_dir = home.path().join("data");
+    assert_eq!(info()["data_dir"], old_dir.display().to_string());
+    let new_dir = target.path().join("library");
+    let config = home.path().join("config");
+    std::fs::create_dir_all(&config).expect("mkdir");
+    std::fs::write(
+        config.join("config.json"),
+        json!({ "data_dir_override": new_dir }).to_string(),
+    )
+    .expect("write config");
+    std::fs::write(old_dir.join(".floret-moved"), new_dir.display().to_string())
+        .expect("write marker");
+
+    assert_eq!(info()["data_dir"], new_dir.display().to_string());
+    drop(stdin);
+    assert!(child.wait().expect("wait").success());
 }
 
 #[test]
