@@ -212,7 +212,7 @@ impl Stage {
         step(&format!("Writing {stem}.exe"));
         let [major, minor, patch] = layout::numeric_version(VERSION)?;
         run(Command::new(compiler)
-            .arg("/Qp")
+            .arg("/Q")
             .arg(format!("/DAppVersion={VERSION}"))
             .arg(format!("/DNumericVersion={major}.{minor}.{patch}.0"))
             .arg(prefixed("/DStageDir=", &self.work.join("stage")))

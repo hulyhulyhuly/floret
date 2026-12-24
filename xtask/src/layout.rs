@@ -290,10 +290,7 @@ mod tests {
     #[test]
     fn packaged_repository_files_exist() {
         for item in Target::ALL.into_iter().flat_map(contents) {
-            if let Source::Repo(path) = item.source
-                // Generated, and packaged once it is there.
-                && path != THIRD_PARTY_LICENSES
-            {
+            if let Source::Repo(path) = item.source {
                 assert!(crate::workspace_root().join(path).is_file(), "{path}");
             }
         }

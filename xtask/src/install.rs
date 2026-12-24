@@ -115,10 +115,11 @@ fn quit_floret(exe: &Path) {
 /// Only for Windows and macOS; on Linux, `install.sh` takes care of this.
 fn is_running(exe: &Path) -> bool {
     if cfg!(windows) {
-        // Windows lets nobody write to a running program.
+        // Windows lets nobody open a running program for writing. (Appending is
+        // a right of its own, which it does not check.)
         const ERROR_SHARING_VIOLATION: i32 = 32;
         OpenOptions::new()
-            .append(true)
+            .write(true)
             .open(exe)
             .is_err_and(|error| error.raw_os_error() == Some(ERROR_SHARING_VIOLATION))
     } else {
@@ -465,6 +466,17 @@ mod tests {
         assert!(!delete_update_folders(dir.path()));
         assert!(!dir.path().join(".floret-update-x1").exists());
         assert!(dir.path().join("notes").exists());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_running_program_is_noticed() {
+        let this = std::env::current_exe().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let copy = dir.path().join("copy.exe");
+        std::fs::copy(&this, &copy).unwrap();
+        assert!(is_running(&this));
+        assert!(!is_running(&copy));
     }
 
     #[test]

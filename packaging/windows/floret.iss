@@ -31,7 +31,8 @@ DisableProgramGroupPage=yes
 AllowNoIcons=yes
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-MinVersion=10.0
+; Windows 10 1703, the first with icuuc.dll.
+MinVersion=10.0.15063
 WizardStyle=modern
 SetupIconFile=..\..\assets\icons\floret.ico
 UninstallDisplayIcon={app}\floret.exe
