@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use chrono::{DateTime, Utc};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use floret_core::model::{NoteColor, NoteKind};
+use floret_platform::ai_clients::AiClient;
 
 const ID_HELP: &str = "Note id: the full UUID or a unique prefix of at least 4 hex digits";
 const IF_UNMODIFIED_HELP: &str = "Fail with exit code 4, changing nothing, if the note's content \
@@ -26,7 +27,8 @@ const SEARCH_HELP: &str = "Search query; every clause must match (case-insensiti
         Works on the same notes as the Floret app, whether it runs or not; a running \
         app is told about every change and shows it at once.\n\n\
         Exit codes: 0 success, 1 I/O or internal error, 2 usage or invalid input, \
-        3 note/version/category/task not found or ambiguous id, 4 conflict (--if-unmodified-since), \
+        3 note/version/category/task not found or ambiguous id, 4 conflict (--if-unmodified-since, or \
+        `setup` would replace something that is not Floret's), \
         5 busy (data folder locked or moved; retryable), 6 Floret app is not running. \
         A library moved away from --data-dir exits 1 instead: pass the new folder.",
     propagate_version = true
@@ -82,6 +84,97 @@ pub enum Command {
         #[arg(long)]
         read_only: bool,
     },
+    /// Make floret-cli available to your terminal and your AI tools
+    ///
+    /// Uses no notes, so --home and --data-dir have no effect.
+    #[command(subcommand)]
+    Setup(SetupCommand),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SetupCommand {
+    /// Put this floret-cli on your PATH, so that a terminal finds it
+    ///
+    /// On Windows its folder is added to the Path variable of your account. On
+    /// macOS and Linux a link is made in ~/.local/bin, or in another folder that
+    /// is on your PATH.
+    Path(PathSetup),
+    /// Register the MCP server (`floret-cli mcp`) with your AI tools
+    ///
+    /// Works through the command line of each tool: Claude Code (claude), Codex
+    /// CLI (codex) and Gemini CLI (gemini).
+    #[command(subcommand)]
+    Mcp(McpSetup),
+}
+
+#[derive(Debug, Args)]
+pub struct PathSetup {
+    #[command(subcommand)]
+    pub action: PathAction,
+
+    /// Registry key to use instead of the user's environment (tests make their own)
+    #[arg(long, global = true, value_name = "KEY", hide = true)]
+    pub environment_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Subcommand)]
+pub enum PathAction {
+    /// Add it, unless it is there already
+    Add,
+    /// Take away what `add` did, and nothing else
+    Remove,
+    /// Show whether a new terminal finds this floret-cli
+    Status,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum McpSetup {
+    /// Register this floret-cli, also in place of another copy of it
+    Add(ClientArgs),
+    /// Remove the registration of this floret-cli
+    Remove(ClientArgs),
+    /// Show which tools are installed and what they run
+    Status(ClientArgs),
+    /// Print the JSON that other MCP clients take in their settings
+    Config,
+}
+
+#[derive(Debug, Args)]
+pub struct ClientArgs {
+    /// Only this tool; may be repeated [default: all that are installed]
+    #[arg(long = "client", value_name = "NAME", value_enum)]
+    clients: Vec<ClientArg>,
+}
+
+impl ClientArgs {
+    /// Each one once; empty if none was named.
+    pub fn clients(&self) -> Vec<AiClient> {
+        AiClient::ALL
+            .into_iter()
+            .filter(|client| {
+                self.clients
+                    .iter()
+                    .any(|arg| AiClient::from(*arg) == *client)
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ClientArg {
+    ClaudeCode,
+    Codex,
+    Gemini,
+}
+
+impl From<ClientArg> for AiClient {
+    fn from(client: ClientArg) -> Self {
+        match client {
+            ClientArg::ClaudeCode => Self::ClaudeCode,
+            ClientArg::Codex => Self::Codex,
+            ClientArg::Gemini => Self::Gemini,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -404,6 +497,23 @@ mod tests {
             .map(|color| NoteColor::from(*color))
             .collect();
         assert_eq!(mapped, NoteColor::ALL);
+    }
+
+    #[test]
+    fn clients_are_named_by_their_ids() {
+        for arg in ClientArg::value_variants() {
+            let value = arg.to_possible_value().expect("not skipped");
+            assert_eq!(value.get_name(), AiClient::from(*arg).id());
+        }
+        assert_eq!(ClientArg::value_variants().len(), AiClient::ALL.len());
+
+        let argv = "floret-cli setup mcp add --client gemini --client codex --client gemini";
+        let cli = Cli::try_parse_from(argv.split(' ')).expect("parses");
+        assert!(matches!(
+            cli.command,
+            Command::Setup(SetupCommand::Mcp(McpSetup::Add(args)))
+                if args.clients() == [AiClient::Codex, AiClient::Gemini]
+        ));
     }
 
     #[test]

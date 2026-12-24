@@ -12,9 +12,12 @@
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 compile_error!("floret-platform supports only Windows, macOS and Linux");
 
+pub mod ai_clients;
 pub mod app_icon;
 pub mod autostart;
+pub mod command_line;
 pub mod console;
+pub mod environment;
 pub mod hotkey;
 pub mod locale;
 pub mod single_instance;
@@ -22,6 +25,8 @@ pub mod tray;
 pub mod watcher;
 pub mod window_ext;
 
+#[cfg(target_os = "windows")]
+mod registry;
 #[cfg(target_os = "windows")]
 mod win32;
 
@@ -111,6 +116,31 @@ pub enum PlatformError {
 
     #[error("filesystem watcher error: {0}")]
     Watcher(#[from] notify::Error),
+
+    #[error("{} already exists and does not belong to Floret", path.display())]
+    Occupied { path: std::path::PathBuf },
+
+    #[error(
+        "{client} already has a server named \"floret\" that was set up differently: {command}; \
+         to replace it, remove it first with: {removal}"
+    )]
+    ForeignRegistration {
+        client: &'static str,
+        /// What the entry runs.
+        command: String,
+        /// The command line that removes it.
+        removal: String,
+    },
+
+    #[error("`{command}` failed: {output}")]
+    CommandFailed {
+        command: String,
+        /// What it printed, or its exit code if it said nothing.
+        output: String,
+    },
+
+    #[error("`{command}` did not finish within {seconds} seconds")]
+    CommandTimedOut { command: String, seconds: u64 },
 
     #[error(transparent)]
     Io(#[from] std::io::Error),

@@ -635,210 +635,18 @@ impl Autostart for NativeAutostart {
 
 #[cfg(target_os = "windows")]
 mod windows_run_key {
-    use std::ffi::OsStr;
     use std::io;
-    use std::ptr;
 
-    use windows_sys::Win32::Foundation::{
-        ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, ERROR_UNSUPPORTED_TYPE, WIN32_ERROR,
-    };
-    use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE,
-        REG_SAM_FLAGS, REG_SZ, RRF_RT_REG_BINARY, RegCloseKey, RegCreateKeyExW, RegDeleteValueW,
-        RegGetValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-    };
+    use windows_sys::Win32::System::Registry::{KEY_QUERY_VALUE, KEY_SET_VALUE};
 
     use super::{Autostart, AutostartEntry, NativeAutostart, validate_app_id, validate_entry};
     use crate::Result;
-    use crate::win32::to_wide;
+    use crate::registry::RegKey;
 
     pub(super) const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
     pub(super) const APPROVED_KEY: &str =
         r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
-
-    fn check(status: WIN32_ERROR) -> io::Result<()> {
-        if status == ERROR_SUCCESS {
-            Ok(())
-        } else {
-            // Registry functions return the error instead of setting the
-            // thread's last error; WIN32_ERROR codes fit in an i32.
-            Err(io::Error::from_raw_os_error(status as i32))
-        }
-    }
-
-    /// An open `HKEY` that is closed on drop, so no early return can leak it.
-    pub(super) struct RegKey(HKEY);
-
-    impl Drop for RegKey {
-        fn drop(&mut self) {
-            // SAFETY: `self.0` is an open key handle exclusively owned by this
-            // guard; it is closed exactly once, here.
-            unsafe { RegCloseKey(self.0) };
-        }
-    }
-
-    impl RegKey {
-        /// Opens `HKCU\<subkey>`, or `None` if it does not exist.
-        pub(super) fn open(subkey: &str, access: REG_SAM_FLAGS) -> io::Result<Option<Self>> {
-            let subkey = to_wide(subkey);
-            let mut key: HKEY = ptr::null_mut();
-            // SAFETY: `subkey` is NUL-terminated and outlives the call; `key`
-            // is a valid out-pointer.
-            let status =
-                unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, access, &mut key) };
-            match status {
-                ERROR_FILE_NOT_FOUND => Ok(None),
-                status => check(status).map(|()| Some(Self(key))),
-            }
-        }
-
-        /// Opens `HKCU\<subkey>`, creating it (and missing parents) if needed.
-        pub(super) fn create(subkey: &str, access: REG_SAM_FLAGS) -> io::Result<Self> {
-            let subkey = to_wide(subkey);
-            let mut key: HKEY = ptr::null_mut();
-            // SAFETY: `subkey` is NUL-terminated and outlives the call; null
-            // class, security attributes and disposition pointers are
-            // documented as optional; `key` is a valid out-pointer.
-            let status = unsafe {
-                RegCreateKeyExW(
-                    HKEY_CURRENT_USER,
-                    subkey.as_ptr(),
-                    0,
-                    ptr::null(),
-                    REG_OPTION_NON_VOLATILE,
-                    access,
-                    ptr::null(),
-                    &mut key,
-                    ptr::null_mut(),
-                )
-            };
-            check(status).map(|()| Self(key))
-        }
-
-        pub(super) fn has_value(&self, name: &str) -> io::Result<bool> {
-            let name = to_wide(name);
-            // SAFETY: valid key and NUL-terminated name; null type/data/size
-            // pointers are allowed and turn the call into an existence probe.
-            let status = unsafe {
-                RegQueryValueExW(
-                    self.0,
-                    name.as_ptr(),
-                    ptr::null(),
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                )
-            };
-            match status {
-                ERROR_FILE_NOT_FOUND => Ok(false),
-                status => check(status).map(|()| true),
-            }
-        }
-
-        pub(super) fn set_string(&self, name: &str, value: impl AsRef<OsStr>) -> io::Result<()> {
-            let name = to_wide(name);
-            // REG_SZ data includes the terminating NUL.
-            let data = to_wide(value);
-            let byte_len = u32::try_from(std::mem::size_of_val(data.as_slice())).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidInput, "registry value too large")
-            })?;
-            // SAFETY: valid key and NUL-terminated name; `data` is valid for
-            // `byte_len` bytes for the duration of the call.
-            let status = unsafe {
-                RegSetValueExW(
-                    self.0,
-                    name.as_ptr(),
-                    0,
-                    REG_SZ,
-                    data.as_ptr().cast(),
-                    byte_len,
-                )
-            };
-            check(status)
-        }
-
-        /// The first byte of a `REG_BINARY` value; `None` if there is no such
-        /// value, it is empty or it has another type.
-        pub(super) fn first_byte(&self, name: &str) -> io::Result<Option<u8>> {
-            let name = to_wide(name);
-            // Task Manager writes 12 bytes; leave room for a longer format.
-            let mut buffer = [0u8; 64];
-            let mut byte_len = 64u32;
-            // SAFETY: valid key and NUL-terminated name; `buffer` holds
-            // `byte_len` bytes.
-            let status = unsafe {
-                RegGetValueW(
-                    self.0,
-                    ptr::null(),
-                    name.as_ptr(),
-                    RRF_RT_REG_BINARY,
-                    ptr::null_mut(),
-                    buffer.as_mut_ptr().cast(),
-                    &mut byte_len,
-                )
-            };
-            match status {
-                ERROR_FILE_NOT_FOUND | ERROR_UNSUPPORTED_TYPE => Ok(None),
-                status => check(status).map(|()| (byte_len > 0).then(|| buffer[0])),
-            }
-        }
-
-        /// Returns whether a value was deleted (`false` if it did not exist).
-        pub(super) fn delete_value(&self, name: &str) -> io::Result<bool> {
-            let name = to_wide(name);
-            // SAFETY: valid key and NUL-terminated name.
-            let status = unsafe { RegDeleteValueW(self.0, name.as_ptr()) };
-            match status {
-                ERROR_FILE_NOT_FOUND => Ok(false),
-                status => check(status).map(|()| true),
-            }
-        }
-
-        /// Reads a `REG_SZ` value; used by tests to verify what was written.
-        #[cfg(test)]
-        pub(super) fn get_string(&self, name: &str) -> io::Result<Option<String>> {
-            use windows_sys::Win32::System::Registry::RRF_RT_REG_SZ;
-
-            let name = to_wide(name);
-            let mut byte_len = 0u32;
-            // SAFETY: probe call with a null buffer; `byte_len` receives the size.
-            let status = unsafe {
-                RegGetValueW(
-                    self.0,
-                    ptr::null(),
-                    name.as_ptr(),
-                    RRF_RT_REG_SZ,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    &mut byte_len,
-                )
-            };
-            if status == ERROR_FILE_NOT_FOUND {
-                return Ok(None);
-            }
-            check(status)?;
-            let mut buffer = vec![0u16; (byte_len as usize).div_ceil(2)];
-            // SAFETY: `buffer` holds at least `byte_len` bytes.
-            let status = unsafe {
-                RegGetValueW(
-                    self.0,
-                    ptr::null(),
-                    name.as_ptr(),
-                    RRF_RT_REG_SZ,
-                    ptr::null_mut(),
-                    buffer.as_mut_ptr().cast(),
-                    &mut byte_len,
-                )
-            };
-            check(status)?;
-            let len = buffer
-                .iter()
-                .position(|&unit| unit == 0)
-                .unwrap_or(buffer.len());
-            Ok(Some(String::from_utf16_lossy(&buffer[..len])))
-        }
-    }
 
     impl NativeAutostart {
         /// Isolated `HKCU`-relative key for tests.
@@ -904,20 +712,6 @@ mod windows_run_key {
 
         fn refresh(&self, entry: &AutostartEntry) -> Result<()> {
             self.write_run_value(entry)
-        }
-    }
-
-    /// Deletes a scratch test key and everything below it.
-    #[cfg(test)]
-    pub(super) fn delete_tree(subkey: &str) -> io::Result<()> {
-        use windows_sys::Win32::System::Registry::RegDeleteTreeW;
-
-        let subkey = to_wide(subkey);
-        // SAFETY: NUL-terminated subkey relative to the predefined HKCU handle.
-        let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, subkey.as_ptr()) };
-        match status {
-            ERROR_FILE_NOT_FOUND => Ok(()),
-            status => check(status),
         }
     }
 }
@@ -1338,28 +1132,11 @@ mod tests {
             HKEY_CURRENT_USER, KEY_QUERY_VALUE, REG_BINARY, RegSetKeyValueW,
         };
 
-        use crate::autostart::windows_run_key::{RegKey, delete_tree};
+        use crate::registry::{RegKey, ScratchKey};
         use crate::win32::to_wide;
 
-        /// Scratch `HKCU\Software\floret-test-<uuid>` key, deleted on drop
-        /// (also when the test panics), standing in for the real `Run` key.
-        struct ScratchKey(String);
-
-        impl ScratchKey {
-            fn new() -> Self {
-                Self(format!(
-                    r"Software\floret-test-{}",
-                    uuid::Uuid::now_v7().simple()
-                ))
-            }
-        }
-
-        impl Drop for ScratchKey {
-            fn drop(&mut self) {
-                if let Err(err) = delete_tree(&self.0) {
-                    tracing::warn!(%err, key = %self.0, "failed to delete scratch registry key");
-                }
-            }
+        fn stored(key: &RegKey, name: &str) -> Option<String> {
+            key.text(name).expect("read").map(|value| value.text)
         }
 
         #[test]
@@ -1429,7 +1206,7 @@ mod tests {
                 .expect("open")
                 .expect("key");
             assert_eq!(
-                key.get_string(&entry.app_id).expect("read").as_deref(),
+                stored(&key, &entry.app_id).as_deref(),
                 Some(r#""C:\moved\floret.exe""#)
             );
 
@@ -1472,14 +1249,14 @@ mod tests {
                 .expect("open")
                 .expect("key created");
             assert_eq!(
-                key.get_string(&entry.app_id).expect("read").as_deref(),
+                stored(&key, &entry.app_id).as_deref(),
                 Some(r#""C:\Program Files\Floret\floret.exe" --minimized"#)
             );
 
             autostart.set_enabled(&entry, false).expect("disable");
             autostart.set_enabled(&entry, false).expect("disable twice");
             assert!(!autostart.is_enabled(&entry).expect("query"));
-            assert_eq!(key.get_string(&entry.app_id).expect("read"), None);
+            assert_eq!(stored(&key, &entry.app_id), None);
         }
 
         #[test]

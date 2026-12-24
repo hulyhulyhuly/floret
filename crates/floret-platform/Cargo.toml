@@ -70,6 +70,8 @@ zbus = { version = "5.19.0", default-features = false, features = ["async-io"] }
 
 [target.'cfg(unix)'.dependencies]
 dirs.workspace = true
+# `setsid` and `kill` (environment.rs); already in the graph through most others.
+libc = "0.2"
 
 [dev-dependencies]
 tempfile.workspace = true
