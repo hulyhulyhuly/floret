@@ -594,6 +594,9 @@ bus, so the suite needs no display (the Linux tray-host tests start a private
 `rust-version` declared in the root `Cargo.toml`. To save CI minutes it runs
 only on pushes to `main` and on manual dispatch, not on pull requests.
 
+A commit or pull request that changes only `docs/` or Markdown files does not
+start CI. Remove that exception if the build ever embeds such a file.
+
 ### Self-hosted runners
 
 Every CI job runs on a GitHub-hosted machine by default. A repository variable
@@ -614,10 +617,14 @@ and C++ build tools and, on Linux, the packages below. Its `.env` file must set:
 - `CARGO_TARGET_DIR` to a folder outside the checkout, which is cleaned before
   every run. This is what makes later runs fast; delete it when it gets big.
 
-A job waits up to 24 hours for its runner to come online, then fails. Jobs run
-with the rights of the runner's user, so use self-hosted runners only while the
-repository is private: a public one would let anyone run code there through a
-pull request.
+A job waits up to 24 hours for its runner to come online, then fails; re-run the
+failed jobs once the runner is back. Platforms queue separately, so the others
+are checked meanwhile. On `main`, only the newest commit waiting for a platform
+is checked there; the jobs it replaces show up as cancelled.
+
+Jobs run with the rights of the runner's user, so use self-hosted runners only
+while the repository is private: a public one would let anyone run code there
+through a pull request.
 
 ### Linux build dependencies
 

@@ -1,19 +1,17 @@
 name: CI
 
+# Documentation is not checked: nothing compiles or tests a Markdown file.
 on:
   push:
     branches: [main]
+    paths-ignore: ["docs/**", "**/*.md"]
   pull_request:
     branches: [main]
+    paths-ignore: ["docs/**", "**/*.md"]
   workflow_dispatch:
 
 permissions:
   contents: read
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  # Superseded pull request runs are cancelled; every push to main is checked.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -37,10 +35,18 @@ env:
 # Each job runs on a GitHub-hosted machine unless a repository variable names a
 # self-hosted one: CI_RUNNER_LINUX, CI_RUNNER_WINDOWS and CI_RUNNER_MACOS hold
 # `runs-on` as JSON. See "Self-hosted runners" in docs/ARCHITECTURE.md.
+#
+# Every job has a concurrency group of its own, so that a platform whose runner
+# is offline holds up only itself. A new commit cancels the running jobs of its
+# pull request. On main a started job finishes, and of the jobs waiting behind it
+# only the newest is kept.
 jobs:
   fmt:
     name: rustfmt
     runs-on: ${{ fromJSON(vars.CI_RUNNER_LINUX || '"ubuntu-latest"') }}
+    concurrency:
+      group: ${{ github.workflow }}-fmt-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
@@ -57,6 +63,8 @@ jobs:
     # Not run for pull requests, to save CI minutes.
     if: github.event_name != 'pull_request'
     runs-on: ${{ fromJSON(vars.CI_RUNNER_LINUX || '"ubuntu-latest"') }}
+    concurrency:
+      group: ${{ github.workflow }}-msrv-${{ github.ref }}
     timeout-minutes: 45
     env:
       # Must match `rust-version` in Cargo.toml. rust-toolchain.toml pins
@@ -87,6 +95,9 @@ jobs:
   check-and-test:
     name: check & test (${{ matrix.os }})
     runs-on: ${{ fromJSON(matrix.runner) }}
+    concurrency:
+      group: ${{ github.workflow }}-test-${{ matrix.os }}-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     timeout-minutes: 90
     strategy:
       # Report every platform's result instead of stopping at the first failure.
