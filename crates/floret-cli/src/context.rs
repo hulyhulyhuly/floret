@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 use floret_core::config::AppConfig;
 use floret_core::model::{Note, NoteColor, NoteId, resolve_note_id};
 use floret_core::storage::{AppDirs, FsNoteStore, MAX_IMPORT_BYTES, read_bounded};
-use floret_platform::PlatformError;
 use floret_platform::single_instance::{
     DEFAULT_NOTIFY_TIMEOUT, InstanceMessage, notify_running_primary,
     notify_running_primary_with_key,
@@ -60,7 +59,7 @@ impl NotifyMode {
                 notify_running_primary_with_key(key, message, DEFAULT_NOTIFY_TIMEOUT)
             }
         };
-        result.map_err(|error| platform_error(&error))
+        Ok(result?)
     }
 }
 
@@ -189,14 +188,6 @@ fn same_path(a: &Path, b: &Path) -> bool {
         (Ok(ca), Ok(cb)) => ca == cb,
         _ => a == b,
     }
-}
-
-fn platform_error(error: &PlatformError) -> CliError {
-    let kind = match error {
-        PlatformError::InvalidArgument { .. } => ErrorKind::InvalidInput,
-        _ => ErrorKind::Io,
-    };
-    CliError::new(kind, error.to_string())
 }
 
 #[cfg(test)]

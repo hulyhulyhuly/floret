@@ -41,7 +41,35 @@ A server that cannot open the library says why on stderr (as JSON with `--json`)
 
 ## 2. MCP Client Configuration
 
-Register **`floret-cli`** with the argument `mcp`. Replace `/abs/path/to/floret-cli` with the absolute path to your built binary (on Windows, use double backslashes or forward slashes, e.g. `C:/tools/floret-cli.exe`).
+### Claude Code, Codex CLI and Gemini CLI
+
+One command registers the MCP server with all of them that are on your `PATH`:
+
+```sh
+floret-cli setup mcp add
+```
+
+It runs the `mcp add` command of each tool, never edits their files, and registers the absolute path of this `floret-cli` under the name `floret` for all your projects. Running it again changes nothing, except that it replaces an entry for another copy of `floret-cli`. An entry with options or environment variables of your own (such as `--read-only`) is never replaced: the command fails with `conflict` and says how to remove it. (Gemini CLI does not show the environment variables of an entry, so there only other options are noticed.)
+
+| Command | What it does |
+| --- | --- |
+| `floret-cli setup mcp status` | Shows which tools are installed and what their `floret` entry runs |
+| `floret-cli setup mcp remove` | Removes the entries that run this `floret-cli` |
+| `floret-cli setup mcp config` | Prints the JSON for any other client, with the right path filled in |
+
+`--client claude-code`, `--client codex` and `--client gemini` limit the first two and `add` to the tools you name. With `--json`, each tool is reported with a `status` of `registered`, `not_registered`, `registered_elsewhere` (`command` says what it runs) or `not_installed`. If a tool fails, the others are still set up, and the error lists the result of each one under `clients`.
+
+To type `floret-cli` in a terminal without its path, run `setup path add` once with the full path; `setup path status` and `setup path remove` show and undo it:
+
+```sh
+/abs/path/to/floret-cli setup path add
+```
+
+No `setup` command opens or creates a note library.
+
+### Setting it up by hand
+
+For any other client, or for options of your own, register **`floret-cli`** with the argument `mcp`. Replace `/abs/path/to/floret-cli` with the absolute path to your binary (on Windows, use double backslashes or forward slashes, e.g. `C:/tools/floret-cli.exe`).
 
 ### Claude Desktop
 
@@ -75,7 +103,7 @@ For a read-only or isolated sandbox profile:
 }
 ```
 
-### Claude Code
+### Claude Code by hand
 
 Register it for all your projects (without `--scope user`, only the current project gets it):
 
@@ -99,9 +127,13 @@ Or add a project-scoped `.mcp.json`:
 }
 ```
 
-### OpenAI Codex
+### OpenAI Codex by hand
 
-Add to `~/.codex/config.toml` (or project `.codex/config.toml`):
+```sh
+codex mcp add floret -- /abs/path/to/floret-cli mcp
+```
+
+Or add to `~/.codex/config.toml` (or project `.codex/config.toml`):
 
 ```toml
 [mcp_servers.floret]
@@ -114,18 +146,15 @@ args = ["mcp"]
 # RUST_LOG = "floret=debug"
 ```
 
-Or in JSON-based MCP configurations that accept `mcpServers`:
+### Gemini CLI by hand
 
-```json
-{
-  "mcpServers": {
-    "floret": {
-      "command": "/abs/path/to/floret-cli",
-      "args": ["mcp"]
-    }
-  }
-}
+```sh
+gemini mcp add --scope user floret /abs/path/to/floret-cli mcp
 ```
+
+### Other clients
+
+Most take the same JSON as Claude Desktop; `floret-cli setup mcp config` prints it.
 
 ---
 
@@ -205,6 +234,6 @@ Both front ends emit `{"error": {"code": "...", "message": "...", "retryable": b
 | `io` | `false` | `1` | Filesystem, JSON, or platform directory failure; with `moved_to`, the library moved away from the folder in use |
 | `usage` / `invalid_input` / `read_only` | `false` | `2` | Bad flags, invalid input, oversized body, or `--read-only` |
 | `not_found` / `ambiguous` | `false` | `3` | Missing note/category or ambiguous prefix (includes `candidates`) |
-| `conflict` | `false` | `4` | `if_unmodified_since` guard failed (includes stored `updated_at`) |
+| `conflict` | `false` | `4` | `if_unmodified_since` guard failed (includes stored `updated_at`), or `floret-cli setup` would have to replace a file or MCP entry that is not Floret's |
 | `busy` | `true` | `5` | Data folder temporarily locked or migrating (CLI: also just moved); retry with backoff |
 | `app_not_running` | `false` | `6` | Live Floret desktop instance is not running or not reachable |

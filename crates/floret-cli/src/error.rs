@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use floret_core::CoreError;
 use floret_core::model::{NoteId, NoteIdLookupError};
 use floret_mcp::ServiceError;
+use floret_platform::PlatformError;
 use serde_json::{Map, Value, json};
 
 /// What kind of failure ended the command; decides the exit code and the
@@ -19,7 +20,8 @@ pub enum ErrorKind {
     NotFound,
     /// A note id prefix that matches several notes.
     Ambiguous,
-    /// `--if-unmodified-since` failed: the note changed meanwhile.
+    /// `--if-unmodified-since` failed: the note changed meanwhile. Or `setup`
+    /// would have to replace something that is not Floret's.
     Conflict,
     /// A command that needs the running app found none.
     AppNotRunning,
@@ -123,6 +125,11 @@ impl CliError {
         self
     }
 
+    pub fn with_detail(mut self, name: &str, value: Value) -> Self {
+        self.details.insert(name.to_owned(), value);
+        self
+    }
+
     /// `{"error": {"code": ..., "message": ..., "retryable": ..., ...details}}`.
     pub fn to_json(&self) -> Value {
         let mut error = Map::new();
@@ -189,6 +196,19 @@ impl From<CoreError> for CliError {
                 .insert(MOVED_TO.into(), json!(to.display().to_string()));
         }
         failure
+    }
+}
+
+impl From<PlatformError> for CliError {
+    fn from(error: PlatformError) -> Self {
+        let kind = match &error {
+            PlatformError::InvalidArgument { .. } => ErrorKind::InvalidInput,
+            PlatformError::Occupied { .. } | PlatformError::ForeignRegistration { .. } => {
+                ErrorKind::Conflict
+            }
+            _ => ErrorKind::Io,
+        };
+        Self::new(kind, error.to_string())
     }
 }
 

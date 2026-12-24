@@ -6,6 +6,7 @@ mod commands;
 mod context;
 mod error;
 mod output;
+mod setup;
 
 use std::ffi::OsString;
 use std::io::{self, IsTerminal as _, Read};
@@ -78,13 +79,17 @@ fn run_parsed(cli: Cli, stdin: &mut impl Read, stdin_is_tty: bool) -> ExitCode {
     }
 
     let pinned_data_dir = cli.data_dir.is_some();
-    let outcome = Context::open(
-        cli.home.as_deref(),
-        cli.data_dir.as_deref(),
-        cli.no_notify,
-        cli.instance_key,
-    )
-    .and_then(|ctx| commands::run(cli.command, &ctx, stdin));
+    let outcome = match cli.command {
+        // Before a library is opened, which would create a missing one.
+        Command::Setup(command) => setup::run(command).map(CommandOutput::Report),
+        command => Context::open(
+            cli.home.as_deref(),
+            cli.data_dir.as_deref(),
+            cli.no_notify,
+            cli.instance_key,
+        )
+        .and_then(|ctx| commands::run(command, &ctx, stdin)),
+    };
 
     match outcome {
         Ok(CommandOutput::Raw(raw)) => print_output(&raw, json_mode),
