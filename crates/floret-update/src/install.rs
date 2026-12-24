@@ -24,9 +24,6 @@ const CAN_REPLACE_ITSELF: bool = option_env!("FLORET_SELF_UPDATE").is_some();
 /// `install.sh` know this name too.
 const WORK_FOLDER_PREFIX: &str = ".floret-update-";
 
-/// More than a package ever unpacks to.
-const MAX_UNPACKED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-
 /// How long the new version may take to print its version. Virus scanners read
 /// a new program before they let it start.
 const TRY_OUT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -497,28 +494,22 @@ fn program_in(layout: Layout, root: &Path) -> PathBuf {
     folder.join(program_file("floret"))
 }
 
+/// The archive is the one that was signed, so what is in it can be trusted, also
+/// not to fill the disk.
 #[cfg(windows)]
 fn unpack(archive: &Path, folder: &Path) -> Result<()> {
-    use zip::read::ExtractOptions;
-
     let file = fs::File::open(archive).map_err(UpdateError::io("open", archive))?;
     zip::ZipArchive::new(file)
-        .and_then(|mut zip| {
-            zip.extract_with_options(
-                folder,
-                ExtractOptions::default().with_size_limit(MAX_UNPACKED_BYTES),
-            )
-        })
+        .and_then(|mut zip| zip.extract(folder))
         .map_err(|error| UpdateError::io("unpack", archive)(io::Error::other(error)))
 }
 
+/// See the one for Windows.
 #[cfg(unix)]
 fn unpack(archive: &Path, folder: &Path) -> Result<()> {
-    use std::io::Read as _;
-
     let file = fs::File::open(archive).map_err(UpdateError::io("open", archive))?;
     let contents = flate2::read::GzDecoder::new(io::BufReader::new(file));
-    tar::Archive::new(contents.take(MAX_UNPACKED_BYTES))
+    tar::Archive::new(contents)
         .unpack(folder)
         .map_err(UpdateError::io("unpack", archive))
 }
@@ -643,7 +634,9 @@ mod tests {
         {
             use std::io::Write as _;
 
-            let mut zip = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+            // Like the `tar` of Windows, which makes the packages: the size of
+            // a file follows its contents.
+            let mut zip = zip::ZipWriter::new_stream(Vec::new());
             let mut files = Vec::new();
             collect_files(folder, Path::new(""), &mut files).expect("list");
             for file in files {
