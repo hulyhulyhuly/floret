@@ -313,7 +313,7 @@ implementation.
 | `autostart` | Value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` | `~/Library/LaunchAgents/<label>.plist` launchd job | `$XDG_CONFIG_HOME/autostart/<app_id>.desktop` |
 | `command_line` | The folder of `floret-cli` as an entry of the user's `Path` (`HKCU\Environment`), then `WM_SETTINGCHANGE` | A symbolic link in a folder on the `PATH` | Same as macOS |
 | `console` | `AttachConsole(ATTACH_PARENT_PROCESS)` right before CLI output, when the process has no usable stdout (a redirected stderr is kept). A GUI-subsystem release build can then still print `--help` and `--version` to the terminal that launched it. | No-op: the process inherits its terminal | No-op |
-| `environment` | `PATH` of the process plus what the registry has added since; finds and runs programs without a window | `PATH` of the login shell; finds and runs programs without a terminal | Same as macOS |
+| `environment` | `PATH` of the process, for the app also with what the registry has added since; finds and runs programs without a window | `PATH` of the login shell; finds and runs programs without a terminal | Same as macOS |
 | `hotkey` | `global-hotkey` (`RegisterHotKey`) | `global-hotkey` (Carbon hotkeys) | `global-hotkey` with X11 key grabs. Under Wayland it works only for XWayland-focused windows. |
 | `locale` | `GetUserPreferredUILanguages`, then `GetUserDefaultLocaleName`, then POSIX variables | POSIX variables if a terminal set them, else `NSLocale.preferredLanguages` | The `LANGUAGE` list, then the first set of `LC_ALL`, `LC_MESSAGES` and `LANG`; nothing if that one is `C`, `POSIX` or unset |
 | `registry` | The few registry calls behind `autostart` and `command_line`; private to the crate | Not compiled | Not compiled |
@@ -368,8 +368,12 @@ Notes on the less obvious parts:
   find neither `claude` nor `~/.local/bin`. On macOS and Linux, `environment`
   therefore runs `$SHELL` as an interactive login shell and reads the `PATH` it
   exports. It has 10 seconds, no terminal and a session of its own; without an
-  answer, the `PATH` of the process is used. On Windows, a new terminal gets what
-  the registry says, so `environment` reads that instead.
+  answer, the `PATH` of the process is used. Windows has no such problem, but the
+  app may have been running since before a tool was installed, so it also looks in
+  the folders that a new terminal would get from the registry
+  (`UserEnvironment::of_new_terminals`). `floret-cli` keeps to the `PATH` of its
+  terminal (`UserEnvironment::current`); its tests rely on that to stay away from
+  the real tools.
 - **Desktop id.** `DESKTOP_ID` (`dev.floret.Floret`) is the window `app_id`
   and the icon name on Linux. It is not `floret_core::APP_ID`, which names data
   folders, the IPC key and the autostart entry.
