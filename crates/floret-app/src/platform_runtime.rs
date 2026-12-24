@@ -18,6 +18,7 @@ use floret_platform::PlatformError;
 use floret_platform::app_icon;
 use floret_platform::autostart::{Autostart as _, AutostartEntry, NativeAutostart};
 use floret_platform::hotkey::{HotkeyAction, HotkeyActionMap, HotkeyRegistry, poll_hotkey_events};
+use floret_platform::reopen::report_every_reopen;
 use floret_platform::single_instance::{InstanceMessage, NativeInstanceGuard};
 use floret_platform::tray::{
     IconImage, TrayCommand, TrayHandle, TrayMenuEntry, TraySpec, default_floret_icon,
@@ -121,6 +122,9 @@ pub fn install(
         .as_ref()
         .map(HotkeyRegistry::action_map)
         .unwrap_or_default();
+    if let Err(error) = report_every_reopen() {
+        tracing::warn!(%error, "opening the app again only works while no tile is open");
+    }
     let data_watcher = start_data_watcher(data_dir);
     cx.set_global(PlatformRuntime {
         tray,

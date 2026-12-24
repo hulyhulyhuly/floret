@@ -131,6 +131,9 @@ fn run(open_file: Option<PathBuf>, hidden: bool, home: Option<PathBuf>) -> anyho
             let _ = opened_sender.send(path);
         }
     });
+    // A bundled app is not started twice on macOS, so opening it again arrives
+    // here and not through the single-instance channel.
+    application.on_reopen(commands::reopen);
     application.run(move |cx: &mut App| {
         let launch = Launch {
             open_file,
