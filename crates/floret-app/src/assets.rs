@@ -17,6 +17,7 @@ gpui_kit::assets::icon_assets!(
     FloretIcons,
     [
         AppWindow,
+        Blocks,
         Bold,
         BookOpenText,
         BringToFront,

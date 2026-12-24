@@ -250,7 +250,7 @@ impl QuickNoteView {
 
     fn on_copy(&mut self, _: &CopyMarkdown, _: &mut Window, cx: &mut Context<Self>) {
         let text = self.editor.read(cx).text(cx);
-        note_actions::copy_markdown(&text, cx);
+        note_actions::copy_text(&text, cx);
     }
 
     fn on_set_color(&mut self, action: &SetNoteColor, _: &mut Window, cx: &mut Context<Self>) {

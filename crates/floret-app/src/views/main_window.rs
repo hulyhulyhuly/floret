@@ -719,7 +719,7 @@ impl MainWindow {
 
     fn copy_active_markdown(&mut self, cx: &mut Context<Self>) {
         let text = self.editor.read(cx).text(cx);
-        note_actions::copy_markdown(&text, cx);
+        note_actions::copy_text(&text, cx);
     }
 
     fn toggle_tag_filter(&mut self, tag: &str, cx: &mut Context<Self>) {

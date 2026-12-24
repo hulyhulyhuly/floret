@@ -332,7 +332,9 @@ fn a_foreign_file_is_a_conflict() {
 #[test]
 fn without_any_client_adding_succeeds_and_says_so() {
     let setup = Setup::new();
-    for action in ["add", "remove", "status"] {
+    // First what changes nothing: should this ever find the tools of whoever runs
+    // the tests, it fails before it touches them.
+    for action in ["status", "add", "remove"] {
         let output = setup.run(&["mcp", action]);
         assert!(output.status.success(), "{action}");
         let printed = String::from_utf8_lossy(&output.stdout);

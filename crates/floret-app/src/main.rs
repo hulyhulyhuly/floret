@@ -14,6 +14,7 @@ mod actions;
 mod assets;
 mod cli;
 mod commands;
+mod integrations;
 mod keycaps;
 mod library;
 mod markdown_plugins;
@@ -232,6 +233,7 @@ fn start(start_as: GuiStart, inbox: platform_runtime::Inbox, cx: &mut App) -> an
     commands::install(&state, cx);
     platform_runtime::install(inbox, locale, &hotkeys, &data_dir, cx.theme().is_dark(), cx);
     platform_runtime::start_platform_event_pump(cx);
+    integrations::install(cx);
     updates::install(cx);
     updates::run_in_background(cx);
 

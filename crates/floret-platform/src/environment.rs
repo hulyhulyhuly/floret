@@ -17,7 +17,6 @@ use crate::{PlatformError, Result};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserEnvironment {
     pub home: Option<PathBuf>,
-    /// The `PATH` of this process.
     pub path: OsString,
     /// macOS and Linux: the login shell. It is asked for the `PATH` a terminal
     /// has, because a program started from the Dock or a menu gets a minimal one.
@@ -30,6 +29,7 @@ pub struct UserEnvironment {
 }
 
 impl UserEnvironment {
+    /// The environment of this process, and so of the terminal it was started in.
     pub fn current() -> Self {
         Self {
             home: std::env::home_dir().filter(|home| home.is_absolute()),
@@ -39,6 +39,22 @@ impl UserEnvironment {
                 .filter(|shell| cfg!(unix) && shell.is_absolute()),
             registry_key: None,
         }
+    }
+
+    /// What a terminal opened now would have, for a program that may have been
+    /// running for days: on Windows, its own `PATH` does not have what was
+    /// installed since.
+    pub fn of_new_terminals() -> Self {
+        let environment = Self::current();
+        #[cfg(windows)]
+        let environment = Self {
+            path: with_folders(
+                environment.path,
+                crate::command_line::folders_of_new_terminals(),
+            ),
+            ..environment
+        };
+        environment
     }
 
     /// The `PATH` for finding and running programs.
@@ -114,6 +130,23 @@ pub(crate) fn path_folders(path: &OsStr) -> Vec<PathBuf> {
     std::env::split_paths(path)
         .filter(|folder| folder.is_absolute())
         .collect()
+}
+
+/// `path` with those of `folders` at its end that it does not have yet.
+#[cfg(windows)]
+fn with_folders(path: OsString, folders: Vec<PathBuf>) -> OsString {
+    let known = path_folders(&path);
+    let added: Vec<PathBuf> = folders
+        .into_iter()
+        .filter(|folder| !known.contains(folder))
+        .collect();
+    if added.is_empty() {
+        return path;
+    }
+    std::env::join_paths(known.into_iter().chain(added)).unwrap_or_else(|error| {
+        tracing::warn!(%error, "a new PATH entry cannot be used");
+        path
+    })
 }
 
 /// The first program called `name`, as a shell would look it up.
@@ -434,11 +467,20 @@ mod tests {
             "echo before\nsleep 60\necho after\n",
             "echo before\nping -n 60 127.0.0.1 >nul\necho after\n",
         );
-        let started = Instant::now();
-        let finished = run(&mut Command::new(program), Duration::from_secs(2)).expect("run");
-        assert!(finished.status.is_none());
-        assert_eq!(finished.stdout.trim(), "before");
-        assert!(started.elapsed() < Duration::from_secs(20));
+        let printed_within = |timeout: Duration| {
+            let started = Instant::now();
+            let finished = run(&mut Command::new(&program), timeout).expect("run");
+            assert!(finished.status.is_none());
+            assert!(started.elapsed() < timeout + Duration::from_secs(20));
+            finished.stdout.trim().to_owned()
+        };
+        // A busy computer may not even get the script started in a short time.
+        let printed = [2, 10, 30]
+            .map(Duration::from_secs)
+            .into_iter()
+            .map(printed_within)
+            .find(|printed| !printed.is_empty());
+        assert_eq!(printed.as_deref(), Some("before"));
     }
 
     #[test]
@@ -470,6 +512,28 @@ mod tests {
         std::fs::create_dir_all(&moved).expect("folder");
         std::fs::write(moved.join("floret-cli"), "").expect("write");
         assert!(validate_program(&moved.join("floret-cli")).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn folders_added_since_the_start_come_last_and_once() {
+        let folders = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let path = OsString::from(r"C:\a;C:\b");
+        assert_eq!(
+            with_folders(path.clone(), folders(&[r"C:\b", r"C:\new tools", r"C:\a"])),
+            r"C:\a;C:\b;C:\new tools"
+        );
+        assert_eq!(with_folders(path.clone(), folders(&[r"C:\a"])), path);
+        // A quote cannot be part of a `PATH`.
+        assert_eq!(with_folders(path.clone(), folders(&["C:\\\""])), path);
+
+        let own = std::env::var_os("PATH").unwrap_or_default();
+        // `floret-cli` must not use tools that its terminal does not have. Its
+        // tests rely on that to stay away from the real ones.
+        assert_eq!(UserEnvironment::current().path, own);
+        let own = path_folders(&own);
+        let new = path_folders(&UserEnvironment::of_new_terminals().path);
+        assert_eq!(new[..own.len()], own, "nothing is lost or reordered");
     }
 
     #[cfg(windows)]

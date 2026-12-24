@@ -231,6 +231,32 @@ app_text_catalog! {
     AlertImportant => "Important", "重要", "重要";
     AlertWarning => "Warning", "警告", "警告";
     AlertCaution => "Caution", "注意", "注意";
+
+    // Integrations. Placeholders: `{path}`, `{folder}`, `{file}`, `{command}`, `{error}`.
+    Integrations => "Integrations", "整合", "集成";
+    CliMissing => "This copy of Floret has no command line program: {error}", "這份 Floret 沒有附帶命令列程式：{error}", "此 Floret 未附带命令行程序：{error}";
+    IntegrationChecking => "Checking…", "正在檢查…", "正在检查…";
+    CommandLine => "Command Line", "命令列", "命令行";
+    CommandLineHint => "Use your notes in a terminal and in scripts.", "在終端機和指令碼中使用您的筆記。", "在终端和脚本中使用您的笔记。";
+    CommandLineReady => "Ready: type floret-cli in a new terminal window.", "可以使用：在新的終端機視窗中輸入 floret-cli。", "可以使用：在新的终端窗口中输入 floret-cli。";
+    CommandLineOther => "Terminals start another copy, which comes first on the PATH: {path}", "終端機會啟動 PATH 中順序在前的另一份程式：{path}", "终端会启动 PATH 中顺序在前的另一份程序：{path}";
+    CommandLineFolder => "The folder {folder} is not on the PATH of your shell yet.", "資料夾 {folder} 還不在您 shell 的 PATH 中。", "文件夹 {folder} 还不在您 shell 的 PATH 中。";
+    CommandLineNowhere => "Not on the PATH, so terminals can't find it.", "還不在 PATH 中，所以終端機找不到它。", "还不在 PATH 中，所以终端找不到它。";
+    PathLineForFile => "Add this line to {file}, then open a new terminal window:", "將這一行加入 {file}，然後開啟新的終端機視窗：", "将这一行添加到 {file}，然后打开新的终端窗口：";
+    PathLineOnce => "Run this once, then open a new terminal window:", "執行一次這個命令，然後開啟新的終端機視窗：", "运行一次此命令，然后打开新的终端窗口：";
+    AddToPath => "Add", "加入", "添加";
+    RemoveFromPath => "Remove", "移除", "移除";
+    AiTools => "AI Tools (MCP)", "AI 工具（MCP）", "AI 工具（MCP）";
+    AiToolsHint => "A connected tool can search, read and change your notes. What it reads goes to the AI service it uses.", "連接後，工具可以搜尋、讀取和修改您的筆記。它讀取的內容會傳送到它所使用的 AI 服務。", "连接后，工具可以搜索、读取和修改您的笔记。它读取的内容会发送到它所使用的 AI 服务。";
+    ClientNotInstalled => "Not found on this computer.", "在這台電腦上找不到。", "在此电脑上未找到。";
+    ClientNotConnected => "Not connected.", "尚未連接。", "尚未连接。";
+    ClientConnected => "Connected. New sessions can use your notes.", "已連接。新的工作階段可以使用您的筆記。", "已连接。新的会话可以使用您的笔记。";
+    ClientElsewhere => "Connected to another program: {command}", "已連接到另一個程式：{command}", "已连接到另一个程序：{command}";
+    Connect => "Connect", "連接", "连接";
+    Disconnect => "Disconnect", "中斷連接", "断开连接";
+    OtherAiTools => "Other Tools", "其他工具", "其他工具";
+    OtherAiToolsHint => "Copies the configuration that most MCP clients take in their settings file.", "複製大多數 MCP 用戶端可以在設定檔中使用的內容。", "复制大多数 MCP 客户端可以在配置文件中使用的内容。";
+    Copy => "Copy", "複製", "复制";
 }
 
 /// The locale the UI currently shows. Falls back to English before the app

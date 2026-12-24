@@ -1,5 +1,6 @@
 //! The settings window: every [`AppConfig`] option, in pages (General,
-//! Appearance, Editor, Desktop Tiles, Shortcuts, Storage).
+//! Appearance, Editor, Desktop Tiles, Shortcuts, Storage). The Integrations page
+//! is about the computer instead, see [`crate::integrations`].
 //!
 //! The Shortcuts page edits the system-wide shortcuts and lists every in-app
 //! shortcut, read from [`crate::actions::SHORTCUTS`] like the key bindings
@@ -41,6 +42,7 @@ use gpui_kit::{
 
 use crate::actions::{SHORTCUTS, Shortcut, ShortcutGroup};
 use crate::assets::Lucide;
+use crate::integrations::Integrations;
 use crate::state::{AppEvent, AppState, FloretAppGlobal, WindowSlot};
 use crate::text::{AppText, tr, tr_app, tr_app_fmt, tr_fmt};
 use crate::theme::ui_rems;
@@ -49,6 +51,7 @@ use crate::views::font_picker::{
     FontSelect, FontSlot, font_field, load_installed_fonts, new_font_select, sync_font_select,
     update_font,
 };
+use crate::views::integrations::integrations_page;
 use crate::views::shortcuts::{ShortcutEditor, action_label};
 use crate::views::updates::updates_group;
 use crate::views::widgets::{
@@ -64,16 +67,18 @@ pub enum SettingsPage {
     Editor,
     Tiles,
     Shortcuts,
+    Integrations,
     Storage,
 }
 
 impl SettingsPage {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::General,
         Self::Appearance,
         Self::Editor,
         Self::Tiles,
         Self::Shortcuts,
+        Self::Integrations,
         Self::Storage,
     ];
 
@@ -125,6 +130,8 @@ pub struct SettingsView {
     app: Entity<AppState>,
     /// The page on display; owned here so other windows can switch it.
     settings_state: Entity<SettingsState>,
+    /// The page that was on display when it last changed.
+    shown_page: usize,
     shortcuts: Vec<(HotkeyAction, Entity<ShortcutEditor>)>,
     /// Tile opacity in percent.
     opacity: Entity<SliderState>,
@@ -174,6 +181,13 @@ impl SettingsView {
         let subscriptions = vec![
             cx.observe(&app, |_, _, cx| cx.notify()),
             cx.observe(&Updates::global(cx), |_, _, cx| cx.notify()),
+            cx.observe(&Integrations::global(cx), |_, _, cx| cx.notify()),
+            cx.observe(&settings_state, |this, state, cx| {
+                let page = state.read(cx).selected_index().page_ix;
+                if page != std::mem::replace(&mut this.shown_page, page) {
+                    page_opened(page, cx);
+                }
+            }),
             cx.subscribe_in(&app, window, Self::on_app_event),
             // Dragging previews the number; the tiles change on release.
             cx.subscribe(&opacity, |_, _, event: &SliderEvent, cx| match event {
@@ -207,10 +221,12 @@ impl SettingsView {
             .ok();
         })
         .detach();
+        page_opened(page.index(), cx);
 
         Self {
             app,
             settings_state,
+            shown_page: page.index(),
             shortcuts,
             opacity,
             ui_scale,
@@ -720,6 +736,7 @@ impl Render for SettingsView {
                 SettingsPage::Editor => self.editor_page(cx),
                 SettingsPage::Tiles => self.tiles_page(cx),
                 SettingsPage::Shortcuts => self.shortcuts_page(cx),
+                SettingsPage::Integrations => integrations_page(cx),
                 SettingsPage::Storage => self.storage_page(cx),
             })
             .collect();
@@ -745,6 +762,13 @@ impl Render for SettingsView {
                         .pages(pages),
                 ),
             )
+    }
+}
+
+/// Pages whose content is not Floret's own find out about it when it is seen.
+fn page_opened(page: usize, cx: &mut App) {
+    if page == SettingsPage::Integrations.index() {
+        Integrations::global(cx).update(cx, Integrations::look);
     }
 }
 

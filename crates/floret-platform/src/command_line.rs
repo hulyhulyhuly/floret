@@ -195,6 +195,9 @@ mod path_value {
 }
 
 #[cfg(windows)]
+pub(crate) use windows::folders_of_new_terminals;
+
+#[cfg(windows)]
 mod windows {
     use std::ffi::OsStr;
     use std::ptr;
@@ -338,10 +341,7 @@ mod windows {
             if self.environment.registry_key.is_some() {
                 return Ok(empty_path());
             }
-            match RegKey::open_machine(MACHINE_KEY)? {
-                Some(key) => read_path(&key),
-                None => Ok(empty_path()),
-            }
+            machine_path()
         }
 
         fn write_path(&self, key: &RegKey, value: &TextValue) -> Result<()> {
@@ -351,6 +351,29 @@ mod windows {
                 announce_change();
             }
             Ok(())
+        }
+    }
+
+    /// The folders on the `PATH` of a terminal that is opened now.
+    pub(crate) fn folders_of_new_terminals() -> Vec<PathBuf> {
+        let user = || match RegKey::open(USER_KEY, KEY_QUERY_VALUE)? {
+            Some(key) => read_path(&key),
+            None => Ok(empty_path()),
+        };
+        [machine_path(), user()]
+            .into_iter()
+            .filter_map(|path| {
+                path.inspect_err(|error| tracing::warn!(%error, "cannot read a PATH"))
+                    .ok()
+            })
+            .flat_map(|path| path.folders().collect::<Vec<_>>())
+            .collect()
+    }
+
+    fn machine_path() -> Result<TextValue> {
+        match RegKey::open_machine(MACHINE_KEY)? {
+            Some(key) => read_path(&key),
+            None => Ok(empty_path()),
         }
     }
 
