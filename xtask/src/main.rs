@@ -3,7 +3,7 @@
 //! Names, layouts and parsing (`args`, `layout`, `plist`) are pure and tested;
 //! `package` and `install` run cargo and the platform's own tools. They choose
 //! the platform at run time wherever they can, so that every build checks the
-//! code for all of them.
+//! code for all of them. `manifest` is for the release workflow.
 
 #![allow(
     clippy::print_stdout,
@@ -14,6 +14,7 @@
 mod args;
 mod install;
 mod layout;
+mod manifest;
 mod package;
 mod plist;
 mod process;
@@ -36,6 +37,7 @@ fn main() -> ExitCode {
         args::Command::Package(options) => package::package(&options),
         args::Command::Install(options) => install::install(&options),
         args::Command::Uninstall { dir } => install::uninstall(dir.as_deref()),
+        args::Command::Manifest { dir } => manifest::manifest(&dir),
         args::Command::Help => {
             print!("{}", args::USAGE);
             Ok(())

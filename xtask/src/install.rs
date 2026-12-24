@@ -202,7 +202,8 @@ fn uninstall_windows(dir: Option<PathBuf>) -> anyhow::Result<()> {
                 .with_context(|| format!("could not remove {}", path.display()))?;
         }
     }
-    if delete_old_copies(&dir)? {
+    let is_in_use = delete_old_copies(&dir)? | delete_update_folders(&dir);
+    if is_in_use {
         warn(&format!(
             "a program from {} is still in use; delete the folder once it is not",
             dir.display()
@@ -238,6 +239,16 @@ fn delete_old_copies(dir: &Path) -> anyhow::Result<bool> {
         }
     }
     Ok(in_use)
+}
+
+/// Deletes what updates from inside the app have left. Returns whether some of it
+/// is still in use.
+fn delete_update_folders(dir: &Path) -> bool {
+    let mut in_use = false;
+    for folder in floret_update::work_folders(dir) {
+        in_use |= std::fs::remove_dir_all(folder).is_err();
+    }
+    in_use
 }
 
 fn is_old_copy(name: &str) -> bool {
@@ -365,6 +376,9 @@ fn uninstall_macos(dir: Option<PathBuf>) -> anyhow::Result<()> {
 
     step(&format!("Removing {}", bundle.display()));
     std::fs::remove_dir_all(&bundle)?;
+    if let Some(dir) = bundle.parent() {
+        delete_update_folders(dir);
+    }
     Ok(())
 }
 
@@ -440,6 +454,17 @@ mod tests {
 
         assert!(!delete_old_copies(dir.path()).unwrap());
         assert_eq!(count(), 2);
+    }
+
+    #[test]
+    fn folders_of_updates_are_deleted_and_others_are_not() {
+        let dir = tempfile::tempdir().unwrap();
+        for folder in [".floret-update-x1/old", "notes"] {
+            std::fs::create_dir_all(dir.path().join(folder)).unwrap();
+        }
+        assert!(!delete_update_folders(dir.path()));
+        assert!(!dir.path().join(".floret-update-x1").exists());
+        assert!(dir.path().join("notes").exists());
     }
 
     #[test]

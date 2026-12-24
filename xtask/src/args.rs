@@ -25,6 +25,10 @@ Commands:
 
   uninstall [--dir <DIR>]
       Undo install; notes and settings are kept
+
+  manifest --dir <DIR>
+      Write latest.json, which tells installed copies about a release, for the
+      packages in DIR, and sign it with the key in FLORET_UPDATE_KEY
 ";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -32,6 +36,7 @@ pub enum Command {
     Package(PackageOptions),
     Install(InstallOptions),
     Uninstall { dir: Option<PathBuf> },
+    Manifest { dir: PathBuf },
     Help,
 }
 
@@ -121,6 +126,18 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> anyhow::Result<Command
                 }
             }
             Ok(Command::Uninstall { dir })
+        }
+        "manifest" => {
+            let mut dir = None;
+            while let Some((name, value)) = options.next()? {
+                match name.as_str() {
+                    "--dir" => dir = Some(options.value(&name, value)?.into()),
+                    "-h" | "--help" => return Ok(Command::Help),
+                    _ => bail!("unknown option for manifest: {name}"),
+                }
+            }
+            let dir = dir.context("manifest needs --dir, the folder with the packages")?;
+            Ok(Command::Manifest { dir })
         }
         "help" | "-h" | "--help" => Ok(Command::Help),
         command => bail!("unknown command: {command}"),
@@ -212,6 +229,13 @@ mod tests {
     }
 
     #[test]
+    fn manifest_has_to_be_told_where_the_packages_are() {
+        let expected = Command::Manifest { dir: "out".into() };
+        assert_eq!(parse_line("manifest --dir out").unwrap(), expected);
+        assert!(parse_line("manifest").is_err());
+    }
+
+    #[test]
     fn mistakes_are_errors() {
         for line in [
             "",
@@ -223,6 +247,8 @@ mod tests {
             "package --target sparc-sun-solaris",
             "install --yes=no",
             "uninstall --yes",
+            "manifest --dir=",
+            "manifest --key secret",
         ] {
             assert!(parse_line(line).is_err(), "{line:?}");
         }

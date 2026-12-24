@@ -108,8 +108,8 @@ uninstall_floret() {
     fi
 
     rm -f "$bin/floret" "$bin/floret-cli" "$desktop" "$icon"
-    # Old programs that an update moved out of the way.
-    rm -f "$bin"/floret.old-* "$bin"/floret-cli.old-*
+    # What updates from inside the app may have left.
+    rm -rf "$prefix"/.floret-update-*
     rm -rf "$doc"
     refresh_desktop
     echo "Floret is removed from $prefix. Your notes and settings are kept."

@@ -20,8 +20,8 @@ const CAN_REPLACE_ITSELF: bool = option_env!("FLORET_SELF_UPDATE").is_some();
 
 /// Start of the name of the folder an update works in. It is next to what gets
 /// replaced, because only within one volume a file is moved in one step, and a
-/// running program can be moved at all on Windows. The Windows installer knows
-/// this name too.
+/// running program can be moved at all on Windows. The Windows installer and
+/// `install.sh` know this name too.
 const WORK_FOLDER_PREFIX: &str = ".floret-update-";
 
 /// More than a package ever unpacks to.
@@ -143,12 +143,8 @@ impl Installation {
         }
     }
 
-    /// Whether this user may change the installation. The only way to find out
-    /// that holds on every system is to try.
-    pub fn check_writable(&self) -> Result<(), NotReplaceable> {
-        self.new_work_folder().map(drop)
-    }
-
+    /// Fails if this user may not change the installation. Only trying it tells
+    /// that on every system.
     fn new_work_folder(&self) -> Result<TempDir, NotReplaceable> {
         tempfile::Builder::new()
             .prefix(WORK_FOLDER_PREFIX)
@@ -233,7 +229,7 @@ impl Installation {
         if let Err(error) = windows::show_version(windows::SETUP_ENTRY, &self.root) {
             tracing::warn!(%error, "could not correct the version in the list of installed apps");
         }
-        let mut leftovers = self.work_folders();
+        let mut leftovers = work_folders(self.base());
         // The version that has just replaced itself may still be ending. What
         // is in use for longer, like a `floret-cli mcp` that an AI tool keeps
         // running, waits for another start.
@@ -252,23 +248,25 @@ impl Installation {
         }
         tracing::info!(?leftovers, "files of an earlier version are still in use");
     }
+}
 
-    fn work_folders(&self) -> Vec<PathBuf> {
-        let Ok(entries) = fs::read_dir(self.base()) else {
-            return Vec::new();
-        };
-        entries
-            .flatten()
-            .filter(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with(WORK_FOLDER_PREFIX)
-                    && entry.file_type().is_ok_and(|kind| kind.is_dir())
-            })
-            .map(|entry| entry.path())
-            .collect()
-    }
+/// The folders that updates have left in `folder`. On macOS this is the one that
+/// `Floret.app` is in, on the other systems the one Floret was installed to.
+pub fn work_folders(folder: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(WORK_FOLDER_PREFIX)
+                && entry.file_type().is_ok_and(|kind| kind.is_dir())
+        })
+        .map(|entry| entry.path())
+        .collect()
 }
 
 /// A new version that is ready to take the place of the installed one.
@@ -687,7 +685,7 @@ mod tests {
     }
 
     fn leftovers(installation: &Installation) -> usize {
-        installation.work_folders().len()
+        work_folders(installation.base()).len()
     }
 
     #[test]
@@ -726,7 +724,7 @@ mod tests {
             let installation = found().expect("found");
             assert_eq!(installation.root, at(root));
             assert_eq!(installation.program(), program);
-            assert_eq!(installation.check_writable(), Ok(()));
+            drop(installation.new_work_folder().expect("writable"));
             assert_eq!(leftovers(&installation), 0);
         }
     }
