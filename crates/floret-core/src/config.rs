@@ -9,7 +9,7 @@ use serde_json::{Map, Value};
 use crate::error::{CoreError, Result};
 use crate::i18n::{Locale, TextKey};
 use crate::model::{NoteColor, ViewMode};
-use crate::storage::AppDirs;
+use crate::storage::{AppDirs, json_keeping_unknown_fields, strip_bom, write_atomic};
 
 /// Bump when a change needs an explicit migration step on load.
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
@@ -227,9 +227,7 @@ impl AppConfig {
     }
 
     fn parse(bytes: &[u8]) -> serde_json::Result<LoadedConfig> {
-        // Some Windows editors prepend a BOM, which JSON does not allow.
-        let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
-        let mut input: Map<String, Value> = serde_json::from_slice(bytes)?;
+        let mut input: Map<String, Value> = serde_json::from_slice(strip_bom(bytes))?;
 
         if input
             .get(DATA_DIR_OVERRIDE)
@@ -260,9 +258,12 @@ impl AppConfig {
         })
     }
 
+    /// Settings in the file that only a newer version knows stay in it.
     pub fn save(&self, path: &Path) -> Result<()> {
-        let json = serde_json::to_vec_pretty(self).map_err(|e| CoreError::json(path, e))?;
-        crate::storage::write_atomic(path, &json)
+        let existing = std::fs::read(path).ok();
+        let json = json_keeping_unknown_fields(self, existing.as_deref())
+            .map_err(|e| CoreError::json(path, e))?;
+        write_atomic(path, &json)
     }
 
     /// A copy with every value forced into its supported range:
@@ -514,6 +515,29 @@ mod tests {
         };
 
         config.save(&path).expect("save");
+        assert_eq!(AppConfig::load(&path).expect("load"), config);
+    }
+
+    #[test]
+    fn settings_of_a_newer_version_stay_in_the_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"font_size": 18, "sidebar_width": 300, "hotkeys": {"new_task": "Alt+T"}}"#,
+        )
+        .expect("write");
+        let mut config = AppConfig::load(&path).expect("load");
+        config.font_size = 20;
+        config.hotkeys.new_note = None;
+        config.save(&path).expect("save");
+
+        let json: Value =
+            serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("JSON");
+        assert_eq!(json["font_size"], 20);
+        assert_eq!(json["sidebar_width"], 300);
+        assert_eq!(json["hotkeys"]["new_task"], "Alt+T");
+        assert_eq!(json["hotkeys"]["new_note"], Value::Null);
         assert_eq!(AppConfig::load(&path).expect("load"), config);
     }
 

@@ -148,6 +148,10 @@ Around that primitive, `FsNoteStore` adds:
   is not JSON at all is kept as `meta/<uuid>.json.corrupt` when the note is next
   saved. Other I/O errors propagate, so a transient failure never causes the
   next save to overwrite real metadata with defaults.
+- **Nothing unknown is deleted.** Sidecars and settings are rewritten as a
+  whole, but fields that this version does not know stay in the file, so an
+  older `floret-cli` on a synced library or a downgrade cannot delete what a
+  newer version stored.
 - **External edits are noticed.** The sidecar stores a hash of the body its
   `updated_at` belongs to. If the note file holds something else, another
   program wrote it, and the note loads with a later `updated_at` (the file's

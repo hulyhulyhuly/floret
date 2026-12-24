@@ -750,7 +750,10 @@ mod tests {
         let before = color(&app, cx);
         click(window, dot.center(), cx);
         let opened = palette(window, cx).expect("open");
-        assert!(opened.left() >= dot.right(), "{opened:?} {dot:?}");
+        // The dot as it is drawn: on Linux, where the header has fewer buttons,
+        // the palette reaches into the empty edge of the button around it.
+        let dot_edge = dot.center().x + px(DOT_DIAMETER / 2.);
+        assert!(opened.left() >= dot_edge, "{opened:?} {dot:?}");
         assert!(opened.right() <= narrow.width, "{opened:?}");
         click(window, dot.center(), cx);
         assert_eq!(palette(window, cx), None);
