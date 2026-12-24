@@ -110,8 +110,13 @@ browser engine anywhere in the stack.
 - **Images**: paste an image from the clipboard (`Ctrl/Cmd+Shift+V`) and it is
   stored as `images/<uuid>.<ext>` and linked with a relative path. *Settings →
   Storage* can move images that no note references any more to the OS trash.
+- **Version history**: changing a note keeps the text it replaces, so an
+  overwritten note can be brought back, also after an edit by a script or an AI
+  agent. Open it from a note's context menu or the command palette. The 50
+  newest versions of each note are kept (at most 4 MiB); while you type, Floret
+  keeps one every 10 minutes.
 - **Deleting is recoverable**: deleted notes go to the OS trash or Recycle
-  Bin.
+  Bin. Their version history does not; it is deleted at once.
 - **Data folder migration**: move the whole library to another folder from
   *Settings → Storage*. Every file is copied and verified byte for byte, and
   the original is left untouched.
@@ -362,7 +367,7 @@ Key properties for agents and automation:
   unique prefixes (≥ 4 hex digits; `--permanent` deletion requires a full UUID,
   and agents should persist `id` rather than `short_id`). Write commands that
   take `--if-unmodified-since` (`note update`, `note append`, `note delete`,
-  `task toggle`) refuse to apply on top of a newer content edit (exit `4`).
+  `note restore`, `task toggle`) refuse to apply on top of a newer content edit (exit `4`).
 
 ### Keyboard shortcuts
 
@@ -433,6 +438,7 @@ or disable them in *Settings → Shortcuts*:
 notes/<uuid>.md       note body (plain Markdown)
 meta/<uuid>.json      metadata sidecar (color, geometry, category, pin, ...)
 images/<uuid>.<ext>   pasted or imported images, referenced as images/<file>
+history/<uuid>.jsonl  earlier texts of a note (deleted together with it)
 categories.json       category list (so empty categories persist)
 .seeded               first-run marker for the welcome note
 ```

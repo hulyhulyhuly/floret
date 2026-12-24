@@ -45,6 +45,7 @@ pub enum PaletteCommand {
     CopyMarkdown,
     ImportMarkdown,
     ExportMarkdown,
+    VersionHistory,
     SetViewMode(ViewMode),
     ToggleSidebar,
     OpenSettings,
@@ -356,6 +357,13 @@ fn build_commands(state: &AppState) -> Vec<CommandEntry> {
             Lucide::Upload,
             TextKey::ExportMarkdown,
             Some(ShortcutId::MainExport),
+            false,
+        ));
+        commands.push(app_cmd(
+            PaletteCommand::VersionHistory,
+            Lucide::RotateCcwClock,
+            AppText::VersionHistory,
+            None,
             false,
         ));
     }

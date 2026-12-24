@@ -15,6 +15,7 @@ use floret_platform::window_ext::WindowCapabilities;
 use crate::assets::Lucide;
 use crate::state::{AppEvent, FloretAppGlobal, TileLayer};
 use crate::text::{AppText, tr, tr_app, tr_fmt};
+use crate::views::history::open_version_history;
 use crate::views::widgets::{export_file_name, markdown_open_dialog, markdown_save_dialog};
 
 /// Asks for confirmation, then moves the note to the trash.
@@ -109,7 +110,7 @@ pub fn copy_markdown(markdown: &str, cx: &mut App) {
     state.update(cx, |state, cx| state.toast(message, false, cx));
 }
 
-/// The note context menu: pin, tile, color, category, export, delete.
+/// The note context menu: pin, tile, color, category, history, export, delete.
 pub fn note_menu(
     menu: PopupMenu,
     id: NoteId,
@@ -194,6 +195,13 @@ pub fn note_menu(
             move |menu, _, cx| category_items(menu, id, &current_category, cx),
         )
         .separator()
+        .item(
+            PopupMenuItem::new(tr_app(cx, AppText::VersionHistory))
+                .icon(Icon::new(Lucide::RotateCcwClock))
+                .on_click(move |_, window, cx| {
+                    open_version_history(id, window, cx);
+                }),
+        )
         .item(
             PopupMenuItem::new(tr(cx, TextKey::ExportMarkdown))
                 .icon(Icon::new(Lucide::Upload))

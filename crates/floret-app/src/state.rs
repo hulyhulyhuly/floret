@@ -11,6 +11,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use floret_core::config::{AppConfig, ZoomStep, ui_scale_percent};
 use floret_core::i18n::Locale;
 use floret_core::model::{CategoryName, Note, NoteColor, NoteGeometry, NoteId, NoteKind, ViewMode};
@@ -23,6 +24,11 @@ use gpui_kit::{
 
 use crate::library::{CategoryFilter, NoteLibrary};
 use crate::text::{AppText, format_template};
+
+/// While the user edits a note, how often its text is kept as a version.
+/// Frequent enough to get a thought back, rare enough that the versions reach
+/// back weeks rather than minutes.
+const HISTORY_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
 /// How long to wait before writing changes the store refused once more.
 pub const SAVE_RETRY_DELAY: Duration = Duration::from_secs(5);
@@ -648,6 +654,25 @@ impl AppState {
         });
     }
 
+    /// Gives a note the text of an earlier version and reports whether that
+    /// worked. Open editors take it as an edit, so it can be undone there too.
+    /// Ask them to save first ([`Self::request_flush`]).
+    pub fn restore_version(
+        &mut self,
+        id: NoteId,
+        saved_at: DateTime<Utc>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let result = self.library.restore_version(id, saved_at);
+        let Some(changed) = self.report(result, cx) else {
+            return false;
+        };
+        if changed {
+            self.notes_changed(cx);
+        }
+        true
+    }
+
     /// Moves a note to the OS trash and closes its tile.
     pub fn delete_note(&mut self, id: NoteId, cx: &mut Context<Self>) -> bool {
         let next = self.neighbor_of(id);
@@ -793,7 +818,7 @@ impl AppState {
             cx.notify();
             return false;
         } else {
-            match FsNoteStore::open(&new_dir).and_then(NoteLibrary::load) {
+            match open_store(&new_dir).and_then(NoteLibrary::load) {
                 Ok(library) => Some(library),
                 Err(error) => {
                     self.toast_error(AppText::OpenDataFolderFailed, &error, cx);
@@ -1314,8 +1339,11 @@ fn close_windows_after_update(windows: Vec<AnyWindowHandle>, cx: &mut App) {
 
 /// Opens the store and library at the configured data folder.
 pub fn open_library(config: &AppConfig, dirs: &AppDirs) -> Result<NoteLibrary> {
-    let store = FsNoteStore::open(config.effective_data_dir(dirs))?;
-    NoteLibrary::load(store)
+    open_store(&config.effective_data_dir(dirs)).and_then(NoteLibrary::load)
+}
+
+fn open_store(data_dir: &Path) -> Result<FsNoteStore> {
+    Ok(FsNoteStore::open(data_dir)?.with_history_interval(HISTORY_INTERVAL))
 }
 
 #[cfg(test)]

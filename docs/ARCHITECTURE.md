@@ -115,6 +115,7 @@ compiled only once.
 │                         pinned, tile_open, shaded, title_override, created_at,
 │                         updated_at, body_hash, schema_version
 ├── images/<uuid>.<ext>   pasted or imported images (png, jpg, jpeg, webp, gif, svg)
+├── history/<uuid>.jsonl  earlier texts of a note, one JSON object per line
 ├── categories.json       category names, so empty categories persist
 └── .seeded               first-run marker: the welcome note was handled
 ```
@@ -175,9 +176,24 @@ Around that primitive, `FsNoteStore` adds:
 - **Conservative image clean-up.** `clean_unused_images` moves images that no
   note references to the OS trash, and never touches images written during the
   current session, because the note that references a just-pasted image may
-  not be saved yet. A note it cannot read or decode stops the whole run.
+  not be saved yet. A note it cannot read or decode stops the whole run, and
+  images that only an earlier version of a note uses are kept.
+- **Version history.** Whenever a save replaces a note's body, the store first
+  adds the old text to `history/<uuid>.jsonl`, whoever wrote it. The newest 50
+  versions are kept, up to 4 MiB per note, and the newest one always. Three
+  rules make this useful rather than complete:
+  - A store can be opened with an interval (`with_history_interval`) that thins
+    out its *own* consecutive saves, so autosave does not fill the history with
+    half-typed words. The GUI uses 10 minutes; the CLI and MCP server keep
+    every edit. A text written by anyone else is always kept, and so is the
+    text a restore replaces.
+  - Keeping a version is best effort: a history that cannot be written is
+    logged and never blocks an edit. A damaged line costs one version.
+  - Deleting a note deletes its history at once, also when the note goes to the
+    trash. Text removed for good must not live on in a hidden file.
+  Edits by other programs bypass the store, so the text *they* replace is lost.
 - **Safe migration.** `migrate_data_dir` copies `notes/`, `meta/`, `images/`,
-  `categories.json` and `.seeded`, flushes every file to disk (the source is
+  `history/`, `categories.json` and `.seeded`, flushes every file to disk (the source is
   marked as moved right afterwards) and verifies it byte for byte. It
   refuses to copy into the source or one of its subdirectories, or into a
   folder that already holds Floret data. It rolls back on failure and never
@@ -196,8 +212,8 @@ data folder at the same time. There is no server: each process opens its own
    in-process `RwLock`, then the advisory lock on `<data dir>/.floret.lock`
    (shared for reads, exclusive for writes), and releases them in reverse.
    No operation takes either lock twice, and nothing runs under them except
-   the pure `change` / `check` closure of `FsNoteStore::update_note` and
-   `FsNoteStore::delete_if`, which must not call back into the store (the
+   the pure `change` / `check` closure of `FsNoteStore::update_note`,
+   `FsNoteStore::delete_if` and `FsNoteStore::restore_version`, which must not call back into the store (the
    `RwLock` is not reentrant). There is no lock-order cycle, so no deadlock
    within or across processes.
 2. **Bounded waits.** A conflicting holder is waited for at most
@@ -392,6 +408,7 @@ matrix.
 | `TileView` | `views/tile.rs` | `Tile(NoteId)` | Desktop tile: layer toggles, opacity, task progress badge, roll-up to the header bar, inline editing on double-click, and geometry saved shortly after each move or resize. |
 | `QuickNoteView` | `views/notepad.rs` | `QuickNote` (several allowed) | Capture window. It drops its note on close if nothing was written. |
 | `SettingsView` | `views/settings.rs` | `Settings` | Pages: General, Appearance, Editor, Desktop Tiles, Shortcuts, Storage. |
+| `HistoryView` | `views/history.rs` | — | Dialog of the main window: the earlier versions of one note, read in the background, with a rendered preview and a restore button. |
 | `AboutView` | `views/about.rs` | `About` | Version, license, source link and the Floral Notepaper credit. |
 
 `WindowRegistry` reserves a slot (`begin_open`) before asking GPUI for a

@@ -3,6 +3,7 @@
 use std::io::Read;
 
 use chrono::{DateTime, Utc};
+use floret_core::CoreError;
 use floret_core::markdown::{list_tasks, toggle_task_checkbox};
 use floret_core::model::{CategoryName, Note, NoteColor, NoteId, display_order};
 use floret_core::storage::{DeleteMode, MAX_IMPORT_BYTES, NoteStore as _};
@@ -17,8 +18,8 @@ use crate::args::{
 use crate::context::{Context, NotifyMode, read_body_source, read_stdin_bounded};
 use crate::error::{CliError, CliResult, ErrorKind};
 use crate::output::{
-    NoteDetail, NoteSummary, Report, ShortIds, TaskView, layer_name, note_line, note_table,
-    note_text, notified_suffix, task_table, time_text,
+    NoteDetail, NoteSummary, Report, ShortIds, TaskView, VersionSummary, layer_name, note_line,
+    note_table, note_text, notified_suffix, task_table, time_text, version_table,
 };
 
 /// Result of running one command: either a dual JSON/text report or verbatim
@@ -91,6 +92,16 @@ fn cmd_note(cmd: NoteCommand, ctx: &Context, stdin: &mut impl Read) -> CliResult
             permanent,
             if_unmodified_since,
         } => cmd_note_delete(&id, permanent, if_unmodified_since, ctx).map(CommandOutput::Report),
+        NoteCommand::History { id, saved_at } => match saved_at {
+            None => cmd_note_history(&id, ctx),
+            Some(saved_at) => cmd_note_version(&id, saved_at, ctx),
+        }
+        .map(CommandOutput::Report),
+        NoteCommand::Restore {
+            id,
+            saved_at,
+            if_unmodified_since,
+        } => cmd_note_restore(&id, saved_at, if_unmodified_since, ctx).map(CommandOutput::Report),
         NoteCommand::Search {
             query,
             category,
@@ -276,20 +287,28 @@ fn cmd_note_update(args: &UpdateArgs, ctx: &Context, stdin: &mut impl Read) -> C
         Ok(changed)
     })?;
 
-    let gui_notified = if changed {
-        ctx.notify_best_effort(&InstanceMessage::Reload)
-    } else {
-        false
-    };
-    let detail = NoteDetail::new(&stored, &short_ids);
-    let verb = if changed { "updated" } else { "unchanged" };
+    Ok(edit_report("updated", &stored, changed, &short_ids, ctx))
+}
+
+/// Tells the app about an edit, unless it changed nothing, and describes the
+/// note as stored. `verb` says what a change did.
+fn edit_report(
+    verb: &str,
+    stored: &Note,
+    changed: bool,
+    short_ids: &ShortIds,
+    ctx: &Context,
+) -> Report {
+    let gui_notified = changed && ctx.notify_best_effort(&InstanceMessage::Reload);
+    let detail = NoteDetail::new(stored, short_ids);
+    let verb = if changed { verb } else { "unchanged" };
     let text = note_line(verb, &detail.summary, gui_notified);
     let json = json!({
         "note": detail,
         "changed": changed,
         "gui_notified": gui_notified,
     });
-    Ok(Report::new(json, text))
+    Report::new(json, text)
 }
 
 fn cmd_note_append(args: AppendArgs, ctx: &Context, stdin: &mut impl Read) -> CliResult<Report> {
@@ -323,20 +342,7 @@ fn cmd_note_append(args: AppendArgs, ctx: &Context, stdin: &mut impl Read) -> Cl
         Ok(true)
     })?;
 
-    let gui_notified = if changed {
-        ctx.notify_best_effort(&InstanceMessage::Reload)
-    } else {
-        false
-    };
-    let detail = NoteDetail::new(&stored, &short_ids);
-    let verb = if changed { "updated" } else { "unchanged" };
-    let text = note_line(verb, &detail.summary, gui_notified);
-    let json = json!({
-        "note": detail,
-        "changed": changed,
-        "gui_notified": gui_notified,
-    });
-    Ok(Report::new(json, text))
+    Ok(edit_report("updated", &stored, changed, &short_ids, ctx))
 }
 
 fn cmd_note_delete(
@@ -374,6 +380,58 @@ fn cmd_note_delete(
         "gui_notified": gui_notified,
     });
     Ok(Report::new(json, text))
+}
+
+fn cmd_note_history(query: &str, ctx: &Context) -> CliResult<Report> {
+    let (id, notes) = ctx.resolve_note(query)?;
+    let short_id = ShortIds::for_notes(&notes).of(id);
+    let versions: Vec<VersionSummary> = ctx
+        .store
+        .versions(id)?
+        .iter()
+        .map(VersionSummary::from)
+        .collect();
+    let text = version_table(&versions);
+    let json = json!({
+        "id": id.to_string(),
+        "short_id": short_id,
+        "versions": versions,
+    });
+    Ok(Report::new(json, text))
+}
+
+/// The text of one version: verbatim, or inside a JSON document with `--json`.
+fn cmd_note_version(query: &str, saved_at: DateTime<Utc>, ctx: &Context) -> CliResult<Report> {
+    let (id, notes) = ctx.resolve_note(query)?;
+    let version = ctx
+        .store
+        .versions(id)?
+        .into_iter()
+        .find(|version| version.saved_at == saved_at)
+        .ok_or(CoreError::VersionNotFound { id, saved_at })?;
+    let json = json!({
+        "id": id.to_string(),
+        "short_id": ShortIds::for_notes(&notes).of(id),
+        "saved_at": time_text(version.saved_at),
+        "body": version.body,
+    });
+    Ok(Report::new(json, version.body))
+}
+
+fn cmd_note_restore(
+    query: &str,
+    saved_at: DateTime<Utc>,
+    if_unmodified_since: Option<DateTime<Utc>>,
+    ctx: &Context,
+) -> CliResult<Report> {
+    let (id, notes) = ctx.resolve_note(query)?;
+    let (stored, changed) = ctx
+        .store
+        .restore_version::<CliError>(id, saved_at, |note| {
+            check_unmodified(note, if_unmodified_since)
+        })?;
+    let short_ids = ShortIds::for_notes(&notes);
+    Ok(edit_report("restored", &stored, changed, &short_ids, ctx))
 }
 
 fn cmd_note_open(query: &str, ctx: &Context) -> CliResult<Report> {

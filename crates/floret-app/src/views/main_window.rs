@@ -43,6 +43,7 @@ use crate::text::{AppText, tr, tr_app, tr_app_fmt, tr_fmt};
 use crate::theme::{note_palette_for, ui_rems};
 use crate::views::command_palette::{CommandPalette, CommandPaletteEvent, PaletteCommand};
 use crate::views::editor::{NoteEditorEvent, NoteEditorPane, SaveStatus};
+use crate::views::history::open_version_history;
 use crate::views::note_actions;
 use crate::views::preview::{MarkdownPreviewPane, PreviewEvent};
 use crate::views::widgets::{
@@ -658,6 +659,11 @@ impl MainWindow {
             }
             PaletteCommand::ExportMarkdown => {
                 self.on_export(&ExportMarkdown, window, cx);
+            }
+            PaletteCommand::VersionHistory => {
+                if let Some(id) = self.active_id(cx) {
+                    open_version_history(id, window, cx);
+                }
             }
             PaletteCommand::SetViewMode(mode) => {
                 self.set_mode(mode, cx);
@@ -1713,6 +1719,43 @@ mod tests {
         act_and_type(window, FocusTitle, "Title", cx);
         cx.quit();
         assert_eq!(app.title_on_disk(app.notes[0]).as_deref(), Some("Title"));
+    }
+
+    #[gpui_kit::test]
+    fn restoring_a_version_keeps_what_was_being_typed(cx: &mut TestAppContext) {
+        let app = TestApp::start(&["first"], cx);
+        let note = app.notes[0];
+        let window = app.open_main(cx);
+        app.edit_elsewhere(note, "second", cx);
+        app.edit_elsewhere(note, "third", cx);
+        let main = view::<MainWindow>(window, cx);
+        let editor = main.read_with(cx, |main, _| main.editor.clone());
+        cx.update_window(window, |_, window, cx| {
+            editor.update(cx, |editor, cx| editor.focus(window, cx));
+        })
+        .expect("the window is open");
+        cx.simulate_input(window, "typed ");
+        assert_eq!(app.body_on_disk(note), "third", "not saved yet");
+
+        let open_history = |cx: &mut TestAppContext| {
+            let history = cx
+                .update_window(window, |_, window, cx| {
+                    open_version_history(note, window, cx)
+                })
+                .expect("the window is open");
+            cx.run_until_parked();
+            history.read_with(cx, |history, _| history.texts().to_vec())
+        };
+        // The dialog takes the focus, upon which the editor saves.
+        assert_eq!(open_history(cx), ["third", "second", "first"]);
+        cx.simulate_keystrokes(window, "down down enter");
+        cx.run_until_parked();
+        assert_eq!(app.body_on_disk(note), "first");
+        editor.read_with(cx, |editor, cx| assert_eq!(editor.text(cx), "first"));
+
+        let versions = open_history(cx);
+        assert!(versions[0].contains("typed"), "{versions:?}");
+        assert_eq!(versions[1..], ["third", "second", "first"]);
     }
 
     #[gpui_kit::test]

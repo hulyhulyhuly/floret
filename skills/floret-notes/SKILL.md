@@ -126,6 +126,11 @@ floret-cli --json note delete <ID> --if-unmodified-since "<UPDATED_AT>"
 floret-cli --json note delete <FULL_UUID> --permanent   # Irreversible; full UUID required; ask user first
 floret-cli --json note open <ID>
 
+# Earlier texts of a note, newest first; <VERSION> is a listed `saved_at`
+floret-cli --json note history <ID>
+floret-cli note history <ID> <VERSION>
+floret-cli --json note restore <ID> <VERSION> --if-unmodified-since "<UPDATED_AT>"
+
 # Markdown task checkboxes (0-based document order, preserves formatting & CRLF)
 floret-cli --json task list <ID>
 floret-cli --json task toggle <ID> <INDEX> --if-unmodified-since "<UPDATED_AT>"

@@ -151,7 +151,9 @@ impl From<CoreError> for ServiceError {
                 .with_detail(MOVED_TO, json!(to.display().to_string()));
         }
         let kind = match &error {
-            CoreError::NoteNotFound(_) | CoreError::CategoryNotFound(_) => ErrorKind::NotFound,
+            CoreError::NoteNotFound(_)
+            | CoreError::VersionNotFound { .. }
+            | CoreError::CategoryNotFound(_) => ErrorKind::NotFound,
             CoreError::InvalidCategory(_)
             | CoreError::CategoryExists(_)
             | CoreError::InvalidImageExtension(_)

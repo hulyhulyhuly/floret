@@ -10,6 +10,8 @@ const ID_HELP: &str = "Note id: the full UUID or a unique prefix of at least 4 h
 const IF_UNMODIFIED_HELP: &str = "Fail with exit code 4, changing nothing, if the note's content \
      was edited after this RFC 3339 time (its `updated_at` from an earlier read)";
 
+const VERSION_HELP: &str = "Version to use: its `saved_at` time as `note history <ID>` prints it";
+
 const SEARCH_HELP: &str = "Search query; every clause must match (case-insensitive): words, \
      \"quoted phrases\", #tag or tag:x, color:gray, is:pinned, is:tile, has:todo|open|done, \
      cat:x or category:x. A leading - negates (-v excludes notes containing v); quote to search \
@@ -24,7 +26,7 @@ const SEARCH_HELP: &str = "Search query; every clause must match (case-insensiti
         Works on the same notes as the Floret app, whether it runs or not; a running \
         app is told about every change and shows it at once.\n\n\
         Exit codes: 0 success, 1 I/O or internal error, 2 usage or invalid input, \
-        3 note/category/task not found or ambiguous id, 4 conflict (--if-unmodified-since), \
+        3 note/version/category/task not found or ambiguous id, 4 conflict (--if-unmodified-since), \
         5 busy (data folder locked or moved; retryable), 6 Floret app is not running. \
         A library moved away from --data-dir exits 1 instead: pass the new folder.",
     propagate_version = true
@@ -104,6 +106,25 @@ pub enum NoteCommand {
         /// Delete for good instead of moving the file to the trash (requires full UUID)
         #[arg(long)]
         permanent: bool,
+        #[arg(long, value_name = "TIME", value_parser = parse_time, help = IF_UNMODIFIED_HELP)]
+        if_unmodified_since: Option<DateTime<Utc>>,
+    },
+    /// List a note's earlier texts, newest first, or print one of them
+    ///
+    /// Changing a note's body keeps the text it replaces. The 50 newest are
+    /// kept, at most 4 MiB per note; deleting the note deletes them too.
+    History {
+        #[arg(help = ID_HELP)]
+        id: String,
+        #[arg(value_name = "VERSION", value_parser = parse_time, help = VERSION_HELP)]
+        saved_at: Option<DateTime<Utc>>,
+    },
+    /// Bring back an earlier text of a note, keeping the one it replaces
+    Restore {
+        #[arg(help = ID_HELP)]
+        id: String,
+        #[arg(value_name = "VERSION", value_parser = parse_time, help = VERSION_HELP)]
+        saved_at: DateTime<Utc>,
         #[arg(long, value_name = "TIME", value_parser = parse_time, help = IF_UNMODIFIED_HELP)]
         if_unmodified_since: Option<DateTime<Utc>>,
     },

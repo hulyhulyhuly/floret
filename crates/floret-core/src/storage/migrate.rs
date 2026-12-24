@@ -5,20 +5,25 @@ use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use super::{
-    CATEGORIES_FILE_NAME, IMAGES_DIR_NAME, META_DIR_NAME, MOVED_MARKER_FILE_NAME, NOTES_DIR_NAME,
-    SEEDED_MARKER_FILE_NAME, is_temp_file_name, sync_dir,
+    CATEGORIES_FILE_NAME, HISTORY_DIR_NAME, IMAGES_DIR_NAME, META_DIR_NAME, MOVED_MARKER_FILE_NAME,
+    NOTES_DIR_NAME, SEEDED_MARKER_FILE_NAME, is_temp_file_name, sync_dir,
 };
 use crate::error::{CoreError, Result};
 
-const DATA_DIRS: [&str; 3] = [NOTES_DIR_NAME, META_DIR_NAME, IMAGES_DIR_NAME];
+const DATA_DIRS: [&str; 4] = [
+    NOTES_DIR_NAME,
+    META_DIR_NAME,
+    IMAGES_DIR_NAME,
+    HISTORY_DIR_NAME,
+];
 /// Top-level files that are part of the library. The lock file
 /// ([`super::LOCK_FILE_NAME`]) is deliberately absent: it holds no data, a
 /// store creates its own on first use, and a target folder that has one
 /// (a store was opened there but never used) is still empty.
 const DATA_FILES: [&str; 2] = [CATEGORIES_FILE_NAME, SEEDED_MARKER_FILE_NAME];
 
-/// Copies Floret's data (`notes/`, `meta/`, `images/`, `categories.json` and
-/// the first-run marker) from `from` to `to`, verifying every copied file
+/// Copies Floret's data (`notes/`, `meta/`, `images/`, `history/`,
+/// `categories.json` and the first-run marker) from `from` to `to`, verifying every copied file
 /// byte for byte and flushing it to disk: the caller switches to `to` and
 /// marks `from` as moved right after this returns, so by then the copy has
 /// to survive a power loss.

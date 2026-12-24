@@ -69,6 +69,7 @@ app_text_catalog! {
     DeleteFailed => "Couldn't delete: {error}", "無法刪除：{error}", "无法删除：{error}";
     ImageSaveFailed => "Couldn't save the image: {error}", "無法儲存圖片：{error}", "无法保存图片：{error}";
     UnsavedTextKept => "Couldn't save “{title}” yet. Its text is kept, and Floret keeps trying.", "暫時無法儲存「{title}」。文字已保留，Floret 會持續重試。", "暂时无法保存“{title}”。文字已保留，Floret 会持续重试。";
+    VersionRestored => "Restored the version from {time}", "已還原 {time} 的版本", "已恢复 {time} 的版本";
     ActionFailed => "Something went wrong: {error}", "發生錯誤：{error}", "出现错误：{error}";
     SettingsSaveFailed => "Couldn't save settings: {error}", "無法儲存設定：{error}", "无法保存设置：{error}";
     HotkeyUnavailable => "Shortcut {shortcut} is unavailable: {error}", "快捷鍵 {shortcut} 無法使用：{error}", "快捷键 {shortcut} 不可用：{error}";
@@ -82,6 +83,12 @@ app_text_catalog! {
     ConfigPartlyIgnoredNoBackup => "Some settings were invalid and use their defaults: {fields}. The original file could not be backed up.", "部分設定無效，已改用預設值：{fields}。無法備份原始檔案。", "部分设置无效，已改用默认值：{fields}。无法备份原始文件。";
     ConfigUnreadable => "Couldn't read settings; using defaults: {error}", "無法讀取設定，改用預設值：{error}", "无法读取设置，改用默认值：{error}";
     CleanImagesFailed => "Couldn't clean images: {error}", "無法清除圖片：{error}", "无法清理图片：{error}";
+
+    // Version history.
+    VersionHistory => "Version History", "版本紀錄", "版本历史";
+    NoEarlierVersions => "No earlier versions yet. Floret keeps one when this note's text changes.", "還沒有先前的版本。這則筆記的文字變更時，Floret 會自動保留。", "还没有先前的版本。这条笔记的文字更改时，Floret 会自动保留。";
+    VersionsUnreadable => "Couldn't read the earlier versions: {error}", "無法讀取先前的版本：{error}", "无法读取先前的版本：{error}";
+    RestoreVersion => "Restore This Version", "還原此版本", "恢复此版本";
 
     // Tiles and quick notes.
     PinToDesktop => "Pin to Desktop", "釘選到桌面", "固定到桌面";

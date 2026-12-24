@@ -50,6 +50,7 @@ gpui_kit::assets::icon_assets!(
         PinOff,
         Quote,
         RotateCcw,
+        RotateCcwClock,
         Save,
         Scale,
         SendToBack,

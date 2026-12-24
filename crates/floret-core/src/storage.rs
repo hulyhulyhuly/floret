@@ -8,6 +8,7 @@
 //! notes/<uuid>.md     Markdown body only, readable by any editor
 //! meta/<uuid>.json    metadata sidecar (color, geometry, category, …)
 //! images/<uuid>.<ext> pasted or imported images
+//! history/<uuid>.jsonl earlier versions of the note's text
 //! categories.json     category names, so empty categories persist
 //! .seeded             marker: the first-run welcome note was handled
 //! .floret.lock        cross-process advisory lock; never holds data
@@ -20,6 +21,7 @@
 //! move (e.g. `floret-cli`) can never write into the abandoned copy.
 
 mod fs_store;
+mod history;
 mod migrate;
 
 use std::collections::BTreeMap;
@@ -34,6 +36,7 @@ use crate::model::{Note, NoteId};
 pub use fs_store::{
     FsNoteStore, NoteListing, UnreadableNote, WriterHold, is_safe_image_file_name, read_bounded,
 };
+pub use history::NoteVersion;
 pub use migrate::migrate_data_dir;
 
 /// Directory of note bodies, relative to the data directory.
@@ -43,6 +46,8 @@ pub const META_DIR_NAME: &str = "meta";
 /// Directory of note images, relative to the data directory. Notes refer to
 /// images as `images/<file>`, relative to the data directory.
 pub const IMAGES_DIR_NAME: &str = "images";
+/// Directory of earlier note versions, relative to the data directory.
+pub const HISTORY_DIR_NAME: &str = "history";
 /// Category list, relative to the data directory.
 pub const CATEGORIES_FILE_NAME: &str = "categories.json";
 /// First-run marker, relative to the data directory.

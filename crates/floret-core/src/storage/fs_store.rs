@@ -1,7 +1,7 @@
 //! Local-first filesystem note store.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{File, TryLockError};
 use std::io::{ErrorKind, Read as _};
@@ -9,17 +9,17 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-    CATEGORIES_FILE_NAME, DeleteMode, IMAGE_EXTENSIONS, IMAGES_DIR_NAME, LOCK_FILE_NAME,
-    MAX_IMAGE_BYTES, MAX_IMPORT_BYTES, META_DIR_NAME, MOVED_MARKER_FILE_NAME, NOTES_DIR_NAME,
-    NoteStore, SEEDED_MARKER_FILE_NAME, is_temp_file_name, read_lock, remove_file, write_atomic,
-    write_lock,
+    CATEGORIES_FILE_NAME, DeleteMode, HISTORY_DIR_NAME, IMAGE_EXTENSIONS, IMAGES_DIR_NAME,
+    LOCK_FILE_NAME, MAX_IMAGE_BYTES, MAX_IMPORT_BYTES, META_DIR_NAME, MOVED_MARKER_FILE_NAME,
+    NOTES_DIR_NAME, NoteStore, NoteVersion, SEEDED_MARKER_FILE_NAME, history, is_temp_file_name,
+    read_lock, remove_file, write_atomic, write_lock,
 };
 use crate::error::{CoreError, Result};
 use crate::i18n::{Locale, TextKey};
@@ -215,6 +215,20 @@ pub struct FsNoteStore {
     /// `lock` is held (read side), so the image clean-up, which holds the
     /// write side, sees every image that exists on disk in this set.
     session_images: Mutex<HashSet<String>>,
+    /// See [`Self::with_history_interval`].
+    history_interval: Duration,
+    /// The text this instance last wrote to each note, to recognize its own
+    /// consecutive saves. Updated only while `lock` is held for writing.
+    own_edits: Mutex<HashMap<NoteId, OwnEdit>>,
+}
+
+/// One note's run of consecutive saves by one store.
+#[derive(Debug)]
+struct OwnEdit {
+    /// [`body_hash`] of the text last written.
+    body_hash: String,
+    /// When a replaced text was last kept as a version.
+    kept_at: Instant,
 }
 
 impl FsNoteStore {
@@ -227,6 +241,8 @@ impl FsNoteStore {
             root,
             lock: RwLock::new(()),
             session_images: Mutex::default(),
+            history_interval: Duration::ZERO,
+            own_edits: Mutex::default(),
         };
         let dirs = [
             store.root.clone(),
@@ -243,6 +259,17 @@ impl FsNoteStore {
         Ok(store)
     }
 
+    /// Keeps at most one version per `interval` out of a run of saves by this
+    /// store: an editor that saves while the user types would otherwise fill
+    /// the history with half-typed words. Text written by anyone else (another
+    /// process, an earlier run) is always kept when it is replaced. By default
+    /// every edit keeps the text it replaces.
+    #[must_use]
+    pub fn with_history_interval(mut self, interval: Duration) -> Self {
+        self.history_interval = interval;
+        self
+    }
+
     pub fn data_dir(&self) -> &Path {
         &self.root
     }
@@ -257,6 +284,15 @@ impl FsNoteStore {
 
     pub fn images_dir(&self) -> PathBuf {
         self.root.join(IMAGES_DIR_NAME)
+    }
+
+    /// Earlier versions of notes; created when the first one is kept.
+    pub fn history_dir(&self) -> PathBuf {
+        self.root.join(HISTORY_DIR_NAME)
+    }
+
+    fn history_path(&self, id: NoteId) -> PathBuf {
+        self.history_dir().join(format!("{id}.jsonl"))
     }
 
     /// Path of a note's Markdown file (it may not exist).
@@ -410,6 +446,58 @@ impl FsNoteStore {
         check(&stored)?;
         self.delete_unlocked(id, mode)?;
         Ok(())
+    }
+
+    // ----- History -----------------------------------------------------
+
+    /// The texts note `id` had before, newest first. The current text is not
+    /// among them. Edits made by other programs leave no version of the text
+    /// they replaced, since Floret only sees the result.
+    pub fn versions(&self, id: NoteId) -> Result<Vec<NoteVersion>> {
+        let _guard = self.read_guard()?;
+        self.ensure_note_exists_unlocked(id)?;
+        let mut versions = history::read(&self.history_path(id))?;
+        versions.reverse();
+        Ok(versions)
+    }
+
+    /// Gives note `id` the text of its version from `saved_at`. Returns the
+    /// note as stored and whether that changed it. The text this replaces is
+    /// always kept, so restoring can be taken back the same way.
+    ///
+    /// `check` runs on the stored note first; if it returns an error, the
+    /// note is left untouched. Like that of [`Self::delete_if`], it must not
+    /// call back into this store.
+    pub fn restore_version<E: From<CoreError>>(
+        &self,
+        id: NoteId,
+        saved_at: DateTime<Utc>,
+        check: impl FnOnce(&Note) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(Note, bool), E> {
+        let _guard = self.write_guard()?;
+        let mut note = self.load_unlocked(id)?;
+        check(&note)?;
+        let version = history::read(&self.history_path(id))?
+            .into_iter()
+            .find(|version| version.saved_at == saved_at)
+            .ok_or(CoreError::VersionNotFound { id, saved_at })?;
+        if note.body == version.body {
+            return Ok((note, false));
+        }
+        lock_mutex(&self.own_edits).remove(&id);
+        note.set_body(version.body);
+        let category = normalize_category(&note.category)?;
+        self.write_note_unlocked(&note, category.as_ref())?;
+        Ok((self.load_unlocked(id)?, true))
+    }
+
+    fn ensure_note_exists_unlocked(&self, id: NoteId) -> Result<()> {
+        let path = self.note_path(id);
+        match path.try_exists() {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(CoreError::NoteNotFound(id)),
+            Err(e) => Err(CoreError::io(&path, e)),
+        }
     }
 
     // ----- Categories --------------------------------------------------
@@ -601,8 +689,9 @@ impl FsNoteStore {
         self.clean_unused_images_with(DeleteMode::Trash)
     }
 
-    /// Removes image files in the images directory that no Markdown file in
-    /// the notes directory references, and returns how many were removed.
+    /// Removes image files in the images directory that neither a Markdown
+    /// file in the notes directory nor an earlier version of a note
+    /// references, and returns how many were removed.
     ///
     /// The clean-up errs on the side of keeping files: references match
     /// case-insensitively and with or without percent-encoding, links and
@@ -767,7 +856,7 @@ impl FsNoteStore {
         // Body first: if the process dies before the sidecar is written the
         // note still loads (with synthesized metadata) instead of leaving an
         // orphaned sidecar and a lost body.
-        write_if_changed(&self.note_path(note.id), note.body.as_bytes())?;
+        self.write_body_unlocked(note.id, &note.body)?;
         let meta = NoteMeta::from_note(note, category.map_or("", CategoryName::as_str));
         self.write_meta_unlocked(note.id, &meta)?;
         if let Some(category) = category {
@@ -778,6 +867,53 @@ impl FsNoteStore {
             }
         }
         Ok(())
+    }
+
+    /// Writes the body unless the file already has exactly this text (which
+    /// avoids churn for sync tools when only metadata changed), keeping the
+    /// text it replaces as a version.
+    fn write_body_unlocked(&self, id: NoteId, body: &str) -> Result<()> {
+        let path = self.note_path(id);
+        let previous = std::fs::read(&path).ok();
+        if previous.as_deref() == Some(body.as_bytes()) {
+            return Ok(());
+        }
+        // A new note replaces nothing, and an undecodable file is never
+        // overwritten: loading it before the edit fails.
+        if let Some(previous) = previous.and_then(|bytes| decode_body(&path, bytes).ok()) {
+            self.keep_version_unlocked(id, &previous, body);
+        }
+        write_atomic(&path, body.as_bytes())
+    }
+
+    /// Keeps `previous`, which `next` is about to replace, unless it is blank
+    /// or just a step in a run of this store's own saves. Best effort: a note
+    /// must not become uneditable because its history cannot be written.
+    fn keep_version_unlocked(&self, id: NoteId, previous: &str, next: &str) {
+        let mut own_edits = lock_mutex(&self.own_edits);
+        let run = own_edits
+            .remove(&id)
+            .filter(|edit| edit.body_hash == body_hash(previous));
+        let kept_at = match run {
+            Some(edit) if edit.kept_at.elapsed() < self.history_interval => edit.kept_at,
+            _ => {
+                if !previous.trim().is_empty() {
+                    let saved_at = FileTimes::of(&self.note_path(id)).modified;
+                    let path = self.history_path(id);
+                    if let Err(error) = history::append(&path, previous, saved_at) {
+                        tracing::warn!(%id, %error, "could not keep the previous version of a note");
+                    }
+                }
+                Instant::now()
+            }
+        };
+        own_edits.insert(
+            id,
+            OwnEdit {
+                body_hash: body_hash(next),
+                kept_at,
+            },
+        );
     }
 
     fn write_meta_unlocked(&self, id: NoteId, meta: &NoteMeta) -> Result<()> {
@@ -907,17 +1043,20 @@ impl FsNoteStore {
             return Err(CoreError::NoteNotFound(id));
         }
         remove_file(&note_path, mode)?;
-        for path in [meta_path, self.corrupt_meta_path(id)] {
+        // The history goes with the note: whoever deletes a text for good
+        // must not find older copies of it later.
+        for path in [meta_path, self.corrupt_meta_path(id), self.history_path(id)] {
             if let Err(error) = remove_if_exists(&path) {
-                tracing::warn!(path = %path.display(), %error, "note deleted but its sidecar could not be removed");
+                tracing::warn!(path = %path.display(), %error, "note deleted but a file belonging to it could not be removed");
             }
         }
+        lock_mutex(&self.own_edits).remove(&id);
         Ok(())
     }
 
     /// Lowercase image file names referenced by any Markdown file in the
-    /// notes directory (well-formed note or not), in raw and
-    /// percent-decoded form.
+    /// notes directory (well-formed note or not) or by an earlier version of
+    /// a note, in raw and percent-decoded form.
     fn referenced_images_unlocked(&self) -> Result<HashSet<String>> {
         let dir = self.notes_dir();
         let mut referenced = HashSet::new();
@@ -938,13 +1077,23 @@ impl FsNoteStore {
             // Not lossily: in a file another program saved as UTF-16, no
             // reference would be recognized and its images would be removed.
             let body = decode_body(&path, bytes)?;
-            for image in crate::markdown::extract_local_images(&body) {
-                let file = &image[IMAGES_DIR_NAME.len() + 1..];
-                referenced.insert(file.to_lowercase());
-                referenced.insert(percent_decode(file).to_lowercase());
+            add_referenced_images(&body, &mut referenced);
+        }
+        // A version that is restored needs its images back as well.
+        for id in self.note_ids_unlocked()? {
+            for version in history::read(&self.history_path(id))? {
+                add_referenced_images(&version.body, &mut referenced);
             }
         }
         Ok(referenced)
+    }
+}
+
+fn add_referenced_images(body: &str, referenced: &mut HashSet<String>) {
+    for image in crate::markdown::extract_local_images(body) {
+        let file = &image[IMAGES_DIR_NAME.len() + 1..];
+        referenced.insert(file.to_lowercase());
+        referenced.insert(percent_decode(file).to_lowercase());
     }
 }
 
@@ -970,8 +1119,8 @@ impl NoteStore for FsNoteStore {
         self.write_note_unlocked(note, category.as_ref())
     }
 
-    /// Removes the note file according to `mode` and its sidecar
-    /// permanently (a note restored from the trash self-heals without it).
+    /// Removes the note file according to `mode`, and its sidecar and history
+    /// permanently (a note restored from the trash self-heals without them).
     fn delete(&self, id: NoteId, mode: DeleteMode) -> Result<()> {
         let _guard = self.write_guard()?;
         self.delete_unlocked(id, mode)
@@ -1230,15 +1379,6 @@ fn note_id_from_file_name(name: &OsStr) -> Option<NoteId> {
     let stem = name.to_str()?.strip_suffix(".md")?;
     let id: NoteId = stem.parse().ok()?;
     (id.to_string() == stem).then_some(id)
-}
-
-/// Writes atomically unless the file already has exactly these bytes, which
-/// avoids churn for sync tools when only metadata changed.
-fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
-    if std::fs::read(path).is_ok_and(|existing| existing == bytes) {
-        return Ok(());
-    }
-    write_atomic(path, bytes)
 }
 
 fn remove_if_exists(path: &Path) -> Result<bool> {
@@ -2383,6 +2523,187 @@ mod tests {
                 .expect("clean"),
             0
         );
+    }
+
+    fn edit(store: &FsNoteStore, id: NoteId, body: &str) {
+        store
+            .update_note::<CoreError>(id, |note| {
+                note.set_body(body);
+                Ok(true)
+            })
+            .expect("edit");
+    }
+
+    fn version_bodies(store: &FsNoteStore, id: NoteId) -> Vec<String> {
+        store
+            .versions(id)
+            .expect("versions")
+            .into_iter()
+            .map(|version| version.body)
+            .collect()
+    }
+
+    fn restore(store: &FsNoteStore, id: NoteId, saved_at: DateTime<Utc>) -> Result<(Note, bool)> {
+        store.restore_version::<CoreError>(id, saved_at, |_| Ok(()))
+    }
+
+    #[test]
+    fn an_edit_keeps_the_text_it_replaces() {
+        let (_dir, store) = store();
+        let note = Note::new("one");
+        store.save(&note).expect("save");
+        assert!(version_bodies(&store, note.id).is_empty());
+        assert!(!store.history_dir().exists(), "only created when needed");
+
+        edit(&store, note.id, "two");
+        edit(&store, note.id, "three");
+        assert_eq!(version_bodies(&store, note.id), ["two", "one"]);
+
+        // Metadata is not text.
+        store
+            .update_note::<CoreError>(note.id, |note| {
+                note.pinned = true;
+                Ok(true)
+            })
+            .expect("pin");
+        assert_eq!(version_bodies(&store, note.id), ["two", "one"]);
+        assert!(matches!(
+            store.versions(NoteId::new()),
+            Err(CoreError::NoteNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn blank_texts_are_not_worth_a_version() {
+        let (_dir, store) = store();
+        let note = Note::new(" \n");
+        store.save(&note).expect("save");
+        edit(&store, note.id, "typed");
+        assert!(version_bodies(&store, note.id).is_empty());
+        edit(&store, note.id, "");
+        assert_eq!(version_bodies(&store, note.id), ["typed"], "cleared");
+    }
+
+    #[test]
+    fn a_run_of_own_saves_keeps_one_version_per_interval() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let open = || FsNoteStore::open(dir.path().join("data")).expect("open");
+        let editor = open().with_history_interval(Duration::from_secs(3600));
+        let note = Note::new("before");
+        editor.save(&note).expect("save");
+        // The first edit of a run always keeps what was there.
+        for typed in ["b", "be", "bet", "bett"] {
+            edit(&editor, note.id, typed);
+        }
+        assert_eq!(version_bodies(&editor, note.id), ["before"]);
+
+        // Another writer replaces the typed text, then the editor (which had
+        // unsaved text) replaces that: both are kept.
+        edit(&open(), note.id, "from an agent");
+        edit(&editor, note.id, "better");
+        edit(&editor, note.id, "better!");
+        assert_eq!(
+            version_bodies(&editor, note.id),
+            ["from an agent", "bett", "before"]
+        );
+
+        // A new run starts with the next launch.
+        let relaunched = open().with_history_interval(Duration::from_secs(3600));
+        edit(&relaunched, note.id, "best");
+        assert_eq!(version_bodies(&relaunched, note.id)[0], "better!");
+    }
+
+    #[test]
+    fn restoring_brings_a_text_back_and_can_be_undone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = FsNoteStore::open(dir.path().join("data"))
+            .expect("open")
+            .with_history_interval(Duration::from_secs(3600));
+        let mut note = Note::new("one");
+        note.category = "Work".to_owned();
+        store.save(&note).expect("save");
+        edit(&store, note.id, "two");
+        let before = store.load(note.id).expect("load");
+
+        let version = store.versions(note.id).expect("versions").remove(0);
+        let (restored, changed) = restore(&store, note.id, version.saved_at).expect("restore");
+        assert!(changed);
+        assert_eq!(restored.body, "one");
+        assert_eq!(restored.category, "Work");
+        assert!(restored.updated_at > before.updated_at, "an edit like any");
+        // Within the interval, yet kept: the user may want it back.
+        assert_eq!(version_bodies(&store, note.id), ["two", "one"]);
+        let (_, changed) = restore(&store, note.id, version.saved_at).expect("restore");
+        assert!(!changed, "the note has that text already");
+        assert_eq!(version_bodies(&store, note.id), ["two", "one"]);
+
+        let undo = store.versions(note.id).expect("versions").remove(0);
+        restore(&store, note.id, undo.saved_at).expect("restore");
+        assert_eq!(store.load(note.id).expect("load").body, "two");
+    }
+
+    #[test]
+    fn restoring_respects_the_check_and_unknown_versions() {
+        let (_dir, store) = store();
+        let note = Note::new("one");
+        store.save(&note).expect("save");
+        edit(&store, note.id, "two");
+        let version = store.versions(note.id).expect("versions").remove(0);
+
+        let refused = store.restore_version(note.id, version.saved_at, |stored| {
+            assert_eq!(stored.body, "two");
+            Err::<(), _>(UpdateError::Precondition)
+        });
+        assert!(matches!(refused, Err(UpdateError::Precondition)));
+        let unknown = version.saved_at + chrono::TimeDelta::seconds(1);
+        assert!(matches!(
+            restore(&store, note.id, unknown),
+            Err(CoreError::VersionNotFound { id, .. }) if id == note.id
+        ));
+        assert_eq!(store.load(note.id).expect("load").body, "two");
+    }
+
+    #[test]
+    fn history_is_deleted_with_its_note() {
+        let (_dir, store) = store();
+        let note = Note::new("secret");
+        store.save(&note).expect("save");
+        edit(&store, note.id, "redacted");
+        assert!(store.history_path(note.id).exists());
+        store
+            .delete(note.id, DeleteMode::Permanent)
+            .expect("delete");
+        assert!(!store.history_path(note.id).exists());
+    }
+
+    #[test]
+    fn an_unwritable_history_does_not_block_editing() {
+        let (_dir, store) = store();
+        let note = Note::new("one");
+        store.save(&note).expect("save");
+        // A file where the directory should be.
+        std::fs::write(store.history_dir(), "in the way").expect("write");
+        edit(&store, note.id, "two");
+        assert_eq!(store.load(note.id).expect("load").body, "two");
+    }
+
+    #[test]
+    fn clean_up_keeps_the_images_of_earlier_versions() {
+        let (_dir, store) = store();
+        std::fs::write(store.images_dir().join("old.png"), "img").expect("write");
+        let note = Note::new("![](images/old.png)");
+        store.save(&note).expect("save");
+        edit(&store, note.id, "no image");
+        let clean = || {
+            store
+                .clean_unused_images_with(DeleteMode::Permanent)
+                .expect("clean")
+        };
+        assert_eq!(clean(), 0);
+        store
+            .delete(note.id, DeleteMode::Permanent)
+            .expect("delete");
+        assert_eq!(clean(), 1);
     }
 
     #[test]

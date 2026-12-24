@@ -8,6 +8,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use floret_core::model::{
     CategoryName, Note, NoteColor, NoteGeometry, NoteId, NoteKind, display_order,
 };
@@ -183,6 +184,20 @@ impl NoteLibrary {
             note.set_body(body);
             true
         })
+    }
+
+    /// Gives a note the text of its version from `saved_at`. `Ok(false)` if
+    /// it has that text already.
+    ///
+    /// Text still waiting to be saved goes first: it becomes a version too,
+    /// instead of replacing the restored text once the store takes it.
+    pub fn restore_version(&mut self, id: NoteId, saved_at: DateTime<Utc>) -> Result<bool> {
+        self.ensure_writable()?;
+        let saved = self.save_pending();
+        let (stored, restored) = self
+            .store
+            .restore_version::<CoreError>(id, saved_at, |_| Ok(()))?;
+        Ok(self.cache_stored(stored) || restored || saved)
     }
 
     /// Sets or (with `None` / a blank string) clears the title override.
@@ -478,22 +493,27 @@ impl NoteLibrary {
             return Ok(false);
         }
         self.ensure_writable()?;
-        match self
+        let (stored, written) = self
             .store
-            .update_note(id, |stored| Ok::<_, CoreError>(change(stored)))
-        {
-            Ok((stored, written)) => {
-                let changed = written || stored != self.notes[index];
-                let body_changed = self.notes[index].body != stored.body;
-                self.notes.remove(index);
-                self.insert_sorted(stored);
-                if body_changed {
-                    self.refresh_tags();
-                }
-                Ok(changed)
-            }
-            Err(error) => Err(error),
+            .update_note(id, |stored| Ok::<_, CoreError>(change(stored)))?;
+        Ok(self.cache_stored(stored) || written)
+    }
+
+    /// Replaces the cached copy of a note with `stored`, as just read from or
+    /// written to disk, and reports whether they differed.
+    fn cache_stored(&mut self, stored: Note) -> bool {
+        let previous = self
+            .notes
+            .iter()
+            .position(|note| note.id == stored.id)
+            .map(|index| self.notes.remove(index));
+        let changed = previous.as_ref() != Some(&stored);
+        let body_changed = previous.is_none_or(|previous| previous.body != stored.body);
+        self.insert_sorted(stored);
+        if body_changed {
+            self.refresh_tags();
         }
+        changed
     }
 
     fn insert_sorted(&mut self, note: Note) {

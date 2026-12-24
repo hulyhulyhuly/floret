@@ -1,5 +1,7 @@
 use std::path::PathBuf;
 
+use chrono::{DateTime, Utc};
+
 use crate::model::NoteId;
 
 /// Errors produced by the core crate.
@@ -21,6 +23,10 @@ pub enum CoreError {
 
     #[error("note {0} not found")]
     NoteNotFound(NoteId),
+
+    /// The note has no earlier version from that time (any more).
+    #[error("note {id} has no version saved at {saved_at}")]
+    VersionNotFound { id: NoteId, saved_at: DateTime<Utc> },
 
     #[error("could not resolve the platform {0} directory")]
     MissingPlatformDir(&'static str),

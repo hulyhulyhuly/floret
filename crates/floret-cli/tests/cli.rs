@@ -917,3 +917,60 @@ fn a_library_moved_away_from_data_dir_is_not_retryable() {
     assert_eq!(error["error"]["retryable"], false);
     assert_eq!(error["error"]["moved_to"], "/new/library");
 }
+
+#[test]
+fn earlier_texts_can_be_listed_printed_and_restored() {
+    let data = tempfile::tempdir().expect("data");
+    let run = |json: bool, args: &[&str]| {
+        let mut all = vec![
+            "--data-dir",
+            data.path().to_str().expect("utf8 path"),
+            "--no-notify",
+        ];
+        all.extend(json.then_some("--json"));
+        all.push("note");
+        all.extend(args);
+        run_cli(&all, None)
+    };
+    let created = json_stdout(&run(true, &["create", "--body", "# Plan\n\nfirst"]));
+    let id = created["note"]["id"].as_str().expect("id").to_owned();
+    let empty = json_stdout(&run(true, &["history", &id]));
+    assert_eq!(empty["versions"], json!([]));
+
+    json_stdout(&run(true, &["update", &id, "--body", "overwritten"]));
+    let history = json_stdout(&run(true, &["history", &id]));
+    assert_eq!(history["versions"].as_array().map(Vec::len), Some(1));
+    assert_eq!(history["versions"][0]["chars"], 13);
+    let version = history["versions"][0]["saved_at"]
+        .as_str()
+        .expect("saved_at")
+        .to_owned();
+    // The plain list shows the same name for it.
+    assert!(stdout_str(&run(false, &["history", &id])).contains(&version));
+
+    // Plain output is the text itself, so it can go into a file or a diff.
+    let printed = run(false, &["history", &id, &version]);
+    assert_eq!(stdout_str(&printed), "# Plan\n\nfirst");
+    let document = json_stdout(&run(true, &["history", &id, &version]));
+    assert_eq!(document["body"], "# Plan\n\nfirst");
+
+    let stale = run(
+        true,
+        &[
+            "restore",
+            &id,
+            &version,
+            "--if-unmodified-since",
+            "2000-01-01T00:00:00Z",
+        ],
+    );
+    assert_eq!(stale.status.code(), Some(4));
+    let restored = json_stdout(&run(true, &["restore", &id, &version]));
+    assert_eq!(restored["changed"], true);
+    assert_eq!(restored["note"]["body"], "# Plan\n\nfirst");
+    let history = json_stdout(&run(true, &["history", &id]));
+    assert_eq!(history["versions"][0]["excerpt"], "overwritten");
+
+    let missing = run(true, &["restore", &id, "2000-01-01T00:00:00Z"]);
+    assert_eq!(missing.status.code(), Some(3));
+}

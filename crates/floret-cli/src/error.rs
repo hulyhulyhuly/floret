@@ -142,7 +142,9 @@ impl fmt::Display for CliError {
 impl From<CoreError> for CliError {
     fn from(error: CoreError) -> Self {
         let kind = match &error {
-            CoreError::NoteNotFound(_) | CoreError::CategoryNotFound(_) => ErrorKind::NotFound,
+            CoreError::NoteNotFound(_)
+            | CoreError::VersionNotFound { .. }
+            | CoreError::CategoryNotFound(_) => ErrorKind::NotFound,
             CoreError::InvalidCategory(_)
             | CoreError::CategoryExists(_)
             | CoreError::InvalidImageExtension(_)

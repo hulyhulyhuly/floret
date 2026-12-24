@@ -10,6 +10,7 @@ use std::io::{self, Write};
 use chrono::{DateTime, Utc};
 use floret_core::markdown::TaskItem;
 use floret_core::model::{Note, NoteColor, NoteId};
+use floret_core::storage::NoteVersion;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -145,6 +146,26 @@ impl NoteDetail {
     }
 }
 
+/// An earlier text of a note as listed by `note history`.
+#[derive(Debug, Serialize)]
+pub struct VersionSummary {
+    /// Names the version in `note history` and `note restore`.
+    pub saved_at: String,
+    /// Length of the text in characters.
+    pub chars: usize,
+    pub excerpt: String,
+}
+
+impl From<&NoteVersion> for VersionSummary {
+    fn from(version: &NoteVersion) -> Self {
+        Self {
+            saved_at: rfc3339(version.saved_at),
+            chars: version.body.chars().count(),
+            excerpt: Note::new(version.body.as_str()).excerpt(EXCERPT_CHARS),
+        }
+    }
+}
+
 /// Task checkboxes as listed by `task list`.
 #[derive(Debug, Serialize)]
 pub struct TaskView {
@@ -249,6 +270,25 @@ pub fn notified_suffix(gui_notified: bool) -> &'static str {
     } else {
         ""
     }
+}
+
+/// One line per version, in columns.
+pub fn version_table(versions: &[VersionSummary]) -> String {
+    if versions.is_empty() {
+        return "No earlier versions.\n".to_owned();
+    }
+    let time_width = column_width(
+        "VERSION",
+        versions.iter().map(|version| version.saved_at.as_str()),
+    );
+    let mut text = format!("{:time_width$}  {:>7}  TEXT\n", "VERSION", "CHARS");
+    for version in versions {
+        text.push_str(&format!(
+            "{:time_width$}  {:>7}  {}\n",
+            version.saved_at, version.chars, version.excerpt
+        ));
+    }
+    text
 }
 
 pub fn task_table(tasks: &[TaskView]) -> String {
