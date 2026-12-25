@@ -27,11 +27,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use floret_core::storage::{IMAGES_DIR_NAME, MAX_IMAGE_BYTES, is_safe_image_file_name};
-use gpui_kit::component::text::{MarkdownExtensions, TaskToggleEvent, TextView};
+use gpui_kit::component::text::{MarkdownExtensions, TaskToggleEvent, TextView, TextViewStyle};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
     App, Div, ElementId, Hsla, Image, ImageCacheError, ImageFormat, ImageSource,
-    ParentElement as _, SharedString, SharedUri, Styled as _, Window,
+    ParentElement as _, SharedString, SharedUri, StyleRefinement, Styled as _, Window, rems,
 };
 use markdown::ParseOptions;
 use markdown::mdast::Node;
@@ -224,12 +224,14 @@ impl PreparedMarkdown {
         id: impl Into<ElementId>,
         raw_html: bool,
         on_toggle_task: Option<TaskToggleHandler>,
+        window: &Window,
     ) -> TextView {
         // Installed for every note, not only ones with local images: the
         // resolver is what keeps any other `file:` URL from being loaded.
         let rendered = self.rendered(raw_html).clone();
         let mut view = TextView::markdown(id, rendered.text.clone())
             .markdown_extensions(floret_markdown_extensions(raw_html))
+            .style(text_view_style(window))
             .selectable(true)
             .image_source(image_resolver(
                 self.local_images.clone(),
@@ -244,6 +246,19 @@ impl PreparedMarkdown {
         }
         view
     }
+}
+
+/// What the theme says, plus the padding of table cells, which it does not name.
+///
+/// They have the same one without this, but then `TextView` does not leave enough room
+/// for it at most UI scales, and the end of the longest cell in a column wraps to
+/// another line. It takes it for the one at 100 % when it works out how wide the columns
+/// are, and does not expect that GPUI rounds it to whole pixels of the screen.
+fn text_view_style(window: &Window) -> TextViewStyle {
+    let scale_factor = window.scale_factor();
+    let padding = rems(0.75).to_pixels(window.rem_size());
+    let padding = (padding * scale_factor).round() / scale_factor;
+    TextViewStyle::default().table_cell(StyleRefinement::default().px(padding))
 }
 
 /// Rewrites `images/<file>` references (Markdown images, reference
@@ -709,10 +724,54 @@ fn decode_base64(text: &str) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::base::Root;
+    use gpui_kit::{
+        AnyWindowHandle, AppContext as _, Context, InteractiveElement as _, IntoElement, Render,
+        TestAppContext, div,
+    };
+
     use super::*;
+    use crate::state::FloretAppGlobal;
+    use crate::test_app::{TestApp, bounds};
+    use crate::theme::note_text_size;
 
     const UNIX_DATA: &str = "/home/ann/.local/share/floret";
     const WINDOWS_DATA: &str = r"C:\Users\Ann Lee\AppData\Roaming\floret";
+
+    /// A note that takes the height it needs.
+    struct Page(PreparedMarkdown);
+
+    impl Render for Page {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let state = FloretAppGlobal::state(cx);
+            let text_size = note_text_size(state.read(cx).config());
+            let markdown = self
+                .0
+                .view("page-markdown", false, None, window)
+                .text_size(text_size);
+            div().child(div().debug_selector(|| "page".into()).child(markdown))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn cells_of_a_table_keep_to_one_line_at_every_ui_scale(cx: &mut TestAppContext) {
+        let app = TestApp::start(&[], cx);
+        let [table, single_letters] = [
+            "| Key | Does |\n|---|---|\n| Ctrl+N | opens a new note |\n",
+            "| a | b |\n|---|---|\n| c | d |\n",
+        ]
+        .map(|markdown| -> AnyWindowHandle {
+            let page = Page(PreparedMarkdown::new(markdown, Path::new(UNIX_DATA)));
+            cx.add_window(|window, cx| Root::new(cx.new(|_| page), window, cx))
+                .into()
+        });
+        for ui_scale in [0.7, 0.9, 1., 1.1, 1.15, 1.2, 1.25, 1.4, 1.5, 2.] {
+            app.zoom(ui_scale, cx);
+            let mut height = |window| bounds(window, "page", cx).expect("drawn").size.height;
+            // Nothing in the other table can wrap.
+            assert_eq!(height(table), height(single_letters), "at {ui_scale}");
+        }
+    }
 
     fn prepare(markdown: &str, data_dir: &str) -> String {
         prepare_markdown_for_preview(markdown, Path::new(data_dir), true)
