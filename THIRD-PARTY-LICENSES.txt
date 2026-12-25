@@ -23,12 +23,12 @@ The source code of every crate is at https://crates.io/crates/<name>.
 
 Licenses, with the number of crates:
 
-  Apache License 2.0 (Apache-2.0): 436
-  MIT License (MIT): 161
+  Apache License 2.0 (Apache-2.0): 453
+  MIT License (MIT): 165
   Unicode License v3 (Unicode-3.0): 23
   BSD 3-Clause "New" or "Revised" License (BSD-3-Clause): 8
+  ISC License (ISC): 7
   Boost Software License 1.0 (BSL-1.0): 3
-  ISC License (ISC): 3
   BSD Zero Clause License (0BSD): 2
   Creative Commons Zero v1.0 Universal (CC0-1.0): 2
   Mozilla Public License 2.0 (MPL-2.0): 2
@@ -61,6 +61,7 @@ Used by:
   static_assertions 1.1.0
   target-features 0.1.6
   tinyvec 1.13.3
+  ureq-proto 0.7.2
   utf8_iter 1.1.0
   utf_types 1.0.0
   x11rb-protocol 0.13.2
@@ -69,6 +70,7 @@ Used by:
   zeroize_derive 1.5.0
   linux-raw-sys 0.12.1
   rustix 1.1.6
+  ring 0.17.14
   rangemap 1.9.0
   windows-collections 0.3.2
   windows-core 0.62.2
@@ -98,9 +100,11 @@ Used by:
   moxcms 0.8.2
   pxfm 0.2.2
   codespan-reporting 0.13.1
+  rustls-platform-verifier 0.7.1
   self_cell 1.3.0
   sys-locale 0.3.2
   unicode-linebreak 0.1.5
+  ureq 3.6.0
   zune-core 0.5.5
   zune-inflate 0.2.55
   zune-jpeg 0.5.17
@@ -145,6 +149,7 @@ Used by:
   ppv-lite86 0.2.21
   iana-time-zone 0.1.65
   gpu-allocator 0.28.0
+  rustls-pki-types 1.16.0
   notify-types 2.3.1
   memmap2 0.9.12
   core_detect 1.0.0
@@ -196,6 +201,7 @@ Used by:
   event-listener-strategy 0.5.4
   event-listener 5.4.2
   fastrand 2.5.0
+  filetime 0.2.30
   flate2 1.1.11
   fnv 1.0.7
   form_urlencoded 1.2.3
@@ -212,6 +218,7 @@ Used by:
   heapless 0.9.4
   heck 0.5.0
   html5ever 0.27.0
+  httparse 1.10.1
   idna 1.1.0
   idna_adapter 1.2.2
   indexmap 2.15.0
@@ -237,6 +244,7 @@ Used by:
   num_cpus 1.17.0
   object 0.40.0
   once_cell 1.21.4
+  openssl-probe 0.2.2
   ordered-stream 0.2.0
   parking 2.2.1
   parking_lot 0.12.5
@@ -257,8 +265,12 @@ Used by:
   rustc-demangle 0.1.28
   rustc-hash 1.1.0
   rustix 1.1.6
+  rustls-native-certs 0.8.5
+  rustls 0.23.49
   scoped-tls 1.0.1
   scopeguard 1.2.0
+  security-framework-sys 2.17.0
+  security-framework 3.7.0
   shellexpand 3.1.2
   signal-hook-registry 1.4.9
   similar 2.7.0
@@ -270,6 +282,7 @@ Used by:
   string_cache 0.8.9
   svgtypes 0.16.2
   swash 0.2.11
+  tar 0.4.47
   tempfile 3.27.0
   tendril 0.4.3
   thread_local 1.1.10
@@ -313,6 +326,7 @@ Used by:
   sha2 0.11.3
   triomphe 0.1.17
   rand_core 0.9.5
+  getrandom 0.2.17
   getrandom 0.3.4
   getrandom 0.4.4
   ropey 2.0.0-beta.1
@@ -356,6 +370,7 @@ Used by:
   arboard 3.7.0
   arraydeque 0.5.1
   async-trait 0.1.92
+  constant_time_eq 0.6.2
   dirs-sys 0.5.0
   dirs 6.0.0
   dirs 7.0.0
@@ -446,9 +461,11 @@ Used by:
   thiserror 2.0.21
   time-core 0.1.9
   time 0.3.55
+  typed-path 0.13.0
   unicode-ident 1.0.27
   usvg 0.49.0
   utf-8 0.7.6
+  utf8-zero 0.8.1
   wgpu-core-deps-apple 31.0.1
   wgpu-core-deps-linux-android-bsd 31.0.1
   wgpu-core-deps-windows 31.0.1
@@ -1196,6 +1213,53 @@ ISC License
 
 Used by:
 
+  ring 0.17.14
+
+/* Copyright (c) 2014, Intel Corporation.
+ *
+ * Permission to use, copy, modify, and/or distribute this software for any
+ * purpose with or without fee is hereby granted, provided that the above
+ * copyright notice and this permission notice appear in all copies.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+ * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+ * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY
+ * SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+ * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION
+ * OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN
+ * CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE. */
+
+
+-------------------------------------------------------------------------------
+ISC License
+-------------------------------------------------------------------------------
+
+Used by:
+
+  untrusted 0.9.0
+
+// Copyright 2015-2016 Brian Smith.
+//
+// Permission to use, copy, modify, and/or distribute this software for any
+// purpose with or without fee is hereby granted, provided that the above
+// copyright notice and this permission notice appear in all copies.
+//
+// THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHORS DISCLAIM ALL WARRANTIES
+// WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+// MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR
+// ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+// WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+// ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+// OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+
+
+-------------------------------------------------------------------------------
+ISC License
+-------------------------------------------------------------------------------
+
+Used by:
+
   inotify-sys 0.1.8
 
 Copyright (c) Hanno Braun and contributors
@@ -1243,6 +1307,30 @@ ISC License
 
 Used by:
 
+  ring 0.17.14
+
+Copyright 2015-2025 Brian Smith.
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY
+SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION
+OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN
+CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+
+
+-------------------------------------------------------------------------------
+ISC License
+-------------------------------------------------------------------------------
+
+Used by:
+
   libloading 0.8.9
 
 Copyright © 2015, Simonas Kazlauskas
@@ -1257,6 +1345,36 @@ AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR 
 WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT,
 NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
 THIS SOFTWARE.
+
+
+
+-------------------------------------------------------------------------------
+ISC License
+-------------------------------------------------------------------------------
+
+Used by:
+
+  rustls-webpki 0.103.17
+
+Except as otherwise noted, this project is licensed under the following
+(ISC-style) terms:
+
+Copyright 2015 Brian Smith.
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHORS DISCLAIM ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+The files under third-party/chromium are licensed as described in
+third-party/chromium/LICENSE.
 
 
 
@@ -2065,6 +2183,36 @@ MIT License
 
 Used by:
 
+  winreg 0.56.0
+
+Copyright (c) 2015 Igor Shaula
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+
+
+-------------------------------------------------------------------------------
+MIT License
+-------------------------------------------------------------------------------
+
+Used by:
+
   new_debug_unreachable 1.0.6
   ordered-float 5.5.1
 
@@ -2152,6 +2300,25 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
+
+
+
+-------------------------------------------------------------------------------
+MIT License
+-------------------------------------------------------------------------------
+
+Used by:
+
+  schannel 0.1.31
+
+Copyright (c) 2015 steffengy
+Portions of `src/link.rs` copyright (c) Microsoft Corporation.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 
 
@@ -3705,6 +3872,7 @@ MIT License
 Used by:
 
   tracing-core 0.1.37
+  zip 9.10.1
 
 The MIT License (MIT)
 
@@ -3824,6 +3992,38 @@ Used by:
 The MIT License (MIT)
 
 Copyright (c) 2015 Andrew Gallant
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+
+
+-------------------------------------------------------------------------------
+MIT License
+-------------------------------------------------------------------------------
+
+Used by:
+
+  nix 0.32.0
+
+The MIT License (MIT)
+
+Copyright (c) 2015 Carl Lerche + nix-rust Authors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -5756,4 +5956,3 @@ SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
 CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-
