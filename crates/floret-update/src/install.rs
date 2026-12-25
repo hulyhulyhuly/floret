@@ -152,6 +152,12 @@ impl Installation {
             })
     }
 
+    /// Whether an update could replace this copy, so that nobody is offered one
+    /// that cannot work: on a disk image, for example.
+    pub fn check_replaceable(&self) -> Result<(), NotReplaceable> {
+        self.new_work_folder().map(drop)
+    }
+
     /// Downloads and unpacks `release` next to this copy and makes sure that it
     /// starts. The installed files stay as they are.
     pub fn prepare(
@@ -720,6 +726,25 @@ mod tests {
             drop(installation.new_work_folder().expect("writable"));
             assert_eq!(leftovers(&installation), 0);
         }
+    }
+
+    #[test]
+    fn a_copy_that_cannot_be_replaced_is_noticed_without_a_trace() {
+        let folder = tempfile::tempdir().expect("temp dir");
+        let (installation, _, _) = installed_and_released(folder.path());
+        assert_eq!(installation.check_replaceable(), Ok(()));
+        assert_eq!(leftovers(&installation), 0);
+
+        // Permissions would not stop an administrator, a missing folder does.
+        let gone = folder.path().join("gone");
+        let installation = Installation {
+            layout: Layout::Folder,
+            root: gone.clone(),
+        };
+        assert_eq!(
+            installation.check_replaceable(),
+            Err(NotReplaceable::ReadOnly(gone))
+        );
     }
 
     #[test]

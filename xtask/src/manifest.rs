@@ -179,7 +179,9 @@ mod tests {
 
     #[test]
     fn platforms_are_called_as_the_updater_calls_them() {
-        let host = Target::host().expect("tests run on a released platform");
-        assert_eq!(host.key(), floret_update::manifest::current_platform());
+        // CI may use a Mac with an Intel processor, for which there is no package.
+        if let Ok(host) = Target::host() {
+            assert_eq!(host.key(), floret_update::manifest::current_platform());
+        }
     }
 }

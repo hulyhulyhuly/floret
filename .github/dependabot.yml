@@ -4,6 +4,9 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      # The tag in the MSRV job is a version of Rust: `rust-version` in Cargo.toml.
+      - dependency-name: dtolnay/rust-toolchain
     commit-message:
       prefix: ci
 

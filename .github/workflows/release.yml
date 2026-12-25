@@ -41,7 +41,7 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       prerelease: ${{ steps.version.outputs.prerelease }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           # All of main, to look for the tagged commit in it.
           fetch-depth: 0
@@ -144,11 +144,6 @@ jobs:
           - package: macos-arm64
             runner: macos-latest
             target: aarch64-apple-darwin
-          - package: macos-x64
-            # With an Intel processor, so that the programs run as they will on
-            # the computers they are for.
-            runner: macos-15-intel
-            target: x86_64-apple-darwin
           # Old on purpose: a program needs at least the glibc it was linked
           # with, and distributions since 2022 have this one or a newer one.
           - package: linux-x64
@@ -157,7 +152,7 @@ jobs:
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -197,7 +192,6 @@ jobs:
         if: runner.os == 'macOS'
         env:
           PACKAGE: ${{ matrix.package }}
-          ARCH: ${{ matrix.package == 'macos-arm64' && 'arm64' || 'x86_64' }}
         run: |
           expect() {
             if [[ $1 != "$2" ]]; then
@@ -206,7 +200,7 @@ jobs:
             fi
           }
           can_start=true
-          if [[ $ARCH == arm64 && $(uname -m) == x86_64 ]]; then
+          if [[ $(uname -m) != arm64 ]]; then
             can_start=false
             echo "::warning::This Mac has an Intel processor and cannot start $PACKAGE. Try the package on a Mac with Apple silicon."
           fi
@@ -214,7 +208,7 @@ jobs:
             codesign --verify --deep --strict "$1"
             local program
             for program in floret floret-cli; do
-              expect "$(lipo -archs "$1/Contents/MacOS/$program")" "$ARCH"
+              expect "$(lipo -archs "$1/Contents/MacOS/$program")" arm64
               if $can_start; then
                 expect "$("$1/Contents/MacOS/$program" --version)" "$program $VERSION"
               fi
@@ -267,7 +261,7 @@ jobs:
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -282,7 +276,6 @@ jobs:
           for package in \
             windows-x64-setup.exe windows-x64.zip \
             macos-arm64.dmg macos-arm64.app.tar.gz \
-            macos-x64.dmg macos-x64.app.tar.gz \
             linux-x64.tar.gz
           do
             echo "floret-$VERSION-$package"

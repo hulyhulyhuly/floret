@@ -25,6 +25,11 @@ Tiles*:
 - `floret-cli link` and the MCP tools `list_links`, `link_notes` and `unlink_notes`
   work with links between notes (experimental).
 
+### Fixed
+
+- Tables no longer break the longest text of a column into two lines when the UI scale
+  is not 100 %.
+
 ## [1.0.0] - 2026-12-25
 
 The first release. Floret keeps your notes as Markdown files on your own disk, and
@@ -79,7 +84,8 @@ notes, or as paper tiles on the desktop. It runs on Windows, macOS and Linux.
 **Installing and updating**
 
 - An installer for Windows that needs no administrator rights, a portable version,
-  a disk image for macOS, and an archive with an install script for Linux.
+  a disk image for Macs with Apple silicon, and an archive with an install script for
+  Linux.
 - Floret looks for new versions once a day, unless you switch that off, and
   installs one when you say so. Every update is signed.
 - Two add-ons that you can choose in the Windows installer or, on every system, in

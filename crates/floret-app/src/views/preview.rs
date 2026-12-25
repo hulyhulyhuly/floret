@@ -86,7 +86,7 @@ fn data_dir(app: &Entity<AppState>, cx: &App) -> PathBuf {
 }
 
 impl Render for MarkdownPreviewPane {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(note_id) = self.note_id else {
             return div()
                 .size_full()
@@ -107,7 +107,7 @@ impl Render for MarkdownPreviewPane {
         });
         div().size_full().min_h_0().child(
             self.prepared
-                .view("note-preview", raw_html, Some(on_toggle))
+                .view("note-preview", raw_html, Some(on_toggle), window)
                 .scrollable(true)
                 .size_full()
                 .px_5()

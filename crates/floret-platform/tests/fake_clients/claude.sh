@@ -1,7 +1,7 @@
 # Stands in for `claude`. Uses nothing but the shell: its PATH has only this folder.
 here=${0%/*}
 state=$here/claude.txt
-echo "claude $*" >>"$here/calls.log"
+echo "claude $*" >>"$here/claude-calls.log"
 case "$2" in
 get)
     if [ ! -s "$state" ]; then

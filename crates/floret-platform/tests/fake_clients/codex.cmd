@@ -1,6 +1,8 @@
 rem Stands in for `codex`.
 set "state=%~dp0codex.txt"
->>"%~dp0calls.log" echo codex %*
+rem Not one log for all tools: they run at the same time, and while one appends to
+rem a file, the others cannot.
+>>"%~dp0codex-calls.log" echo codex %*
 goto %~2
 
 :get

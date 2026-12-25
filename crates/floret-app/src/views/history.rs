@@ -285,6 +285,7 @@ impl Render for HistoryView {
                 ("version-text", self.selected),
                 config.render_raw_html,
                 None,
+                window,
             )
             .scrollable(true)
             .size_full()

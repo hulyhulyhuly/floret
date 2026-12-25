@@ -651,9 +651,11 @@ To remove this server, run: claude mcp remove floret -s user
 
         /// The commands run so far, except queries.
         fn changes(&self) -> usize {
-            std::fs::read_to_string(self.tools().join("calls.log"))
-                .unwrap_or_default()
-                .lines()
+            AiClient::ALL
+                .map(|client| format!("{}-calls.log", client.command()))
+                .map(|log| std::fs::read_to_string(self.tools().join(log)).unwrap_or_default())
+                .iter()
+                .flat_map(|calls| calls.lines())
                 .filter(|line| line.contains(" add ") || line.contains(" remove "))
                 .count()
         }

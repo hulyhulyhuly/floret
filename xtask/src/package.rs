@@ -9,7 +9,7 @@ use anyhow::{Context as _, bail};
 
 use crate::args::PackageOptions;
 use crate::layout::{self, Item, Os, Source, Target};
-use crate::process::{output, run, succeeds};
+use crate::process::{output, run};
 use crate::{VERSION, plist, step, target_dir, warn, workspace_root};
 
 pub fn package(options: &PackageOptions) -> anyhow::Result<()> {
@@ -50,8 +50,7 @@ pub struct Stage {
 impl Stage {
     /// Builds the programs for `target` and stages the package.
     pub fn build(target: Target) -> anyhow::Result<Self> {
-        let host = Target::host()?;
-        if host.os() != target.os() {
+        if Os::host()? != target.os() {
             bail!("{} can only be packaged on its own system", target.key());
         }
         let programs = build_programs(target)?;
@@ -74,7 +73,7 @@ impl Stage {
         if target.os() == Os::Macos {
             stage.sign_bundle()?;
         }
-        if can_run(host, target) {
+        if Target::host().is_ok_and(|host| host == target) {
             stage.check_programs()?;
         } else {
             warn("this machine cannot run the packaged programs, so they are not checked");
@@ -317,14 +316,6 @@ fn info_plist() -> anyhow::Result<String> {
     std::fs::read_to_string(&path).with_context(|| format!("could not read {}", path.display()))
 }
 
-fn can_run(host: Target, target: Target) -> bool {
-    host == target
-        || (host == Target::MacosArm64
-            && target == Target::MacosX64
-            // Needs Rosetta, which is not on every Mac.
-            && succeeds(Command::new("arch").args(["-x86_64", "/usr/bin/true"])))
-}
-
 /// Copies an app bundle with everything its signature covers.
 pub fn copy_bundle(from: &Path, to: &Path) -> anyhow::Result<()> {
     run(Command::new("ditto").arg(from).arg(to))
@@ -454,7 +445,7 @@ mod tests {
             stage.top_level()
         };
         assert_eq!(top_level(Target::LinuxX64), ["floret"]);
-        assert_eq!(top_level(Target::MacosX64), ["Floret.app"]);
+        assert_eq!(top_level(Target::MacosArm64), ["Floret.app"]);
         assert_eq!(top_level(Target::WindowsX64).len(), 5);
     }
 }

@@ -41,7 +41,7 @@ pub fn install(options: &InstallOptions) -> anyhow::Result<()> {
 
 pub fn uninstall(dir: Option<&Path>) -> anyhow::Result<()> {
     let dir = absolute(dir)?;
-    match Target::host()?.os() {
+    match Os::host()? {
         Os::Windows => uninstall_windows(dir),
         Os::Macos => uninstall_macos(dir),
         Os::Linux => uninstall_linux(dir),
@@ -123,9 +123,18 @@ fn is_running(exe: &Path) -> bool {
             .open(exe)
             .is_err_and(|error| error.raw_os_error() == Some(ERROR_SHARING_VIOLATION))
     } else {
-        // Prints the full path of every running program.
+        // Prints the full path of every running program, which leads around
+        // symbolic links: a Floret in /tmp shows up in /private/tmp.
+        let is_exe = |program: &Path| {
+            program == exe
+                || program.file_name() == exe.file_name()
+                    && matches!(
+                        (program.canonicalize(), exe.canonicalize()),
+                        (Ok(program), Ok(exe)) if program == exe
+                    )
+        };
         output(Command::new("ps").args(["-axo", "comm="]))
-            .is_ok_and(|list| list.lines().any(|line| Path::new(line.trim_end()) == exe))
+            .is_ok_and(|list| list.lines().any(|line| is_exe(Path::new(line.trim_end()))))
     }
 }
 
@@ -438,6 +447,22 @@ mod tests {
         for answer in ["", "\n", "n", "yep"] {
             assert!(!is_yes(answer), "{answer:?}");
         }
+    }
+
+    /// Linux' `ps` prints only names, and does not need to: see [`is_running`].
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_running_program_is_found_through_a_link() {
+        let this = std::env::current_exe().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(this.parent().unwrap(), &link).unwrap();
+        let copy = dir.path().join(this.file_name().unwrap());
+        std::fs::write(&copy, "").unwrap();
+
+        assert!(is_running(&this));
+        assert!(is_running(&link.join(this.file_name().unwrap())));
+        assert!(!is_running(&copy), "another file with the same name");
     }
 
     #[test]

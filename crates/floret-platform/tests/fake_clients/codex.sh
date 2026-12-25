@@ -1,7 +1,7 @@
 # Stands in for `codex`. Uses nothing but the shell: its PATH has only this folder.
 here=${0%/*}
 state=$here/codex.txt
-echo "codex $*" >>"$here/calls.log"
+echo "codex $*" >>"$here/codex-calls.log"
 case "$2" in
 get)
     if [ ! -s "$state" ]; then
