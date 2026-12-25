@@ -935,9 +935,13 @@ mod tests {
         let mut running = Command::new(&program)
             .args(["--ignored", "helper_that_runs_until_its_input_ends"])
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .spawn()
             .expect("start");
+        // Its first output. macOS stops a program that is replaced while it is
+        // still being loaded.
+        let mut output = running.stdout.take().expect("stdout");
+        io::Read::read_exact(&mut output, &mut [0]).expect("started");
 
         swap_all(&swaps_in(folder, &[&name]), &folder.join("old")).expect("swapped");
         assert_eq!(read(&program), format!("{name} 2"));

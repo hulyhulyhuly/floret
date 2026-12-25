@@ -195,6 +195,9 @@ mod path_value {
 }
 
 #[cfg(windows)]
+pub(crate) use windows::folders_of_new_terminals;
+
+#[cfg(windows)]
 mod windows {
     use std::ffi::OsStr;
     use std::ptr;
@@ -338,10 +341,7 @@ mod windows {
             if self.environment.registry_key.is_some() {
                 return Ok(empty_path());
             }
-            match RegKey::open_machine(MACHINE_KEY)? {
-                Some(key) => read_path(&key),
-                None => Ok(empty_path()),
-            }
+            machine_path()
         }
 
         fn write_path(&self, key: &RegKey, value: &TextValue) -> Result<()> {
@@ -351,6 +351,29 @@ mod windows {
                 announce_change();
             }
             Ok(())
+        }
+    }
+
+    /// The folders on the `PATH` of a terminal that is opened now.
+    pub(crate) fn folders_of_new_terminals() -> Vec<PathBuf> {
+        let user = || match RegKey::open(USER_KEY, KEY_QUERY_VALUE)? {
+            Some(key) => read_path(&key),
+            None => Ok(empty_path()),
+        };
+        [machine_path(), user()]
+            .into_iter()
+            .filter_map(|path| {
+                path.inspect_err(|error| tracing::warn!(%error, "cannot read a PATH"))
+                    .ok()
+            })
+            .flat_map(|path| path.folders().collect::<Vec<_>>())
+            .collect()
+    }
+
+    fn machine_path() -> Result<TextValue> {
+        match RegKey::open_machine(MACHINE_KEY)? {
+            Some(key) => read_path(&key),
+            None => Ok(empty_path()),
         }
     }
 
@@ -421,6 +444,21 @@ mod windows {
 // macOS and Linux: a link in a folder on the `PATH`
 // ---------------------------------------------------------------------------
 
+/// The file bash reads in the terminals of macOS, which open login shells: only
+/// the first of these that exists, and never `~/.bashrc`. A new `.bash_profile`
+/// would hide the `.profile` of the user.
+#[cfg(any(unix, test))]
+fn bash_login_file(home: Option<&Path>) -> &'static str {
+    [
+        (".bash_profile", "~/.bash_profile"),
+        (".bash_login", "~/.bash_login"),
+        (".profile", "~/.profile"),
+    ]
+    .into_iter()
+    .find(|(name, _)| home.is_some_and(|home| home.join(name).is_file()))
+    .map_or("~/.bash_profile", |(_, shown)| shown)
+}
+
 /// The advice for a user whose login shell is `shell`.
 #[cfg(any(unix, test))]
 fn path_advice(
@@ -438,8 +476,7 @@ fn path_advice(
     let (line, file) = match shell {
         Some("fish") => (format!(r#"fish_add_path "{shown}""#), None),
         Some("zsh") => (export, Some("~/.zshrc")),
-        // Terminals on macOS open login shells, which do not read ~/.bashrc.
-        Some("bash") if is_macos => (export, Some("~/.bash_profile")),
+        Some("bash") if is_macos => (export, Some(bash_login_file(home))),
         Some("bash") => (export, Some("~/.bashrc")),
         _ => (export, Some("~/.profile")),
     };
@@ -755,6 +792,19 @@ mod tests {
         );
         let elsewhere = path_advice(Path::new("/usr/local/bin"), Some(home), None, false);
         assert_eq!(elsewhere.line, r#"export PATH="/usr/local/bin:$PATH""#);
+    }
+
+    #[test]
+    fn the_advice_never_hides_a_start_up_file_of_bash() {
+        let home = tempfile::tempdir().expect("temp dir");
+        let home = home.path();
+        assert_eq!(bash_login_file(None), "~/.bash_profile");
+        assert_eq!(bash_login_file(Some(home)), "~/.bash_profile");
+        // From the last that bash looks for to the first.
+        for name in [".profile", ".bash_login", ".bash_profile"] {
+            std::fs::write(home.join(name), "").expect("write");
+            assert_eq!(bash_login_file(Some(home)), format!("~/{name}"));
+        }
     }
 
     // --- Windows, on a scratch key ----------------------------------------------

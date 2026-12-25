@@ -64,6 +64,7 @@ impl TestApp {
             crate::commands::install(&state, cx);
             // Without the part that would ask the network.
             crate::updates::install(cx);
+            crate::integrations::testing::install(cx);
             state
         });
         Self {

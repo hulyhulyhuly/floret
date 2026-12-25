@@ -961,7 +961,7 @@ impl TileView {
             Some(editor) => editor.read(cx).text(cx),
             None => SharedString::from(self.source.to_string()),
         };
-        note_actions::copy_markdown(&text, cx);
+        note_actions::copy_text(&text, cx);
     }
 
     fn on_delete(&mut self, _: &DeleteActiveNote, window: &mut Window, cx: &mut Context<Self>) {

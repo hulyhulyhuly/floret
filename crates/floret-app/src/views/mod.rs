@@ -10,6 +10,7 @@ pub mod command_palette;
 pub mod editor;
 pub(crate) mod font_picker;
 pub mod history;
+pub mod integrations;
 pub mod main_window;
 pub mod note_actions;
 pub mod notepad;

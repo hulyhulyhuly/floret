@@ -106,9 +106,9 @@ pub fn toggle_tile(id: NoteId, cx: &mut App) {
     }
 }
 
-/// Puts Markdown on the clipboard and confirms with a toast.
-pub fn copy_markdown(markdown: &str, cx: &mut App) {
-    cx.write_to_clipboard(ClipboardItem::new_string(markdown.to_owned()));
+/// Puts text on the clipboard and confirms with a toast.
+pub fn copy_text(text: &str, cx: &mut App) {
+    cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
     let message = tr(cx, TextKey::CopiedToClipboard);
     let state = FloretAppGlobal::state(cx);
     state.update(cx, |state, cx| state.toast(message, false, cx));
