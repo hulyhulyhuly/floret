@@ -184,6 +184,12 @@ impl Updates {
                 self.last_check = Some(SystemTime::now());
                 if release.is_newer_than_this_copy() {
                     tracing::info!(version = %release.version, "there is a new version");
+                    if let Ok(installation) = &self.installation
+                        && let Err(reason) = installation.check_replaceable()
+                    {
+                        tracing::info!(%reason, "this copy cannot replace itself");
+                        self.installation = Err(reason);
+                    }
                     UpdateStatus::Available(release)
                 } else {
                     UpdateStatus::UpToDate
