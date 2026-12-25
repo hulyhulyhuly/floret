@@ -4,6 +4,7 @@
 //! through MCP and one read through the CLI look identical to an agent.
 
 use chrono::{DateTime, Utc};
+use floret_core::links::{LinkDirection, LinkedNote};
 use floret_core::model::{Note, NoteColor, NoteId, NoteKind};
 use serde::{Deserialize, Serialize};
 
@@ -166,6 +167,42 @@ pub struct Deleted {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TileChanged {
     pub note: NoteSummary,
+    pub changed: bool,
+    pub gui_notified: bool,
+}
+
+/// A note at the other end of a link.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LinkRow {
+    pub direction: LinkDirection,
+    pub label: Option<String>,
+    pub note: NoteSummary,
+}
+
+impl LinkRow {
+    pub fn new(linked: &LinkedNote<'_>, short_ids: ShortIds) -> Self {
+        Self {
+            direction: linked.direction,
+            label: linked.label.map(str::to_owned),
+            note: NoteSummary::new(linked.note, short_ids),
+        }
+    }
+}
+
+/// Result of `list_links`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LinkList {
+    pub note: NoteSummary,
+    pub links: Vec<LinkRow>,
+    pub total: usize,
+}
+
+/// Result of `link_notes` and `unlink_notes`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LinkChanged {
+    /// The note the link starts at.
+    pub note: NoteSummary,
+    pub target: NoteSummary,
     pub changed: bool,
     pub gui_notified: bool,
 }

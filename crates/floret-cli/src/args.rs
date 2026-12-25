@@ -8,6 +8,7 @@ use floret_core::model::{NoteColor, NoteKind};
 use floret_platform::ai_clients::AiClient;
 
 const ID_HELP: &str = "Note id: the full UUID or a unique prefix of at least 4 hex digits";
+const TARGET_HELP: &str = "Id of the note the link leads to, given like <ID>";
 const IF_UNMODIFIED_HELP: &str = "Fail with exit code 4, changing nothing, if the note's content \
      was edited after this RFC 3339 time (its `updated_at` from an earlier read)";
 
@@ -75,6 +76,13 @@ pub enum Command {
     /// Show or close notes as desktop tiles
     #[command(subcommand)]
     Tile(TileCommand),
+    /// List, add and remove links between notes (experimental)
+    ///
+    /// A link starts at one note and leads to another. Desktop tiles show links
+    /// only if Settings > Desktop Tiles > Experiments is on; these commands work
+    /// either way.
+    #[command(subcommand)]
+    Link(LinkCommand),
     /// Run the Model Context Protocol (MCP) stdio server for AI agents
     ///
     /// Stdout carries only protocol messages. Logs go to stderr; RUST_LOG
@@ -403,6 +411,33 @@ pub enum TileCommand {
     Close {
         #[arg(help = ID_HELP)]
         id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum LinkCommand {
+    /// List the notes linked with this one, in either direction
+    List {
+        #[arg(help = ID_HELP)]
+        id: String,
+    },
+    /// Link the note to TARGET, or change the label of that link
+    Add {
+        #[arg(help = ID_HELP)]
+        id: String,
+        #[arg(help = TARGET_HELP)]
+        target: String,
+        /// What the link means, such as "next": one line of at most 32
+        /// characters ("" removes the label)
+        #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
+        label: Option<String>,
+    },
+    /// Remove the link from the note to TARGET, but not one from TARGET to it
+    Remove {
+        #[arg(help = ID_HELP)]
+        id: String,
+        #[arg(help = TARGET_HELP)]
+        target: String,
     },
 }
 

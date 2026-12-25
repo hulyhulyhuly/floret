@@ -15,15 +15,17 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use chrono::{DateTime, Utc};
+use floret_core::CoreError;
 use floret_core::config::AppConfig;
+use floret_core::links::linked_notes;
 use floret_core::model::{CategoryName, Note, NoteColor, NoteId, display_order};
 use floret_core::storage::{AppDirs, DeleteMode, FsNoteStore, MAX_IMPORT_BYTES, NoteStore as _};
 
 use crate::error::{ErrorKind, ServiceError, ServiceResult};
 use crate::note_id::resolve_note_id;
 use crate::output::{
-    CategoryList, CategoryRow, Created, Deleted, Edited, Focused, Info, Layer, NoteDetail,
-    NoteList, NoteSummary, ShortIds, TileChanged,
+    CategoryList, CategoryRow, Created, Deleted, Edited, Focused, Info, Layer, LinkChanged,
+    LinkList, LinkRow, NoteDetail, NoteList, NoteSummary, ShortIds, TileChanged,
 };
 
 /// Environment variable that relocates every app folder (config, notes,
@@ -336,11 +338,24 @@ impl McpService {
     /// One note with its body; `query` is a full id or a unique prefix.
     pub fn get_note(&self, query: &str) -> ServiceResult<NoteDetail> {
         let (id, notes) = self.find(query)?;
-        let note = notes
-            .iter()
-            .find(|note| note.id == id)
-            .ok_or_else(|| ServiceError::not_found(format!("note {id} not found")))?;
+        let note = resolved(&notes, id)?;
         Ok(NoteDetail::new(note, ShortIds::for_notes(&notes)))
+    }
+
+    /// The notes linked with this one, in either direction. Links to notes that
+    /// are gone are left out, as in the app.
+    pub fn list_links(&self, query: &str) -> ServiceResult<LinkList> {
+        let (id, notes) = self.find(query)?;
+        let short_ids = ShortIds::for_notes(&notes);
+        let links: Vec<LinkRow> = linked_notes(&notes, id)
+            .iter()
+            .map(|linked| LinkRow::new(linked, short_ids))
+            .collect();
+        Ok(LinkList {
+            note: NoteSummary::new(resolved(&notes, id)?, short_ids),
+            total: links.len(),
+            links,
+        })
     }
 
     /// Every category with its note count, plus the uncategorized count.
@@ -597,6 +612,27 @@ impl McpService {
         })
     }
 
+    /// Links the note to the target, or changes the label of that link; see
+    /// [`Note::link_to`].
+    pub fn link_notes(
+        &self,
+        query: &str,
+        target_query: &str,
+        label: Option<&str>,
+    ) -> ServiceResult<LinkChanged> {
+        self.change_link(query, target_query, |note, target| {
+            Ok(note.link_to(target, label)?)
+        })
+    }
+
+    /// Takes the link from the note to the target back, but not one that leads
+    /// the other way.
+    pub fn unlink_notes(&self, query: &str, target_query: &str) -> ServiceResult<LinkChanged> {
+        self.change_link(query, target_query, |note, target| {
+            Ok(note.unlink_from(target))
+        })
+    }
+
     /// Selects the note in the running app and brings its main window up.
     /// Fails with [`ErrorKind::AppNotRunning`] when no app received it.
     pub fn focus_note(&self, query: &str) -> ServiceResult<Focused> {
@@ -664,6 +700,30 @@ impl McpService {
         self.on_library(|library| Ok(library.store.list()?))
     }
 
+    /// Lets `change` edit the note a link starts at, given the id of its target.
+    fn change_link(
+        &self,
+        query: &str,
+        target_query: &str,
+        change: impl Fn(&mut Note, NoteId) -> ServiceResult<bool>,
+    ) -> ServiceResult<LinkChanged> {
+        self.ensure_writable()?;
+        let listing = self.on_library(|library| Ok(library.store.list_all()?))?;
+        let id = resolve_note_id(query, listing.ids())?;
+        let target_id = resolve_note_id(target_query, listing.ids())?;
+        let notes = listing.into_notes_with(&[id, target_id])?;
+        let short_ids = ShortIds::for_notes(&notes);
+        let target = NoteSummary::new(resolved(&notes, target_id)?, short_ids);
+        let (stored, changed) = self.update_stored(id, |note| change(note, target_id))?;
+        let gui_notified = changed && self.notify(&ChangeEvent::Reload);
+        Ok(LinkChanged {
+            note: NoteSummary::new(&stored, short_ids),
+            target,
+            changed,
+            gui_notified,
+        })
+    }
+
     fn update_stored(
         &self,
         id: NoteId,
@@ -699,7 +759,7 @@ impl McpService {
     fn find(&self, query: &str) -> ServiceResult<(NoteId, Vec<Note>)> {
         let listing = self.on_library(|library| Ok(library.store.list_all()?))?;
         let id = resolve_note_id(query, listing.ids())?;
-        Ok((id, listing.into_notes_with(id)?))
+        Ok((id, listing.into_notes_with(&[id])?))
     }
 
     fn notify(&self, event: &ChangeEvent) -> bool {
@@ -707,6 +767,14 @@ impl McpService {
         tracing::debug!(?event, delivered, "notified the app");
         delivered
     }
+}
+
+/// The note among `notes` that a query was resolved to.
+fn resolved(notes: &[Note], id: NoteId) -> ServiceResult<&Note> {
+    notes
+        .iter()
+        .find(|note| note.id == id)
+        .ok_or_else(|| CoreError::NoteNotFound(id).into())
 }
 
 fn check_unmodified(note: &Note, expected: Option<DateTime<Utc>>) -> ServiceResult<()> {
@@ -760,6 +828,7 @@ pub fn append_body(body: &str, addition: &str, separator: &str) -> String {
 mod tests {
     use std::sync::{Arc, Mutex};
 
+    use floret_core::links::{LinkDirection, MAX_LABEL_CHARS};
     use floret_core::model::NoteKind;
     use floret_core::storage::{MOVED_MARKER_FILE_NAME, migrate_data_dir};
     use tempfile::TempDir;
@@ -1452,6 +1521,122 @@ mod tests {
     }
 
     #[test]
+    fn links_are_listed_from_both_ends() {
+        use LinkDirection::{Both, Incoming, Outgoing};
+
+        let (_home, service, _events) = service();
+        let [idea, plan, log] =
+            ["idea", "plan", "log"].map(|body| create(&service, body).summary.id);
+        let linked = |id: &str| -> Vec<(String, LinkDirection, Option<String>)> {
+            let list = service.list_links(id).expect("list");
+            assert_eq!(list.note.id, id);
+            assert_eq!(list.total, list.links.len());
+            list.links
+                .into_iter()
+                .map(|link| (link.note.id, link.direction, link.label))
+                .collect()
+        };
+        assert_eq!(linked(&idea), []);
+
+        service
+            .link_notes(&idea, &plan, Some("next"))
+            .expect("link");
+        service.link_notes(&log, &idea, None).expect("link");
+        let next = Some("next".to_owned());
+        assert_eq!(
+            linked(&idea),
+            [
+                (plan.clone(), Outgoing, next.clone()),
+                (log.clone(), Incoming, None),
+            ]
+        );
+        assert_eq!(linked(&plan), [(idea.clone(), Incoming, next.clone())]);
+
+        service.link_notes(&plan, &idea, None).expect("link back");
+        assert_eq!(linked(&plan), [(idea.clone(), Both, next)]);
+        service.unlink_notes(&idea, &plan).expect("unlink");
+        assert_eq!(
+            linked(&plan),
+            [(idea.clone(), Outgoing, None)],
+            "the link that leads the other way stays"
+        );
+
+        service.delete_note(&log, None).expect("delete");
+        service.delete_note(&plan, None).expect("delete");
+        assert_eq!(linked(&idea), []);
+    }
+
+    #[test]
+    fn linking_twice_only_changes_the_label() {
+        let (_home, service, events) = service();
+        // Read back once both exist, which may make the short ids longer.
+        let [note, target] = ["idea", "plan"]
+            .map(|body| create(&service, body).summary.id)
+            .map(|id| service.get_note(&id).expect("get").summary);
+        taken(&events);
+        let label = || {
+            service.list_links(&note.id).expect("list").links[0]
+                .label
+                .clone()
+        };
+
+        for (new_label, changed, stored) in [
+            (None, true, None),
+            (None, false, None),
+            (Some(" next "), true, Some("next")),
+            (None, false, Some("next")),
+            (Some("next"), false, Some("next")),
+            (Some("later"), true, Some("later")),
+            (Some(" "), true, None),
+        ] {
+            let linked = service
+                .link_notes(&note.id, &target.short_id, new_label)
+                .expect("link");
+            assert_eq!(linked.changed, changed, "{new_label:?}");
+            assert_eq!(linked.gui_notified, changed, "{new_label:?}");
+            assert_eq!((&linked.note, &linked.target), (&note, &target));
+            assert_eq!(label().as_deref(), stored, "{new_label:?}");
+        }
+        let unlinked = service.unlink_notes(&note.id, &target.id).expect("unlink");
+        assert!(unlinked.changed && unlinked.gui_notified);
+        let again = service.unlink_notes(&note.id, &target.id).expect("twice");
+        assert!(!again.changed && !again.gui_notified);
+
+        assert_eq!(taken(&events), vec![ChangeEvent::Reload; 5]);
+        let stored = service.get_note(&note.id).expect("get").summary;
+        assert_eq!(stored, note, "a link is not an edit");
+    }
+
+    #[test]
+    fn senseless_links_are_refused() {
+        let (_home, service, events) = service();
+        let [note, target] = ["idea", "plan"].map(|body| create(&service, body).summary.id);
+        taken(&events);
+        let long = "x".repeat(MAX_LABEL_CHARS + 1);
+        let unknown = NoteId::new().to_string();
+        let shared_prefix = &note[..4];
+
+        for (target, label, kind) in [
+            (note.as_str(), None, ErrorKind::InvalidInput),
+            (&target, Some(long.as_str()), ErrorKind::InvalidInput),
+            (&target, Some("a\nb"), ErrorKind::InvalidInput),
+            (&unknown, None, ErrorKind::NotFound),
+            (shared_prefix, None, ErrorKind::Ambiguous),
+        ] {
+            let error = service
+                .link_notes(&note, target, label)
+                .expect_err("refused");
+            assert_eq!(error.kind, kind, "{target} {label:?}");
+        }
+        for (note, target) in [(&unknown, &target), (&note, &unknown)] {
+            let error = service.unlink_notes(note, target).expect_err("unknown");
+            assert_eq!(error.kind, ErrorKind::NotFound);
+        }
+        assert_eq!(service.list_links(&note).expect("list").total, 0);
+        assert!(taken(&events).is_empty());
+    }
+
+    #[test]
     fn focusing_needs_a_running_app() {
         let (_home, service, events) = service();
         let note = create(&service, "focus me");
@@ -1498,12 +1683,15 @@ mod tests {
             read_only.delete_note(id, None).map(drop),
             read_only.open_tile(id, None).map(drop),
             read_only.close_tile(id).map(drop),
+            read_only.link_notes(id, id, None).map(drop),
+            read_only.unlink_notes(id, id).map(drop),
             read_only.focus_note(id).map(drop),
         ];
         for refusal in refusals {
             assert_eq!(refusal.expect_err("read-only").kind, ErrorKind::ReadOnly);
         }
         assert_eq!(read_only.get_note(id).expect("reads work").body, "existing");
+        assert_eq!(read_only.list_links(id).expect("reads work").total, 0);
         assert!(read_only.info().expect("info").read_only);
     }
 

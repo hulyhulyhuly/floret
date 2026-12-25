@@ -43,7 +43,7 @@ Follow these rules on every mutating operation:
    - Never create test notes in the user's real library. Set `FLORET_HOME=/path/to/sandbox` (or pass `--home <PATH>` / `--data-dir <PATH>`).
    - With `FLORET_HOME` set only for the agent, change notifications still reach the app serving the default library: add `--no-notify`.
 7. **Remember timestamp semantics.**
-   - Only `title` and `body` edits advance `updated_at`. Changing `category`, `color`, `pinned`, or `tile_open` preserves `updated_at`.
+   - Only `title` and `body` edits advance `updated_at`. Changing `category`, `color`, `pinned`, `tile_open`, or links preserves `updated_at`.
 
 ## 3. Note IDs, Colors, Categories, and Layers
 
@@ -51,6 +51,7 @@ Follow these rules on every mutating operation:
 - **Colors**: `yellow`, `green`, `blue`, `pink`, `purple`, `gray`.
 - **Categories**: Pass `""` (empty string) to clear a note's category or filter for uncategorized notes (`--uncategorized` in `floret-cli note list`). Category names are at most 64 characters and cannot contain path separators, `..`, or control characters.
 - **Tile layers**: `normal`, `always-on-top`, `desktop`.
+- **Links** (experimental): A link starts at one note and leads to another. Its `direction` is seen from the note you ask about: `outgoing`, `incoming`, or `both`. A label is one line of at most 32 characters; adding a link again without a label keeps the label, and `""` removes it. Removing a link leaves one that goes the other way. Tiles show links only if *Settings → Desktop Tiles → Experiments* is on; the tools and commands work without it.
 - **Size limit**: Note bodies, titles, and appended text are capped at 16 MiB (`16,777,216` bytes); so is the body that results from an append.
 
 ### Search syntax
@@ -82,6 +83,7 @@ Launch the stdio MCP server with `floret-cli [--home <PATH>] [--data-dir <PATH>]
 | `search_notes` | Structured search (see Search syntax above) | `query` (required), `category?`, `limit?` |
 | `get_note` | Read full note including Markdown `body` and `updated_at` | `id` (required) |
 | `list_categories` | List all categories with note counts + `uncategorized_count` | *(none)* |
+| `list_links` | List the notes linked with a note, with `direction` and `label` (experimental) | `id` (required) |
 
 ### Mutating & Desktop Tools (omitted when started with `--read-only`)
 
@@ -93,6 +95,8 @@ Launch the stdio MCP server with `floret-cli [--home <PATH>] [--data-dir <PATH>]
 | `delete_note` | Move note to OS trash (recoverable) | `id` (required), `if_unmodified_since?` |
 | `open_tile` | Open note as desktop tile, optionally setting window layer | `id` (required), `layer?` |
 | `close_tile` | Close note's desktop tile | `id` (required) |
+| `link_notes` | Link a note to another one, or change the label of that link (experimental) | `id` (required), `target_id` (required), `label?` |
+| `unlink_notes` | Remove the link from a note to another one (experimental) | `id` (required), `target_id` (required) |
 | `open_note` | Select note in running Floret app (`app_not_running` if unreachable) | `id` (required) |
 
 ### MCP Resources
@@ -147,6 +151,11 @@ floret-cli --json category delete <NAME>
 floret-cli --json tile list
 floret-cli --json tile open <ID> [--layer normal|always-on-top|desktop]
 floret-cli --json tile close <ID>
+
+# Links between notes (experimental)
+floret-cli --json link list <ID>
+floret-cli --json link add <ID> <TARGET> [--label <TEXT>]
+floret-cli --json link remove <ID> <TARGET>
 
 # MCP stdio server
 floret-cli mcp

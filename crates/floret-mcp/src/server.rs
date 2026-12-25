@@ -456,7 +456,7 @@ mod tests {
         let tools_list = phase1[2]["result"]["tools"]
             .as_array()
             .expect("tools array");
-        assert_eq!(tools_list.len(), 12);
+        assert_eq!(tools_list.len(), 15);
 
         assert_eq!(phase1[3]["id"], 4);
         assert!(phase1[3]["result"].get("isError").is_none());
@@ -766,6 +766,71 @@ mod tests {
         assert_eq!(
             tool_payload(&offline_resp[0])["error"]["code"],
             "app_not_running"
+        );
+    }
+
+    #[test]
+    fn link_tools_answer_like_the_command_line() {
+        let (_home, service, events) = test_service(false, true);
+        let [idea, plan] = ["idea", "plan"].map(|body| {
+            let new = crate::backend::NewNote {
+                body: body.into(),
+                ..crate::backend::NewNote::default()
+            };
+            service.create_note(new).expect("create").note.summary.id
+        });
+        // Read back once both exist, which may make the short ids longer.
+        let [idea, plan] = [idea, plan].map(|id| service.get_note(&id).expect("get").summary);
+        events.lock().expect("events").clear();
+
+        let ends = json!({ "id": idea.id, "target_id": plan.id });
+        let labelled = json!({ "id": idea.id, "target_id": plan.id, "label": "next" });
+        let calls = [
+            ("link_notes", labelled),
+            ("link_notes", ends.clone()),
+            ("list_links", json!({ "id": plan.id })),
+            ("unlink_notes", ends.clone()),
+            ("unlink_notes", ends),
+        ]
+        .map(|(name, arguments)| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            })
+            .to_string()
+        });
+        let payloads: Vec<Value> = send_batch(&service, &calls)
+            .iter()
+            .map(tool_payload)
+            .collect();
+
+        let changed = |changed: bool| {
+            json!({
+                "note": idea,
+                "target": plan,
+                "changed": changed,
+                "gui_notified": changed,
+            })
+        };
+        assert_eq!(
+            payloads,
+            [
+                changed(true),
+                changed(false),
+                json!({
+                    "note": plan,
+                    "links": [{ "direction": "incoming", "label": "next", "note": idea }],
+                    "total": 1,
+                }),
+                changed(true),
+                changed(false),
+            ]
+        );
+        assert_eq!(
+            *events.lock().expect("events"),
+            [ChangeEvent::Reload, ChangeEvent::Reload]
         );
     }
 

@@ -538,6 +538,7 @@ EOF
 floret-cli task list <id-or-prefix> --json
 floret-cli task toggle <id-or-prefix> 0 --if-unmodified-since <updated_at> --json
 floret-cli tile open <id-or-prefix> --layer always-on-top --json
+floret-cli link add <id-or-prefix> <target-id-or-prefix> --label next --json
 
 # Run as a stdio MCP server; AI tools do this themselves
 floret-cli mcp [--read-only]
@@ -552,6 +553,9 @@ floret-cli mcp [--read-only]
   note that was edited since you read it. An editor in the app with unsaved text
   still wins over a change made elsewhere (see
   [Cross-process concurrency](docs/ARCHITECTURE.md#cross-process-concurrency)).
+- **Links between notes** (experimental): `link list`, `link add` and `link remove`
+  work in any case, but tiles show links only if *Settings → Desktop Tiles →
+  Experiments* is on.
 
 **[docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md)** describes the setup of each AI tool
 and compares the CLI with the MCP server.

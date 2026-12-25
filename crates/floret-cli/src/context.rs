@@ -123,7 +123,19 @@ impl Context {
     pub fn resolve_note(&self, query: &str) -> CliResult<(NoteId, Vec<Note>)> {
         let listing = self.store.list_all()?;
         let id = resolve_note_id(query, listing.ids())?;
-        Ok((id, listing.into_notes_with(id)?))
+        Ok((id, listing.into_notes_with(&[id])?))
+    }
+
+    /// As [`Self::resolve_note`], for the two ends of a link.
+    pub fn resolve_link(
+        &self,
+        query: &str,
+        target_query: &str,
+    ) -> CliResult<(NoteId, NoteId, Vec<Note>)> {
+        let listing = self.store.list_all()?;
+        let id = resolve_note_id(query, listing.ids())?;
+        let target = resolve_note_id(target_query, listing.ids())?;
+        Ok((id, target, listing.into_notes_with(&[id, target])?))
     }
 }
 

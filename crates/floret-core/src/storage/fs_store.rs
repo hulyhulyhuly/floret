@@ -178,10 +178,14 @@ impl NoteListing {
         self.notes.iter().map(|note| note.id).chain(unreadable)
     }
 
-    /// The readable notes, or why `id` could not be read if it is one of the
-    /// others.
-    pub fn into_notes_with(self, id: NoteId) -> Result<Vec<Note>> {
-        match self.unreadable.into_iter().find(|note| note.id == id) {
+    /// The readable notes, or why one of `ids` could not be read if it is among
+    /// the others.
+    pub fn into_notes_with(self, ids: &[NoteId]) -> Result<Vec<Note>> {
+        match self
+            .unreadable
+            .into_iter()
+            .find(|note| ids.contains(&note.id))
+        {
             Some(note) => Err(note.error),
             None => Ok(self.notes),
         }
@@ -1939,13 +1943,13 @@ mod tests {
         assert_eq!(listing.ids().collect::<Vec<_>>(), vec![good.id, bad.id]);
         assert_eq!(listing.notes, vec![good.clone()]);
         assert!(matches!(
-            listing.into_notes_with(bad.id),
+            listing.into_notes_with(&[good.id, bad.id]),
             Err(CoreError::Io { .. })
         ));
         let notes = store
             .list_all()
             .expect("list")
-            .into_notes_with(good.id)
+            .into_notes_with(&[good.id])
             .expect("readable");
         assert_eq!(notes, store.list().expect("list"));
     }

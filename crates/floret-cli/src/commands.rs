@@ -4,6 +4,7 @@ use std::io::Read;
 
 use chrono::{DateTime, Utc};
 use floret_core::CoreError;
+use floret_core::links::linked_notes;
 use floret_core::markdown::{list_tasks, toggle_task_checkbox};
 use floret_core::model::{CategoryName, Note, NoteColor, NoteId, display_order};
 use floret_core::storage::{DeleteMode, MAX_IMPORT_BYTES, NoteStore as _};
@@ -12,14 +13,15 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::args::{
-    AppendArgs, CategoryCommand, Command, CreateArgs, ListArgs, NoteCommand, TaskCommand,
-    TileCommand, UpdateArgs,
+    AppendArgs, CategoryCommand, Command, CreateArgs, LinkCommand, ListArgs, NoteCommand,
+    TaskCommand, TileCommand, UpdateArgs,
 };
 use crate::context::{Context, NotifyMode, read_body_source, read_stdin_bounded};
 use crate::error::{CliError, CliResult, ErrorKind};
 use crate::output::{
-    NoteDetail, NoteSummary, Report, ShortIds, TaskView, VersionSummary, layer_name, note_line,
-    note_table, note_text, notified_suffix, task_table, time_text, version_table,
+    LinkView, NoteDetail, NoteSummary, Report, ShortIds, TaskView, VersionSummary, layer_name,
+    link_line, link_table, note_line, note_table, note_text, notified_suffix, task_table,
+    time_text, version_table,
 };
 
 /// Result of running one command: either a dual JSON/text report or verbatim
@@ -36,6 +38,7 @@ pub fn run(command: Command, ctx: &Context, stdin: &mut impl Read) -> CliResult<
         Command::Task(cmd) => cmd_task(cmd, ctx).map(CommandOutput::Report),
         Command::Category(cmd) => cmd_category(cmd, ctx).map(CommandOutput::Report),
         Command::Tile(cmd) => cmd_tile(cmd, ctx).map(CommandOutput::Report),
+        Command::Link(cmd) => cmd_link(cmd, ctx).map(CommandOutput::Report),
         Command::Mcp { .. } | Command::Setup(_) => {
             unreachable!("handled directly in main, without this context")
         }
@@ -725,7 +728,98 @@ fn cmd_tile(cmd: TileCommand, ctx: &Context) -> CliResult<Report> {
     }
 }
 
+// ----- link ------------------------------------------------------------
+
+fn cmd_link(cmd: LinkCommand, ctx: &Context) -> CliResult<Report> {
+    match cmd {
+        LinkCommand::List { id } => cmd_link_list(&id, ctx),
+        LinkCommand::Add { id, target, label } => cmd_link_add(&id, &target, label.as_deref(), ctx),
+        LinkCommand::Remove { id, target } => cmd_link_remove(&id, &target, ctx),
+    }
+}
+
+fn cmd_link_list(query: &str, ctx: &Context) -> CliResult<Report> {
+    let (id, notes) = ctx.resolve_note(query)?;
+    let short_ids = ShortIds::for_notes(&notes);
+    let links: Vec<LinkView> = linked_notes(&notes, id)
+        .iter()
+        .map(|linked| LinkView::new(linked, &short_ids))
+        .collect();
+    let text = link_table(&links);
+    let json = json!({
+        "note": NoteSummary::new(resolved(&notes, id)?, &short_ids),
+        "total": links.len(),
+        "links": links,
+    });
+    Ok(Report::new(json, text))
+}
+
+fn cmd_link_add(
+    query: &str,
+    target_query: &str,
+    label: Option<&str>,
+    ctx: &Context,
+) -> CliResult<Report> {
+    let (id, target_id, notes) = ctx.resolve_link(query, target_query)?;
+    let short_ids = ShortIds::for_notes(&notes);
+    let target = resolved(&notes, target_id)?;
+    let (stored, changed) = ctx
+        .store
+        .update_note::<CliError>(id, |note| Ok(note.link_to(target_id, label)?))?;
+    let verb = if changed { "linked" } else { "already linked" };
+    Ok(link_report(verb, &stored, target, changed, &short_ids, ctx))
+}
+
+fn cmd_link_remove(query: &str, target_query: &str, ctx: &Context) -> CliResult<Report> {
+    let (id, target_id, notes) = ctx.resolve_link(query, target_query)?;
+    let short_ids = ShortIds::for_notes(&notes);
+    let target = resolved(&notes, target_id)?;
+    let (stored, changed) = ctx
+        .store
+        .update_note::<CliError>(id, |note| Ok(note.unlink_from(target_id)))?;
+    let verb = if changed { "unlinked" } else { "not linked" };
+    let mut report = link_report(verb, &stored, target, changed, &short_ids, ctx);
+    if target.is_linked_to(id) {
+        let (from, to) = (short_ids.of(target_id), short_ids.of(id));
+        report.text.push_str(&format!(
+            "{from} links to {to}; `link remove {from} {to}` takes that link back\n"
+        ));
+    }
+    Ok(report)
+}
+
+/// Tells the app about a link, unless nothing changed, and describes the notes at
+/// both ends. `verb` says what happened.
+fn link_report(
+    verb: &str,
+    stored: &Note,
+    target: &Note,
+    changed: bool,
+    short_ids: &ShortIds,
+    ctx: &Context,
+) -> Report {
+    let gui_notified = changed && ctx.notify_best_effort(&InstanceMessage::Reload);
+    let note = NoteSummary::new(stored, short_ids);
+    let target = NoteSummary::new(target, short_ids);
+    let text = link_line(verb, &note, &target, gui_notified);
+    let json = json!({
+        "note": note,
+        "target": target,
+        "changed": changed,
+        "gui_notified": gui_notified,
+    });
+    Report::new(json, text)
+}
+
 // ----- helpers ---------------------------------------------------------
+
+/// The note among `notes` that a query was resolved to.
+fn resolved(notes: &[Note], id: NoteId) -> CliResult<&Note> {
+    notes
+        .iter()
+        .find(|note| note.id == id)
+        .ok_or_else(|| CoreError::NoteNotFound(id).into())
+}
 
 fn check_unmodified(note: &Note, expected: Option<DateTime<Utc>>) -> CliResult<()> {
     if let Some(expected) = expected

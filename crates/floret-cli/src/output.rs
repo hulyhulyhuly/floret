@@ -8,6 +8,7 @@
 use std::io::{self, Write};
 
 use chrono::{DateTime, Utc};
+use floret_core::links::{LinkDirection, LinkedNote};
 use floret_core::markdown::TaskItem;
 use floret_core::model::{Note, NoteColor, NoteId};
 use floret_core::storage::NoteVersion;
@@ -184,6 +185,24 @@ impl From<TaskItem> for TaskView {
     }
 }
 
+/// A note at the other end of a link, as listed by `link list`.
+#[derive(Debug, Serialize)]
+pub struct LinkView {
+    pub direction: LinkDirection,
+    pub label: Option<String>,
+    pub note: NoteSummary,
+}
+
+impl LinkView {
+    pub fn new(linked: &LinkedNote<'_>, short_ids: &ShortIds) -> Self {
+        Self {
+            direction: linked.direction,
+            label: linked.label.map(str::to_owned),
+            note: NoteSummary::new(linked.note, short_ids),
+        }
+    }
+}
+
 // ----- Plain-text views ------------------------------------------------
 
 /// One line per note, in columns.
@@ -308,6 +327,52 @@ pub fn task_table(tasks: &[TaskView]) -> String {
         .collect()
 }
 
+/// One line per linked note, in columns.
+pub fn link_table(links: &[LinkView]) -> String {
+    if links.is_empty() {
+        return "No links.\n".to_owned();
+    }
+    let id_width = column_width("ID", links.iter().map(|link| link.note.short_id.as_str()));
+    let label_width = column_width(
+        "LABEL",
+        links
+            .iter()
+            .map(|link| link.label.as_deref().unwrap_or("-")),
+    );
+    let mut text = format!(
+        "{:id_width$}  {:9}  {:label_width$}  TITLE\n",
+        "ID", "DIRECTION", "LABEL"
+    );
+    for link in links {
+        text.push_str(&format!(
+            "{:id_width$}  {:9}  {:label_width$}  {}\n",
+            link.note.short_id,
+            direction_name(link.direction),
+            link.label.as_deref().unwrap_or("-"),
+            link.note.display_title(),
+        ));
+    }
+    text
+}
+
+/// `<verb> <short id> <title> -> <short id> <title>`, plus whether the app was
+/// told.
+pub fn link_line(
+    verb: &str,
+    note: &NoteSummary,
+    target: &NoteSummary,
+    gui_notified: bool,
+) -> String {
+    format!(
+        "{verb} {} {} -> {} {}{}\n",
+        note.short_id,
+        note.display_title(),
+        target.short_id,
+        target.display_title(),
+        notified_suffix(gui_notified)
+    )
+}
+
 pub fn color_name(color: NoteColor) -> &'static str {
     match color {
         NoteColor::Yellow => "yellow",
@@ -324,6 +389,14 @@ pub fn layer_name(layer: Layer) -> &'static str {
         Layer::Normal => "normal",
         Layer::AlwaysOnTop => "always-on-top",
         Layer::Desktop => "desktop",
+    }
+}
+
+fn direction_name(direction: LinkDirection) -> &'static str {
+    match direction {
+        LinkDirection::Outgoing => "outgoing",
+        LinkDirection::Incoming => "incoming",
+        LinkDirection::Both => "both",
     }
 }
 
@@ -417,6 +490,20 @@ mod tests {
             assert_eq!(
                 serde_json::to_value(color).expect("json"),
                 color_name(color)
+            );
+        }
+    }
+
+    #[test]
+    fn direction_names_match_their_json() {
+        for direction in [
+            LinkDirection::Outgoing,
+            LinkDirection::Incoming,
+            LinkDirection::Both,
+        ] {
+            assert_eq!(
+                serde_json::to_value(direction).expect("json"),
+                direction_name(direction)
             );
         }
     }
