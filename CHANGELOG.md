@@ -67,7 +67,8 @@ notes, or as paper tiles on the desktop. It runs on Windows, macOS and Linux.
 **Installing and updating**
 
 - An installer for Windows that needs no administrator rights, a portable version,
-  a disk image for macOS, and an archive with an install script for Linux.
+  a disk image for Macs with Apple silicon, and an archive with an install script for
+  Linux.
 - Floret looks for new versions once a day, unless you switch that off, and
   installs one when you say so. Every update is signed.
 - Two add-ons that you can choose in the Windows installer or, on every system, in

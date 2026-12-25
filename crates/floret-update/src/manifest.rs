@@ -342,8 +342,9 @@ mod tests {
     fn this_platform_is_one_that_releases_have() {
         let platform = current_platform();
         assert!(
-            ["windows-x64", "macos-arm64", "macos-x64", "linux-x64"].contains(&platform.as_str())
-                || cfg!(all(target_os = "linux", target_arch = "aarch64")),
+            ["windows-x64", "macos-arm64", "linux-x64"].contains(&platform.as_str())
+                // Without a package, but people build Floret there, and CI may run there.
+                || ["macos-x64", "linux-arm64"].contains(&platform.as_str()),
             "{platform}"
         );
     }

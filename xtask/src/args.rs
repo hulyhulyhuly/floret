@@ -195,12 +195,12 @@ mod tests {
     #[test]
     fn package_takes_values_in_both_spellings() {
         let expected = Command::Package(PackageOptions {
-            target: Some(Target::MacosX64),
+            target: Some(Target::MacosArm64),
             out: Some("dist".into()),
         });
         for line in [
-            "package --target x86_64-apple-darwin --out dist",
-            "package --out=dist --target=x86_64-apple-darwin",
+            "package --target aarch64-apple-darwin --out dist",
+            "package --out=dist --target=aarch64-apple-darwin",
         ] {
             assert_eq!(parse_line(line).unwrap(), expected);
         }

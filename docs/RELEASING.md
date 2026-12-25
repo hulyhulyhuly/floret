@@ -79,10 +79,10 @@ gh variable set MACOS_RUNNER --body macos-15-intel
 gh variable delete MACOS_RUNNER    # back to the usual ones
 ```
 
-This applies to new runs: the checks of pull requests, and the package for Apple
-silicon. An Intel Mac can build that package but not start it, which the workflow
-says in a warning. So rehearse such a release, and try the package of the rehearsal
-on a Mac with Apple silicon before you set the tag.
+This applies to new runs: the checks of pull requests, and the package for macOS. An
+Intel Mac can build that package but not start it, because it is for Apple silicon;
+the workflow says so in a warning. So rehearse such a release, and try the package of
+the rehearsal on a Mac with Apple silicon before you set the tag.
 
 The variable has to name one of GitHub's own machines, never a self-hosted one.
 
@@ -130,7 +130,7 @@ If the rehearsal had no key, it has no `latest.json`, and there is nothing to tr
 ## Checking afterwards
 
 - The [latest release](https://github.com/hulyhulyhuly/floret/releases/latest) is
-  the new one and has ten files: seven packages, `latest.json`,
+  the new one and has eight files: five packages, `latest.json`,
   `latest.json.sig` and `SHA256SUMS`.
 - An installed copy of the version before finds the update and installs it. Try
   this on at least one computer.
