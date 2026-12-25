@@ -96,7 +96,8 @@ jobs:
 
   check-and-test:
     name: check & test (${{ matrix.os }})
-    runs-on: ${{ matrix.runner }}
+    # MACOS_RUNNER: see "When GitHub has no Mac free" in docs/RELEASING.md.
+    runs-on: ${{ matrix.os == 'macOS' && vars.MACOS_RUNNER || matrix.runner }}
     concurrency:
       group: ${{ github.workflow }}-test-${{ matrix.os }}-${{ github.event.pull_request.number || github.ref }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
