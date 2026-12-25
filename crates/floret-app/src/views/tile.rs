@@ -1188,7 +1188,7 @@ impl TileView {
             )
     }
 
-    fn render_body(&self, note: &Note, cx: &mut Context<Self>) -> AnyElement {
+    fn render_body(&self, note: &Note, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         if let Some(editor) = &self.editor {
             return div()
                 .size_full()
@@ -1214,7 +1214,12 @@ impl TileView {
                 });
             });
             self.prepared
-                .view("tile-preview", config.render_raw_html, Some(on_toggle))
+                .view(
+                    "tile-preview",
+                    config.render_raw_html,
+                    Some(on_toggle),
+                    window,
+                )
                 .scrollable(true)
                 .size_full()
                 .px_3()
@@ -1288,7 +1293,7 @@ impl Render for TileView {
                         .when(!editing, |this| {
                             this.capture_any_mouse_down(cx.listener(Self::on_body_mouse_down))
                         })
-                        .child(self.render_body(&note, cx)),
+                        .child(self.render_body(&note, window, cx)),
                 )
             })
             .into_any_element()

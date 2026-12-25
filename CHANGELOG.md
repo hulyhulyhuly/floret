@@ -8,6 +8,11 @@ The section of a version is also the text of its release on GitHub.
 
 ## [Unreleased]
 
+### Fixed
+
+- Tables no longer break the longest text of a column into two lines when the UI scale
+  is not 100 %.
+
 ## [1.0.0] - 2026-12-25
 
 The first release. Floret keeps your notes as Markdown files on your own disk, and
