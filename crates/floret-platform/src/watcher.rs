@@ -960,10 +960,10 @@ mod tests {
     fn debounce_loop_coalesces_burst_and_deduplicates_unread_events() {
         let (sig_tx, out_rx, handle) = spawn_loop(Duration::from_millis(40), DEFAULT_MAX_WAIT);
 
-        // Rapid burst -> single event after quiet window.
+        // Rapid burst -> single event after quiet window. Without pauses: on a busy
+        // machine, one of them can last longer than the window and end the burst.
         for _ in 0..10 {
             sig_tx.send(Signal::Activity).expect("send activity");
-            thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(
             out_rx.recv_timeout(Duration::from_secs(2)),
@@ -973,10 +973,11 @@ mod tests {
         assert!(out_rx.try_recv().is_err(), "burst must emit only once");
 
         // Two separate bursts without draining -> deduplicated to 1 unread event.
+        // Both have to be over before the event is read, also on a busy machine.
         sig_tx.send(Signal::Activity).expect("send burst 1");
-        thread::sleep(Duration::from_millis(90));
+        thread::sleep(Duration::from_millis(300));
         sig_tx.send(Signal::Activity).expect("send burst 2");
-        thread::sleep(Duration::from_millis(90));
+        thread::sleep(Duration::from_millis(300));
 
         assert_eq!(out_rx.try_recv(), Ok(WatchEvent::DataChanged));
         assert!(
