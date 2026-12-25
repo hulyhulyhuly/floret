@@ -2,9 +2,9 @@
 //! that fits here: it moves no windows, and tells their place in logical pixels,
 //! which are of different sizes on screens with different scales.
 //!
-//! Like the functions of [`crate::window_ext`], [`placement`] and [`move_window`]
-//! must be called on the main thread, and not inside a GPUI update: a window that is
-//! moved is told so at once.
+//! Like the functions of [`crate::window_ext`], these must be called on the main
+//! thread, and [`placement`] and [`move_window`] not inside a GPUI update: a window
+//! that is moved is told so at once.
 
 use raw_window_handle::RawWindowHandle;
 
@@ -99,28 +99,32 @@ pub unsafe fn move_window(
     }
 }
 
-/// What the user holds down right now, wherever the pointer is.
+/// What the user is doing right now, wherever the pointer is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Held {
-    /// The mouse button that windows are dragged with.
+pub struct UserInput {
+    /// The mouse button that windows are dragged with is held.
     pub button: bool,
-    /// Option on macOS.
+    /// Alt is held, or Option on macOS.
     pub alt: bool,
+    /// The system is moving or resizing one of our windows for the user. On Windows,
+    /// that goes on for a moment after the button is up, and only then is the window
+    /// in its last place. Never on macOS, where it is there before the button is up.
+    pub in_move_loop: bool,
 }
 
-/// What the user holds down. Nothing on Linux, where no program is told.
-pub fn held() -> Held {
+/// What the user is doing. Nothing on Linux, where no program is told.
+pub fn user_input() -> UserInput {
     #[cfg(target_os = "windows")]
     {
-        win32::held()
+        win32::user_input()
     }
     #[cfg(target_os = "macos")]
     {
-        appkit::held()
+        appkit::user_input()
     }
     #[cfg(target_os = "linux")]
     {
-        Held::default()
+        UserInput::default()
     }
 }
 
@@ -228,16 +232,17 @@ mod win32 {
     use windows_sys::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     };
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, VIRTUAL_KEY, VK_LBUTTON, VK_MENU, VK_RBUTTON,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, GetWindowRect, HWND_TOP, SM_SWAPBUTTON, SWP_NOACTIVATE, SWP_NOSIZE,
-        SWP_NOZORDER, SetWindowPos,
+        GUI_INMOVESIZE, GUITHREADINFO, GetGUIThreadInfo, GetSystemMetrics, GetWindowRect, HWND_TOP,
+        SM_SWAPBUTTON, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
     };
 
-    use super::{Held, Placement, ScreenRect};
+    use super::{Placement, ScreenRect, UserInput};
     use crate::Result;
     use crate::window_ext::win32::hwnd;
 
@@ -288,17 +293,36 @@ mod win32 {
         Ok(if is_known { rect } else { outer })
     }
 
-    pub(super) fn held() -> Held {
+    pub(super) fn user_input() -> UserInput {
         // The highest bit, which makes the number negative, says that it is down.
         // SAFETY: plain call.
         let is_down = |key: VIRTUAL_KEY| unsafe { GetAsyncKeyState(i32::from(key)) } < 0;
         // That function takes no notice of swapped buttons.
         // SAFETY: plain call.
         let is_swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
-        Held {
+        UserInput {
             button: is_down(if is_swapped { VK_RBUTTON } else { VK_LBUTTON }),
             alt: is_down(VK_MENU),
+            in_move_loop: in_move_loop(),
         }
+    }
+
+    /// Whether the system moves or resizes a window of this thread for the user.
+    fn in_move_loop() -> bool {
+        let mut info = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            flags: 0,
+            hwndActive: ptr::null_mut(),
+            hwndFocus: ptr::null_mut(),
+            hwndCapture: ptr::null_mut(),
+            hwndMenuOwner: ptr::null_mut(),
+            hwndMoveSize: ptr::null_mut(),
+            hwndCaret: ptr::null_mut(),
+            rcCaret: EMPTY,
+        };
+        // SAFETY: read-only query; `info` outlives it. If it fails, no flag is set.
+        unsafe { GetGUIThreadInfo(GetCurrentThreadId(), &mut info) };
+        info.flags & GUI_INMOVESIZE != 0
     }
 
     pub(super) fn placement(handle: RawWindowHandle) -> Result<Placement> {
@@ -356,14 +380,15 @@ mod appkit {
     use objc2_foundation::{NSPoint, NSRect};
     use raw_window_handle::RawWindowHandle;
 
-    use super::{Held, Placement, ScreenRect};
+    use super::{Placement, ScreenRect, UserInput};
     use crate::window_ext::appkit::{main_thread, window_of};
     use crate::{PlatformError, Result};
 
-    pub(super) fn held() -> Held {
-        Held {
+    pub(super) fn user_input() -> UserInput {
+        UserInput {
             button: NSEvent::pressedMouseButtons() & 1 != 0,
             alt: NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Option),
+            in_move_loop: false,
         }
     }
 

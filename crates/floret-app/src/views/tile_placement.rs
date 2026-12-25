@@ -5,14 +5,13 @@
 //! GPUI moves no windows, so both work through [`floret_platform::placement`], and
 //! only on Windows and macOS.
 
-use std::mem;
 use std::time::Duration;
 
 use floret_core::links::linked_notes;
 use floret_core::model::{NoteId, NoteKind};
-use floret_platform::placement::{self, Held, ScreenRect};
+use floret_platform::placement::{self, ScreenRect, UserInput};
 use floret_platform::window_ext::{self, RawWindowHandle};
-use gpui_kit::{App, AsyncWindowContext, Context, Pixels, Size, Subscription, Task, Window};
+use gpui_kit::{App, AsyncWindowContext, Window, px};
 
 use crate::state::FloretAppGlobal;
 use crate::views::tile::restore_tile_window;
@@ -22,7 +21,7 @@ const TILE_GAP: f64 = 8.;
 /// How far a tile moves by itself when it is let go.
 const SNAP_REACH: f64 = 10.;
 /// How often to look whether the user has let go of a tile.
-const RELEASE_CHECK_INTERVAL: Duration = Duration::from_millis(30);
+const DRAG_CHECK_INTERVAL: Duration = Duration::from_millis(30);
 
 /// The windows of all open tiles but the one of `id`, for what GPUI cannot do.
 pub(super) fn other_tiles(id: NoteId, cx: &mut App) -> Vec<(NoteId, RawWindowHandle)> {
@@ -120,53 +119,44 @@ unsafe fn arrange_beside(
 
 // ----- Snapping ------------------------------------------------------------
 
-/// Lines a tile up with what is near when the user lets go of it. An experiment, off
-/// by default ([`AppConfig::tile_snapping`](floret_core::config::AppConfig::tile_snapping)).
-pub(crate) struct TileSnapping {
-    note_id: NoteId,
-    /// Tells moving the tile from resizing it.
-    size: Size<Pixels>,
-    /// Waits until the user lets go; the next move replaces it.
-    release: Option<Task<()>>,
-    _subscription: Subscription,
-}
-
-impl TileSnapping {
-    pub(crate) fn new(note_id: NoteId, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self {
-            note_id,
-            size: window.viewport_size(),
-            release: None,
-            _subscription: cx.observe_window_bounds(window, Self::on_bounds_changed),
-        }
+/// Lines up the tile of `id`, the one of `window`, with what is near when the user lets
+/// go of it. An experiment, off by default
+/// ([`AppConfig::tile_snapping`](floret_core::config::AppConfig::tile_snapping)).
+///
+/// To be called when they press the mouse button on the tile, which is how a drag begins.
+/// Its moves would not tell: Windows can be set to move a window only once, at the end,
+/// and then nothing distinguishes that from a move by another program.
+pub(super) fn snap_after_drag(id: NoteId, window: &mut Window, cx: &mut App) {
+    if !FloretAppGlobal::state(cx).read(cx).config().tile_snapping {
+        return;
     }
-
-    fn on_bounds_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let size = window.viewport_size();
-        let is_move = mem::replace(&mut self.size, size) == size;
-        let is_on = FloretAppGlobal::state(cx).read(cx).config().tile_snapping;
-        self.release = None;
-        // Without the button, it is the keyboard or another program that moves the
-        // tile, and they mean what they say.
-        if !is_on || !is_move || !placement::held().button {
-            return;
-        }
-        let id = self.note_id;
-        self.release = Some(cx.spawn_in(window, async move |_, cx| {
-            if !button_released(cx).await.alt {
+    let before = window.bounds();
+    window
+        .spawn(cx, async move |cx| {
+            let input = drag_ended(cx).await;
+            let is_moved = cx.update(|window, _| {
+                let now = window.bounds();
+                // Another size means that the tile was resized, or dropped where the
+                // system does that. A screen with another scale changes it, too, but
+                // by less than a pixel.
+                let grown = now.size - before.size;
+                let is_same_size = grown.width.abs() < px(1.) && grown.height.abs() < px(1.);
+                now.origin != before.origin && is_same_size
+            });
+            if is_moved.unwrap_or(false) && !input.alt {
                 snap(id, cx);
             }
-        }));
-    }
+        })
+        .detach();
 }
 
-/// Waits until the user lets go of the mouse button. Tells what is still held then.
-async fn button_released(cx: &AsyncWindowContext) -> Held {
+/// Waits until the user lets go of the mouse button. Tells what else they are doing then.
+async fn drag_ended(cx: &AsyncWindowContext) -> UserInput {
     loop {
-        cx.background_executor().timer(RELEASE_CHECK_INTERVAL).await;
-        let held = placement::held();
-        if !held.button {
-            return held;
+        cx.background_executor().timer(DRAG_CHECK_INTERVAL).await;
+        let input = placement::user_input();
+        if !input.button && !input.in_move_loop {
+            return input;
         }
     }
 }
