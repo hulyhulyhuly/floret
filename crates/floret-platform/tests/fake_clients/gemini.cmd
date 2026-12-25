@@ -1,6 +1,8 @@
 rem Stands in for `gemini`.
 set "state=%~dp0gemini.txt"
->>"%~dp0calls.log" echo gemini %*
+rem Not one log for all tools: they run at the same time, and while one appends to
+rem a file, the others cannot.
+>>"%~dp0gemini-calls.log" echo gemini %*
 goto %~2
 
 :list

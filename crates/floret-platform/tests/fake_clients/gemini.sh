@@ -1,7 +1,7 @@
 # Stands in for `gemini`. Uses nothing but the shell: its PATH has only this folder.
 here=${0%/*}
 state=$here/gemini.txt
-echo "gemini $*" >>"$here/calls.log"
+echo "gemini $*" >>"$here/gemini-calls.log"
 case "$2" in
 list)
     if [ ! -s "$state" ]; then

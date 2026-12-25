@@ -1,6 +1,8 @@
 rem Stands in for `claude`.
 set "state=%~dp0claude.txt"
->>"%~dp0calls.log" echo claude %*
+rem Not one log for all tools: they run at the same time, and while one appends to
+rem a file, the others cannot.
+>>"%~dp0claude-calls.log" echo claude %*
 goto %~2
 
 :get

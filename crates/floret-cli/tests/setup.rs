@@ -384,10 +384,14 @@ fn clients_are_registered_and_removed() {
     assert_eq!(added[0], ("claude-code".into(), "registered".into(), false));
     assert_eq!(added[1..], all("registered", true)[1..]);
     assert_eq!(statuses(&["mcp", "status"]), all("registered", false));
-    let calls = std::fs::read_to_string(setup.at("tools").join("calls.log")).expect("log");
-    assert!(calls.contains("claude mcp add --scope user floret -- "));
-    assert!(calls.contains("codex mcp add floret -- "));
-    assert!(calls.contains("gemini mcp add --scope user floret "));
+    for (log, call) in [
+        ("claude-calls.log", "claude mcp add --scope user floret -- "),
+        ("codex-calls.log", "codex mcp add floret -- "),
+        ("gemini-calls.log", "gemini mcp add --scope user floret "),
+    ] {
+        let calls = std::fs::read_to_string(setup.at("tools").join(log)).expect(log);
+        assert!(calls.contains(call), "{calls}");
+    }
 
     // A second copy takes over, and the first one then has nothing to remove.
     let second = setup.install("second copy");
