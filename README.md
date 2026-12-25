@@ -92,6 +92,12 @@ and see [Install](#install) for what to do with it.
 - **Quick notes**: a small capture window, opened from the tray, a global
   shortcut or `Ctrl/Cmd+Shift+N`, with the note's color and category in its
   header. A quick note you leave empty is discarded when its window closes.
+- **Experiments** (off until you switch them on under *Settings → Desktop Tiles*):
+  - *Links between tiles*: drag the link icon at the bottom of a tile onto another
+    one. Linked tiles light up together and open each other, and the menu of the
+    icon gathers them side by side.
+  - *Snapping tiles*: a tile that you let go near another one, or near the edge of
+    the screen, lines up with it.
 
 ### Local-first, plain-file storage
 
@@ -183,6 +189,8 @@ These are deliberate choices, not oversights:
 | Tile *always on top* | ✅ | ✅ | ❌ | ❌ |
 | Tile *pinned to desktop* | ✅ | ✅ | ❌ | ❌ |
 | Tiles hidden from taskbar | ✅ | ✅ ¹ | ❌ | ❌ |
+| Linking tiles (experimental) | ✅ | ✅ | ✅ in the menu | ✅ in the menu |
+| Gathering and snapping tiles (experimental) | ✅ | ✅ | ❌ | ❌ |
 | System tray | ✅ | ✅ menu bar | ✅ SNI ² | ✅ SNI ² |
 | Global shortcuts | ✅ | ✅ | ✅ | ⚠️ XWayland focus only ³ |
 | Launch at login | ✅ `HKCU\…\Run` | ✅ LaunchAgent | ✅ XDG autostart | ✅ XDG autostart |

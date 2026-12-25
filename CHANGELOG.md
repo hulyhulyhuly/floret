@@ -8,6 +8,23 @@ The section of a version is also the text of its release on GitHub.
 
 ## [Unreleased]
 
+### Added
+
+**Experiments**, which are off until you switch them on under *Settings → Desktop
+Tiles*:
+
+- Links between tiles: drag the link icon at the bottom of a tile onto another one.
+  Linked tiles light up together and open each other. A click on the icon links
+  tiles without dragging, and gathers the linked ones side by side (Windows and
+  macOS).
+- Snapping tiles: a tile that you let go near another one, or near the edge of the
+  screen, lines up with it (Windows and macOS).
+
+**For scripts and AI tools**
+
+- `floret-cli link` and the MCP tools `list_links`, `link_notes` and `unlink_notes`
+  work with links between notes (experimental).
+
 ## [1.0.0] - 2026-12-25
 
 The first release. Floret keeps your notes as Markdown files on your own disk, and

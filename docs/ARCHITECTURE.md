@@ -111,6 +111,7 @@ compiled only once.
 | `config` | `AppConfig` persisted as JSON. Every field is `#[serde(default)]`, so older files keep loading. `schema_version` tracks the format. Values are clamped (`sanitized`) on load, and fields are read one by one, so an invalid value resets only itself (the GUI backs the file up first). A file that is not a JSON object, or a non-string `data_dir_override`, is an error, never a silent reset. |
 | `search` | `SearchQuery` (the search syntax shared by the sidebar, the CLI and the MCP server), `extract_tags` and `collect_tags` for inline `#tag` and front matter `tags:`, and `toggle_tag_in_query`. |
 | `fuzzy` | `fuzzy_score`, the dependency-free subsequence matcher behind the command palette. |
+| `links` | Experimental. `NoteLink`, stored with the note it starts at; `linked_notes`, which finds both directions among all notes and leaves out links to notes that are gone; and what a link may be. Links are metadata: no `updated_at`, no history. |
 | `markdown` | `parse_options()` (GFM plus front matter), `derive_title`, `excerpt`, `word_count` (CJK-aware), `list_tasks`, `task_progress`, `toggle_task_checkbox` (a byte-exact edit), `extract_local_images`, and the `format` submodule behind the editor toolbar (`apply_format`, `FormatAction`). |
 | `i18n` | `Locale` (`en`, `zh-TW`, `zh-CN`) and `TextKey`, a compile-time translation table in which every key must name all three translations or the crate does not build. Tags match `gpui-component`'s own locale keys. |
 | `error` | `CoreError`, which carries the offending path for every I/O and JSON failure. |
@@ -123,8 +124,8 @@ compiled only once.
 <data dir>/
 ├── notes/<uuid>.md       Markdown body only, readable by any editor
 ├── meta/<uuid>.json      sidecar: kind, color, geometry, always_on_top, category,
-│                         pinned, tile_open, shaded, title_override, created_at,
-│                         updated_at, body_hash, schema_version
+│                         pinned, tile_open, shaded, title_override, links,
+│                         created_at, updated_at, body_hash, schema_version
 ├── images/<uuid>.<ext>   pasted or imported images (png, jpg, jpeg, webp, gif, svg)
 ├── history/<uuid>.jsonl  earlier texts of a note, one JSON object per line
 ├── categories.json       category names, so empty categories persist
@@ -316,6 +317,7 @@ implementation.
 | `environment` | `PATH` of the process, for the app also with what the registry has added since; finds and runs programs without a window | `PATH` of the login shell; finds and runs programs without a terminal | Same as macOS |
 | `hotkey` | `global-hotkey` (`RegisterHotKey`) | `global-hotkey` (Carbon hotkeys) | `global-hotkey` with X11 key grabs. Under Wayland it works only for XWayland-focused windows. |
 | `locale` | `GetUserPreferredUILanguages`, then `GetUserDefaultLocaleName`, then POSIX variables | POSIX variables if a terminal set them, else `NSLocale.preferredLanguages` | The `LANGUAGE` list, then the first set of `LC_ALL`, `LC_MESSAGES` and `LANG`; nothing if that one is `C`, `POSIX` or unset |
+| `placement` | Where windows are (`DWMWA_EXTENDED_FRAME_BOUNDS`, without the invisible borders; physical pixels) and moving them (`SetWindowPos`), which GPUI does not do. The geometry itself is in pure functions: `beside` for gathering, `snapped` for lining up | `NSWindow.frame` and `setFrameTopLeftPoint`, turned around to count from the top; points | Unsupported: Wayland tells no program where its windows are |
 | `registry` | The few registry calls behind `autostart` and `command_line`; private to the crate | Not compiled | Not compiled |
 | `reopen` | No-op: a second start goes through `single_instance` | Makes GPUI's `on_reopen` (Dock icon clicked, app opened again from Finder) also fire while a tile is visible, by wrapping `applicationShouldHandleReopen:hasVisibleWindows:` of its app delegate | No-op, as on Windows |
 | `single_instance` | Session-local named mutex (`Local\<key>`) elects the primary; messages travel over a named pipe whose name carries the session id | `flock` on `<dir>/<key>.lock` elects the primary; messages travel over a Unix socket `<dir>/<key>.sock` | Same as macOS, with `<dir>` = `$XDG_RUNTIME_DIR` or the temp dir |
@@ -553,6 +555,8 @@ matrix.
 | `NoteEditorPane` | `views/editor.rs` | — | Shared by the main window, tiles and quick notes: debounced auto-save, image paste and, in the main window, the formatting toolbar. |
 | `MarkdownPreviewPane` | `views/preview.rs` | — | Renders whatever source its host pushes, so Split mode updates while you type. |
 | `TileView` | `views/tile.rs` | `Tile(NoteId)` | Desktop tile: color, layer toggles, opacity, task progress badge, roll-up to the header bar, inline editing on double-click, and geometry saved shortly after each move or resize. Titles and categories are changed in the main window. |
+| `LinkStrip` | `views/tile_links.rs` | — | Experimental. The strip at the bottom of a tile with the link handle and a chip for each linked note, and the frames that linked tiles get. What tiles have to know about each other for that is in one shared `TileLinks`. While the handle is dragged, `window_ext::window_at` tells which tile the pointer is on. |
+| `TileSnapping`, `gather_linked_tiles` | `views/tile_placement.rs` | — | Experimental. Where tiles stand: lines one up when the user lets go of it, and puts those of linked notes side by side. |
 | `QuickNoteView` | `views/notepad.rs` | `QuickNote` (several allowed) | Capture window with the note's color and category in its header. It drops its note on close if nothing was written. |
 | `color_orb` | `views/color_orb.rs` | — | The one-dot color picker in the headers of tiles and quick notes. Its palette opens on hover, on a click or from the keyboard. It never covers the dot, and the buttons beside it only if clicked open in a rolled-up tile that is too narrow for the palette to fit over the title. |
 | `SettingsView` | `views/settings.rs` | `Settings` | Pages: General, Appearance, Editor, Desktop Tiles, Shortcuts, Integrations, Storage. |
