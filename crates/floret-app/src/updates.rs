@@ -270,6 +270,13 @@ impl Updates {
                 UpdateStatus::Ready(release)
             }
             Err(UpdateError::Cancelled) => UpdateStatus::Available(release),
+            // Only trying it tells. Trying again would not help, so from now on
+            // the user is told how to update by hand.
+            Err(UpdateError::NotReplaceable(reason)) => {
+                tracing::warn!(%reason, "this copy cannot replace itself");
+                self.installation = Err(reason);
+                UpdateStatus::Available(release)
+            }
             Err(error) => failed(release, error),
         };
         cx.notify();
@@ -489,6 +496,16 @@ mod tests {
             status_after(unreachable()),
             UpdateStatus::Failed(Some(_), _)
         ));
+
+        let read_only = NotReplaceable::ReadOnly("Program Files".into());
+        assert!(matches!(
+            status_after(read_only.clone().into()),
+            UpdateStatus::Available(_)
+        ));
+        cx.update(|cx| {
+            let updates = Updates::global(cx).read(cx);
+            assert_eq!(updates.obstacle(), Some(&read_only), "update by hand");
+        });
     }
 
     #[test]

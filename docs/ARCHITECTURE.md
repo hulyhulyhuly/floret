@@ -17,7 +17,8 @@ contributors. For using Floret, see the [README](../README.md).
    GPUI-free code, so `cargo test --workspace` runs on a headless CI runner
    with no display server.
 4. **No `#[cfg(target_os)]` in the app.** Per-OS behavior sits behind small,
-   identical-everywhere contracts in `floret-platform`.
+   identical-everywhere contracts in `floret-platform` and, for replacing an
+   installed copy, in `floret-update`.
 
 ## Workspace layout
 
@@ -25,17 +26,22 @@ contributors. For using Floret, see the [README](../README.md).
 floret/
 ├── Cargo.toml              workspace, shared dependency versions, lints, profiles
 ├── rust-toolchain.toml     stable + rustfmt + clippy
+├── .cargo/config.toml      the alias `cargo xtask`
 ├── crates/
 │   ├── floret-core/        lib: domain model, storage, config, i18n, search, Markdown helpers
-│   ├── floret-platform/    lib: tray, hotkeys, autostart, single instance, file watcher, window hints
-│   │   └── tests/          single-instance and file-watcher tests against the real OS
+│   ├── floret-platform/    lib: tray, hotkeys, autostart, single instance, file watcher, window hints, PATH, AI tools
+│   │   └── tests/          single-instance and file-watcher tests against the real OS, and stand-ins for AI tools
+│   ├── floret-update/      lib: finds, checks and installs new releases
 │   ├── floret-cli/         bin `floret-cli`: GUI-free CLI for scripts and AI agents
-│   │   └── tests/          end-to-end binary tests (JSON, exit codes, optimistic locks, IPC, MCP)
+│   │   └── tests/          end-to-end binary tests (JSON, exit codes, optimistic locks, IPC, MCP, setup)
 │   ├── floret-mcp/         lib: GUI-free stdio MCP server, run by `floret-cli mcp`
 │   └── floret-app/         bin `floret`: GPUI application
+├── xtask/                  bin: `cargo xtask`, packages and installing from source
+├── packaging/              the Windows installer and the Linux install script
 ├── docs/
 │   ├── AGENT_GUIDE.md      MCP client setup and the CLI / MCP capability matrix
-│   └── ARCHITECTURE.md     this file
+│   ├── ARCHITECTURE.md     this file
+│   └── RELEASING.md        how a release is made
 └── skills/
     └── floret-notes/       Agent Skill for working with a library through CLI or MCP
 ```
@@ -49,6 +55,8 @@ flowchart TD
     mcp["floret-mcp<br/>stdio MCP server"]
     core["floret-core<br/>GUI-free domain, storage, i18n"]
     platform["floret-platform<br/>OS integration boundary"]
+    update["floret-update<br/>updates from GitHub releases"]
+    xtask["xtask<br/>cargo xtask"]
 
     kit["gpui-kit 1.0.0<br/>GPUI + gpui-component + Lucide assets"]
     md["markdown<br/>markdown-rs mdast parser"]
@@ -56,9 +64,11 @@ flowchart TD
     clap["clap"]
     persist["serde · serde_json · uuid · chrono<br/>tempfile · trash · dirs"]
     osapi["tray-icon (ksni on Linux) · global-hotkey · notify<br/>raw-window-handle · windows-sys · objc2"]
+    net["ureq · rustls · ring · semver<br/>zip (Windows) · tar · flate2"]
 
     app --> core
     app --> platform
+    app --> update
     app --> kit
     app --> md
     app --> appio
@@ -70,6 +80,8 @@ flowchart TD
     core --> md
     core --> persist
     platform --> osapi
+    update --> net
+    xtask --> update
 ```
 
 The same `markdown` crate appears under both `floret-core` and `gpui-kit`
@@ -84,6 +96,7 @@ compiled only once.
 | --- | --- | --- |
 | `floret-core` depends on neither GPUI nor any OS-integration crate. | Keeps the domain logic unit-testable without a window system. | `crates/floret-core/Cargo.toml` |
 | `floret-platform` does not depend on `floret-core`, and `floret-core` does not depend on `floret-platform`. | Either can change without touching the other. Shared concepts cross the boundary as plain data: hotkeys are accelerator strings such as `CmdOrCtrl+Alt+N`, and locales are raw BCP-47 tags. | Both `Cargo.toml` files |
+| `floret-update` depends on no other crate of the workspace. | Updates are tested without the app, and `xtask` can write the manifest with the types that read it. | `crates/floret-update/Cargo.toml` |
 | Only `floret-app` depends on GPUI. | Rendering and windowing concerns stay out of the libraries. | `crates/floret-app/Cargo.toml` |
 | `floret-app` has no OS-specific `#[cfg]` code paths. | Platform differences surface as capability values, never as forks in UI code. | `floret_platform::window_ext::WindowCapabilities` and friends |
 | `floret-platform` refuses to compile for unsupported targets. | Anything other than Windows, macOS or Linux fails at compile time. | `compile_error!` in `floret-platform/src/lib.rs` |
@@ -296,10 +309,14 @@ implementation.
 
 | Module | Windows | macOS | Linux |
 | --- | --- | --- | --- |
+| `ai_clients` | Runs the command line of Claude Code, Codex CLI and Gemini CLI to register `floret-cli mcp` | Same | Same |
 | `autostart` | Value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` | `~/Library/LaunchAgents/<label>.plist` launchd job | `$XDG_CONFIG_HOME/autostart/<app_id>.desktop` |
+| `command_line` | The folder of `floret-cli` as an entry of the user's `Path` (`HKCU\Environment`), then `WM_SETTINGCHANGE` | A symbolic link in a folder on the `PATH` | Same as macOS |
 | `console` | `AttachConsole(ATTACH_PARENT_PROCESS)` right before CLI output, when the process has no usable stdout (a redirected stderr is kept). A GUI-subsystem release build can then still print `--help` and `--version` to the terminal that launched it. | No-op: the process inherits its terminal | No-op |
+| `environment` | `PATH` of the process, for the app also with what the registry has added since; finds and runs programs without a window | `PATH` of the login shell; finds and runs programs without a terminal | Same as macOS |
 | `hotkey` | `global-hotkey` (`RegisterHotKey`) | `global-hotkey` (Carbon hotkeys) | `global-hotkey` with X11 key grabs. Under Wayland it works only for XWayland-focused windows. |
 | `locale` | `GetUserPreferredUILanguages`, then `GetUserDefaultLocaleName`, then POSIX variables | POSIX variables if a terminal set them, else `NSLocale.preferredLanguages` | The `LANGUAGE` list, then the first set of `LC_ALL`, `LC_MESSAGES` and `LANG`; nothing if that one is `C`, `POSIX` or unset |
+| `registry` | The few registry calls behind `autostart` and `command_line`; private to the crate | Not compiled | Not compiled |
 | `reopen` | No-op: a second start goes through `single_instance` | Makes GPUI's `on_reopen` (Dock icon clicked, app opened again from Finder) also fire while a tile is visible, by wrapping `applicationShouldHandleReopen:hasVisibleWindows:` of its app delegate | No-op, as on Windows |
 | `single_instance` | Session-local named mutex (`Local\<key>`) elects the primary; messages travel over a named pipe whose name carries the session id | `flock` on `<dir>/<key>.lock` elects the primary; messages travel over a Unix socket `<dir>/<key>.sock` | Same as macOS, with `<dir>` = `$XDG_RUNTIME_DIR` or the temp dir |
 | `tray` | Notification-area icon | Menu-bar status item | StatusNotifierItem over D-Bus through tray-icon's `ksni` backend (pure Rust, no GTK main loop needed); `zbus` asks whether a host shows it |
@@ -330,12 +347,39 @@ Notes on the less obvious parts:
   `Autostart::refresh`, which updates the command and leaves an entry disabled
   by Task Manager (`StartupApproved\Run`) or a desktop tool (`Hidden`,
   `X-GNOME-Autostart-enabled`) disabled. Only the Settings toggle re-enables.
+- **What `command_line` changes.** On Windows, one entry of the user's `Path`
+  value; on macOS and Linux, one symbolic link named `floret-cli`, in
+  the first of `~/.local/bin`, `/usr/local/bin` and `/opt/homebrew/bin` that is on
+  the `PATH` and writable. Everything else is left alone: the machine's `Path`, the other entries
+  (kept byte for byte, with their type), shell files, and a file or link that is
+  not Floret's, which is an error (`Occupied`). If none of the folders will do, the
+  link goes to `~/.local/bin`, and the user gets the line to add to their shell's
+  files. Removing takes away only an entry or link of this copy, and not a folder that holds other
+  programs too.
+- **What `ai_clients` changes.** Nothing by itself: it runs `mcp get`, `mcp list`,
+  `mcp add` and `mcp remove` of Claude Code, Codex CLI and Gemini CLI, because their
+  files belong to them and change their format. The entry is called `floret`,
+  belongs to the user and not to a project, and names the absolute path of this
+  `floret-cli`. An entry for another copy is replaced. One with options or
+  environment variables of the user's is not (`ForeignRegistration`), as far as the
+  tool shows them.
+- **Why the login shell is asked.** A program started from the Dock or a desktop
+  menu gets a minimal `PATH`, without what the user's shell files add, so it would
+  find neither `claude` nor `~/.local/bin`. On macOS and Linux, `environment`
+  therefore runs `$SHELL` as an interactive login shell and reads the `PATH` it
+  exports. It has 10 seconds, no terminal and a session of its own; without an
+  answer, the `PATH` of the process is used. Windows has no such problem, but the
+  app may have been running since before a tool was installed, so it also looks in
+  the folders that a new terminal would get from the registry
+  (`UserEnvironment::of_new_terminals`). `floret-cli` keeps to the `PATH` of its
+  terminal (`UserEnvironment::current`); its tests rely on that to stay away from
+  the real tools.
 - **Desktop id.** `DESKTOP_ID` (`dev.floret.Floret`) is the window `app_id`
   and the icon name on Linux. It is not `floret_core::APP_ID`, which names data
   folders, the IPC key and the autostart entry.
 - **Single-instance wire format.** Each message is one compact JSON
   `InstanceMessage` per line: `activate`, `new_note`, `open_file`, `reload`,
-  `open_tile`, `close_tile` or `focus_note`. The serialized names are pinned by
+  `open_tile`, `close_tile`, `focus_note` or `quit`. The serialized names are pinned by
   a test and may only be extended, because an updated binary may talk to an
   older primary. A file path that is not valid Unicode is sent as raw OS units
   (`open_file_bytes` or `open_file_wide`), which an older primary skips.
@@ -344,6 +388,12 @@ Notes on the less obvious parts:
   primary election. The primary bounds every connection in size and time, and
   both election primitives are released by the kernel when a process dies, so a
   crash never leaves a stale "already running" state behind.
+- **Changing places with a running Floret.** `floret --quit`, which installers run,
+  sends `quit` and then tries to be elected itself: that works only once the primary
+  is gone. It gives up after 15 seconds, for example if the primary is too old to know
+  the message. A version that an update has started (`--after-update`) waits in the
+  election for up to 30 seconds, instead of handing over to the old version, which is
+  still quitting.
 - **Window hints and GPUI re-entrancy.** On Windows, changing window styles
   makes the system send synchronous messages that GPUI handles by borrowing
   its app state, which fails during an update. The app therefore takes the
@@ -361,6 +411,97 @@ Notes on the less obvious parts:
   compile on every OS, so Windows CI tests the macOS and Linux formats too.
   Tests that do touch the OS stay isolated: a scratch `HKCU` key that is
   deleted on drop, temp directories, and a fake hotkey backend.
+
+## `floret-update`: updates from GitHub releases
+
+GUI-free and blocking; the app calls it on background threads. It has no opinion
+on *when* to ask or install. That is up to the app module `updates`, and in the end
+to the user.
+
+| Module | Responsibility |
+| --- | --- |
+| `manifest` | `latest.json`: its types, its signature and `RELEASE_KEYS`, the public keys that count. `cargo xtask manifest` writes the file with the same types. |
+| `source` | `Source` asks for the newest release and downloads its package. `Transfer` reports the progress and cancels. |
+| `install` | `Installation` is the copy that is running, or `NotReplaceable` says why it cannot replace itself. `PreparedUpdate` is a new version that is ready to take its place. |
+
+### Trust model
+
+The Ed25519 signature of `latest.json` is what counts, not the server. It is checked
+over the exact bytes of the file, before anything in them is parsed. The manifest
+names the size and SHA-256 of each package, so the signature covers those too. HTTPS
+is required, but only as a second line of defence.
+
+- Whoever can change the files of a release, but does not have the key, can stop
+  updates and cannot fake one.
+- Only a version higher than the running one is offered, so an old signed manifest
+  cannot take anybody back.
+- File names in the manifest are restricted to plain ones, and sizes are bounded. A
+  manifest with another `schema` ends in "too old to install the new one by itself".
+- `FLORET_UPDATE_URL` changes the place to ask and allows plain HTTP, but the keys
+  stay the same.
+
+[SECURITY.md](../SECURITY.md) says what this does not protect, and
+[RELEASING.md](RELEASING.md#the-update-key) how to change the key.
+
+### Steps of an update
+
+1. **Ask.** `Source::latest` fetches `latest.json` and `latest.json.sig` of the
+   latest release and checks the signature.
+2. **Prepare.** `Installation::prepare` makes a folder `.floret-update-*` next to
+   what will be replaced: on the same volume, a file is moved in one step. It
+   downloads the package into it, compares size and checksum, unpacks it and runs the
+   new `floret --version`. A version that needs a newer system fails here.
+3. **Install.** After the app has saved everything, `PreparedUpdate::install` moves
+   each old file into the work folder and the new one to its place. Moving works for
+   programs that are running, which Windows does not let anybody overwrite. The
+   main program comes last, so that a crash in between leaves one that starts.
+4. **Start.** The new version is started with `--after-update`, and with `--home` if
+   the old one had it. The old one quits.
+5. **Clean up.** At every start, `finish_updates` deletes work folders. A
+   `floret-cli mcp` that an AI tool still runs from one keeps it until a later start.
+   On Windows it also corrects the version in the list of installed apps.
+
+If step 1 or 2 fails or is cancelled, nothing installed has changed, and the work
+folder is deleted. If step 3 fails, the moves are undone in reverse order. Only if
+that fails as well does the user have to act; the error (`HalfInstalled`) names the
+folder with the old files. If step 4 fails, the new version is in place and has to be
+started by hand.
+
+### Which copies can replace themselves
+
+`cargo xtask` builds with `FLORET_SELF_UPDATE=1`, which `option_env!` compiles in.
+Any other copy is `NotPackaged`: a developer or a package manager looks after it, and
+it never asks for updates by itself. A packaged copy must also be laid out like its
+package, with `floret-cli` next to `floret`:
+
+| System | Layout | What is replaced |
+| --- | --- | --- |
+| Windows | All files in one folder | Each file and folder of the package |
+| macOS | `Floret.app` | The whole bundle |
+| Linux | `bin/` and `share/` below a prefix such as `~/.local` | Each file of the package, except an installed menu entry, which has the full path of the program in it. `install.sh` goes to `share/doc/floret`, as when it installs. |
+
+A copy in another place (`UnknownLayout`), or one that macOS runs from a temporary
+place (`Translocated`), still asks and sends the user to the download page. Whether
+the folder is writable shows only by trying, in step 2 (`ReadOnly`).
+
+## `xtask`: packages and installing from source
+
+`cargo xtask` is an alias in `.cargo/config.toml` for a small program of the
+workspace. It calls Cargo and the tools of the system (`tar`, `codesign`, `hdiutil`,
+Inno Setup).
+
+| Command | What it does |
+| --- | --- |
+| `package` | Builds `floret` and `floret-cli`, lays them out, checks that they start, and writes the packages. |
+| `install`, `uninstall` | The same build, installed for the current user, and its removal. `floret-cli setup` does the add-ons. |
+| `manifest` | Writes `latest.json` and signs it with `FLORET_UPDATE_KEY`; only the release workflow has that. |
+
+The module `layout` is the one list of what a package contains and what it is called.
+The updater and the release workflow rely on it. `packaging/` has what goes with it:
+the Windows installer (`windows/floret.iss`) and `linux/install.sh`, which also
+decides what a Linux installation looks like. Whatever replaces or removes a copy
+makes it save and quit first (`floret --quit`), and nothing deletes notes or
+settings.
 
 ## `floret-mcp`: the MCP server
 
@@ -387,12 +528,14 @@ matrix.
 | Module | Responsibility |
 | --- | --- |
 | `main` | Parse the CLI → elect the single instance (a secondary forwards its intent and exits) → start GPUI → `start()` wires everything in dependency order. |
-| `cli` | Argument parsing that finishes before any GUI exists: `[FILE]`, `--hidden`, `--home`, `-h`/`--help`, `-V`/`--version`, `--`. |
+| `cli` | Argument parsing that finishes before any GUI exists: `[FILE]`, `--hidden`, `--home`, `--quit`, `-h`/`--help`, `-V`/`--version`, `--`, and `--after-update`, which is not in the help because only an update passes it. |
 | `state` | `AppState` (an `Entity`: dirs, config, locale, library, selection, view mode, search, category filter and `WindowRegistry`), the `FloretAppGlobal` global that holds it, `AppEvent`, `WindowSlot` and `TileLayer`. |
 | `library` | `NoteLibrary`, a write-through cache over `FsNoteStore`: disk first, then cache, so the UI never shows a state that failed to persist. It is GPUI-free and unit-tested. |
 | `pending` | `PendingChanges`: texts and tile states the store could not take (a folder being moved, a held lock, a full disk) and whose window is gone. `AppState` retries them every 5 seconds and before quitting; an editor that opens such a note gets its text back. |
 | `commands` | Global action fallbacks, routing of `AppEvent::RequestOpen*` to window openers, the window lifecycle (close to tray or quit) and dispatch of OS events. |
 | `platform_runtime` | Owns the `TrayHandle`, `HotkeyRegistry`, instance receiver and the macOS open-URLs receiver as a GPUI global. A main-thread loop drains the OS channels every 50 ms and hands each `PlatformEvent` to `commands`; about once a second it also follows the OS appearance, so icons and the "System" theme update with no window open. It also owns the `DataDirWatcher` that triggers a reload after external edits, and keeps autostart in sync. |
+| `updates` | `Updates`: how far an update is (`UpdateStatus`), and the steps the user can take. Asks for a new version 30 seconds after the start and then every 24 hours, unless `check_for_updates` is off or the copy is `NotPackaged`. An hourly tick decides whether that is due, because timers stand still while a computer sleeps; it is also what tries again after a failure. |
+| `integrations` | `Integrations`: how the command line and each AI tool are set up, looked at whenever the settings page is shown and changed from there. |
 | `markdown_plugins` | `floret_markdown_extensions` (front matter, optional raw HTML and a GitHub Alerts `block_surface` for each of the five kinds), `PreparedMarkdown` (maps preview checkbox clicks back to task indices), and the local image resolver. |
 | `actions` | GPUI actions and `SHORTCUTS`, the single table of in-app key bindings: `register_keybindings`, the Settings cheat sheet and the toolbar tooltips all read it. Keys use the `secondary-` modifier (⌘ on macOS, Ctrl elsewhere) and are scoped by key context: `FloretMain`, `FloretTile` (plus `FloretTileView` while not editing inline), `FloretQuickNote`, `FloretEditor`, or none for app-wide commands. Tests check every binding on Windows, macOS and Linux against each other and against gpui-component's text-input keys. |
 | `keycaps` | Pure, per-OS display of bindings: `⇧⌘T` on macOS, `Ctrl+Shift+T` elsewhere, used by tooltips (`Bold (Ctrl+B)`) and key caps. |
@@ -412,7 +555,9 @@ matrix.
 | `TileView` | `views/tile.rs` | `Tile(NoteId)` | Desktop tile: color, layer toggles, opacity, task progress badge, roll-up to the header bar, inline editing on double-click, and geometry saved shortly after each move or resize. Titles and categories are changed in the main window. |
 | `QuickNoteView` | `views/notepad.rs` | `QuickNote` (several allowed) | Capture window with the note's color and category in its header. It drops its note on close if nothing was written. |
 | `color_orb` | `views/color_orb.rs` | — | The one-dot color picker in the headers of tiles and quick notes. Its palette opens on hover, on a click or from the keyboard. It never covers the dot, and the buttons beside it only if clicked open in a rolled-up tile that is too narrow for the palette to fit over the title. |
-| `SettingsView` | `views/settings.rs` | `Settings` | Pages: General, Appearance, Editor, Desktop Tiles, Shortcuts, Storage. |
+| `SettingsView` | `views/settings.rs` | `Settings` | Pages: General, Appearance, Editor, Desktop Tiles, Shortcuts, Integrations, Storage. |
+| `updates_group`, `status_bar_hint` | `views/updates.rs` | — | The group *Updates* of the General page, where everything about updates is done, and the hint in the main window's status bar that leads there. |
+| `integrations_page` | `views/integrations.rs` | — | The settings page Integrations: the command line, one row per AI tool, and the configuration to copy for others. |
 | `HistoryView` | `views/history.rs` | — | Dialog of the main window: the earlier versions of one note, read in the background, with a rendered preview and a restore button. |
 | `AboutView` | `views/about.rs` | `About` | Version, license, source link and the Floral Notepaper credit. |
 
@@ -462,9 +607,10 @@ flowchart LR
 ### Startup sequence
 
 1. `cli::parse`. `--help` and `--version` print and exit before any GUI or
-   logging starts.
+   logging starts, and `--quit` asks the running instance to quit and waits.
 2. Initialize `tracing` (stderr, `RUST_LOG`, default `info`).
-3. `NativeInstanceGuard::acquire`. A secondary instance forwards `OpenFile`
+3. `NativeInstanceGuard::acquire_within`, which waits for the old version after an
+   update and not at all otherwise. A secondary instance forwards `OpenFile`
    or `Activate` and exits (a `--hidden` secondary just exits). If election
    fails, Floret logs a warning and starts anyway: two windows are better than
    none.
@@ -473,7 +619,9 @@ flowchart LR
    locale → `FsNoteStore` and `NoteLibrary` → the welcome note on first run →
    component locale and theme → repair the autostart entry if enabled →
    `AppState` global → `commands::install` → `platform_runtime::install` and
-   the event pump → restore open tiles → open the main window unless the start
+   the event pump → `integrations::install` → `updates::install` (which finds out
+   where this copy is installed, before an update can move it) and
+   `updates::run_in_background` → restore open tiles → open the main window unless the start
    is hidden and a tray or tile keeps Floret reachable (a hidden start first
    gives a tray host time to appear).
 
@@ -497,7 +645,9 @@ flowchart LR
    extension validation, and checks `symlink_metadata` to confirm a regular
    non-symlink file within the 50 MiB cap. Arbitrary `file:` URLs (including
    Windows UNC paths) and traversal attempts are rejected. `data:` URLs are
-   decoded inline; everything else falls through to GPUI's default loader.
+   decoded inline. Everything else goes to GPUI's default loader, which cannot
+   fetch anything, because Floret gives GPUI no HTTP client: images on the web are
+   not loaded.
 
 ## Design decisions
 
@@ -506,6 +656,9 @@ flowchart LR
 | GPUI through `gpui-kit` instead of a WebView shell | Native text rendering, low memory, and no browser engine to ship or patch. The facade pins one coherent GPUI and `gpui-component` pair. |
 | Plain Markdown files and JSON sidecars instead of SQLite | Notes stay useful without Floret, diff cleanly and survive partial corruption one file at a time. |
 | Advisory lock file plus best-effort IPC instead of a daemon | Notes stay plain files usable without Floret running; correctness rests on locking and on-disk read-modify-write, and notifications only shorten how long the GUI shows stale data. |
+| Replacing files in place instead of running an installer | One way for all three systems, also for the zip and a copy built with `cargo xtask install`. It can be undone if it fails, and needs no window of its own. |
+| Signed update manifest | An installed copy accepts only what the release key has signed, so an update does not depend on trusting the server or the connection. |
+| Always shipping `floret-cli`, and setting it up separately | The app, the command line and the MCP server always have the same version. Installing an add-on needs no download, only an entry on the `PATH` or in an AI tool. |
 | UUIDv7 note ids | File listings sort by creation time with no index file. |
 | Compile-time translation tables | A missing translation is a build error, never a raw key in the UI. |
 | Polling OS channels from a GPUI timer | One threading model: everything that touches app state runs on the main thread. |
@@ -517,7 +670,7 @@ flowchart LR
 
 ### TeX math as an optional `MarkdownPlugin`
 
-Math is out of scope for v0.1, but the renderer is ready for it:
+Math is out of scope for now, but the renderer is ready for it:
 
 - `gpui-base` (under `gpui-component`) already parses `$…$` and `$$…$$` into
   mdast `InlineMath` and `Math` nodes, whether or not a plugin is registered.
@@ -560,6 +713,13 @@ A sketch of the change:
 - **Alternative storage backends** implementing `NoteStore`. The UI talks to
   `NoteLibrary`, which needs only the trait plus the `FsNoteStore` extras
   (categories, images and import/export).
+- **More AI tools**: add a variant to `AiClient` with the arguments of its `mcp`
+  commands and a parser for its answer, and a stand-in under
+  `floret-platform/tests/fake_clients/`. The settings list all variants;
+  `floret-cli setup mcp --client` needs its name in `floret-cli/src/args.rs`.
+- **Packages for more platforms**: add a `Target` in `xtask/src/layout.rs` and a
+  machine in `release.yml`, which also checks the list of packages. The updater
+  looks for the name of its own platform in the manifest, such as `linux-arm64`.
 - **More languages**: add a `Locale` variant, and the compiler then lists every
   `TextKey` and `AppText` entry that needs a translation.
 
@@ -571,14 +731,24 @@ A sketch of the change:
   files use temp directories.
 - `floret-platform`: pure format renderers, accelerator parsing, hotkey
   rebinding against a fake backend, tray menu ids and icon decoding, locale
-  tag selection and window-hint styles (real `HWND`s on Windows). The
+  tag selection and window-hint styles (real `HWND`s on Windows). `command_line`
+  and `ai_clients` are tested with a `UserEnvironment` of their own: a scratch
+  registry key, a temporary home folder, and the scripts in `tests/fake_clients/`
+  that answer like the AI tools. The
   integration tests in `tests/single_instance.rs` run election and messaging
   end to end over the real OS transport (named mutex and pipe, or `flock` and
   Unix socket), each with its own random key. `tests/watcher.rs` runs the file
   watcher against real temp directories.
+- `floret-update`: signatures with keys made for the test, downloads from a small
+  local web server, and whole updates of an installation in a temp directory, also
+  with a program that is running, a download that is cut off and a failure halfway.
+- `xtask`: arguments, names and contents of the packages, and replacing files. The
+  release workflow tries out the packages themselves; for Windows,
+  `.github/scripts/test-windows-packages.ps1` installs and uninstalls them.
 - `floret-cli`: argument and output handling, plus `tests/cli.rs`, which runs
   the binary against temporary libraries and a test primary instance, and drives
-  `floret-cli mcp` over its stdin and stdout.
+  `floret-cli mcp` over its stdin and stdout. `tests/setup.rs` does the same for
+  `floret-cli setup`, with the stand-ins for the AI tools.
 - `floret-mcp`: protocol, tools, resources and the service.
 - `floret-app`: CLI parsing, `NoteLibrary`, `WindowRegistry`, `TileLayer`,
   Markdown preview preparation and task mapping, the shortcut table (parsing

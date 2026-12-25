@@ -58,8 +58,16 @@ notes, or as paper tiles on the desktop. It runs on Windows, macOS and Linux.
 - English, Traditional Chinese and Simplified Chinese; light and dark; a text and
   interface size from 75 % to 200 %; your own fonts.
 - Start at login, an icon in the tray, and shortcuts that you can change.
-- `floret-cli`, a command line for scripts, with an MCP server that lets AI tools
-  work with your notes.
+
+**Installing and updating**
+
+- An installer for Windows that needs no administrator rights, a portable version,
+  a disk image for macOS, and an archive with an install script for Linux.
+- Floret looks for new versions once a day, unless you switch that off, and
+  installs one when you say so. Every update is signed.
+- Two add-ons that you can choose in the Windows installer or, on every system, in
+  the settings: `floret-cli`, a command line for scripts, and an MCP server that
+  lets AI tools such as Claude Code, Codex and Gemini work with your notes.
 
 [Unreleased]: https://github.com/hulyhulyhuly/floret/compare/v1.0.0...HEAD
 [1.0.0]: https://github.com/hulyhulyhuly/floret/releases/tag/v1.0.0

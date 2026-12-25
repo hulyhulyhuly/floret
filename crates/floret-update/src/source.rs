@@ -249,7 +249,7 @@ pub(crate) mod testing {
 
     use super::*;
     use crate::manifest::SCHEMA;
-    use crate::manifest::testing::{TestKey, package};
+    use crate::manifest::testing::TestKey;
 
     #[derive(Clone)]
     pub enum Answer {
@@ -313,7 +313,7 @@ pub(crate) mod testing {
     impl Published {
         pub fn new(version: &str, contents: &[u8]) -> Self {
             let version = Version::parse(version).expect("version");
-            let package = package("floret-package.bin", contents);
+            let package = Package::of("floret-package.bin", contents);
             let answers = [(
                 format!("/releases/download/v{version}/{}", package.file),
                 Answer::File(contents.to_vec()),

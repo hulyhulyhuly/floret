@@ -4,9 +4,13 @@
 //! that makes a release and the ones that read it cannot drift apart.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::io;
+use std::path::Path;
 
 use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
+use ring::digest;
 use ring::signature::{ED25519, UnparsedPublicKey};
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -98,6 +102,23 @@ impl Manifest {
 }
 
 impl Package {
+    /// Describes the file at `path`, for the manifest of a new release.
+    pub fn describe(path: &Path) -> io::Result<Self> {
+        let name = path.file_name().and_then(OsStr::to_str);
+        let name = name.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "it has no usable file name")
+        })?;
+        Ok(Self::of(name, &std::fs::read(path)?))
+    }
+
+    pub(crate) fn of(file: &str, contents: &[u8]) -> Self {
+        Self {
+            file: file.to_owned(),
+            size: contents.len() as u64,
+            sha256: hex(digest::digest(&digest::SHA256, contents).as_ref()),
+        }
+    }
+
     /// Whether the file name is safe in a URL and as a file name everywhere,
     /// and the rest makes sense.
     pub fn check(&self) -> Result<()> {
@@ -180,20 +201,11 @@ pub(crate) mod testing {
             BASE64_STANDARD.encode(self.0.sign(bytes))
         }
     }
-
-    pub fn package(file: &str, contents: &[u8]) -> Package {
-        let digest = ring::digest::digest(&ring::digest::SHA256, contents);
-        Package {
-            file: file.to_owned(),
-            size: contents.len() as u64,
-            sha256: hex(digest.as_ref()),
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::testing::{TestKey, package};
+    use super::testing::TestKey;
     use super::*;
 
     const MANIFEST: &str = r#"{
@@ -268,7 +280,7 @@ mod tests {
 
     #[test]
     fn only_sensible_packages_are_accepted() {
-        let good = package("floret-1.0.0-linux-x64.tar.gz", b"contents");
+        let good = Package::of("floret-1.0.0-linux-x64.tar.gz", b"contents");
         assert!(good.check().is_ok());
         let with = |change: fn(&mut Package)| {
             let mut package = good.clone();
@@ -292,17 +304,33 @@ mod tests {
     }
 
     #[test]
+    fn a_file_is_described_by_its_name_size_and_checksum() {
+        let folder = tempfile::tempdir().expect("temp dir");
+        let path = folder.path().join("floret-1.0.0-linux-x64.tar.gz");
+        std::fs::write(&path, "contents").expect("write");
+        let package = Package::describe(&path).expect("described");
+        assert_eq!(package.file, "floret-1.0.0-linux-x64.tar.gz");
+        assert_eq!(package.size, 8);
+        assert_eq!(
+            package.sha256,
+            "d1b2a59fbea7e20077af9f91b27e95e865061b270be03ff539ab3b73587882e8"
+        );
+        assert!(package.check().is_ok());
+        assert!(Package::describe(&folder.path().join("missing")).is_err());
+    }
+
+    #[test]
     fn an_odd_package_only_matters_on_its_own_platform() {
         let odd = Package {
             file: "a/b".to_owned(),
-            ..package("floret.zip", b"x")
+            ..Package::of("floret.zip", b"x")
         };
         let manifest = Manifest {
             schema: SCHEMA,
             version: Version::new(1, 0, 0),
             packages: [
                 ("amiga-68k".to_owned(), odd),
-                ("linux-x64".to_owned(), package("floret.tar.gz", b"x")),
+                ("linux-x64".to_owned(), Package::of("floret.tar.gz", b"x")),
             ]
             .into(),
         };

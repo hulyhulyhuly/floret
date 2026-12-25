@@ -28,7 +28,8 @@ All changes go through a pull request, as usual.
 4. **Merge** the pull request into `main`.
 5. **Rehearse**, if packaging or the workflow has changed: *Actions → Release → Run
    workflow* on `main`. This does everything except publishing. The files are in
-   the artifact `release` of the run, for 14 days.
+   the artifact `release` of the run, for 14 days. With them, you can
+   [try the update](#trying-an-update-before-publishing-it).
 6. **Tag** the commit on `main`, with a `v` in front of the version:
 
    ```sh
@@ -84,6 +85,47 @@ says in a warning. So rehearse such a release, and try the package of the rehear
 on a Mac with Apple silicon before you set the tag.
 
 The variable has to name one of GitHub's own machines, never a self-hosted one.
+
+## Trying an update before publishing it
+
+`FLORET_UPDATE_URL` makes Floret ask another place than GitHub. That place has to
+have the files under the same paths, and they have to be signed with the release key
+all the same, so only the files of a rehearsal will do, not packages that you built
+yourself. You also need an older version from a package: a copy built with plain
+`cargo build` never installs an update, and one with the same or a higher version
+finds nothing new.
+
+1. Download the files of the rehearsal and serve them, here for version 1.0.1 (on
+   Windows, in Git Bash):
+
+   ```sh
+   gh run download <run-id> --name release --dir release
+   mkdir -p site/releases/latest/download site/releases/download/v1.0.1
+   cp release/latest.json release/latest.json.sig site/releases/latest/download/
+   cp release/floret-1.0.1-* site/releases/download/v1.0.1/
+   python3 -m http.server 8000 --bind 127.0.0.1 --directory site
+   ```
+
+2. Get the archive of the older version (`.zip`, `.app.tar.gz` or `.tar.gz`) with
+   `gh release download`, and unpack it into an empty folder. This leaves your
+   installed Floret as it is.
+3. Quit the Floret that is running; there can be only one. Then start the old one,
+   with a folder of its own for the notes:
+
+   ```sh
+   # macOS: Floret.app/Contents/MacOS/floret, Linux: floret/bin/floret
+   FLORET_UPDATE_URL=http://127.0.0.1:8000 <program> --home "$PWD/notes"
+   ```
+
+   ```powershell
+   $env:FLORET_UPDATE_URL = "http://127.0.0.1:8000"
+   .\floret.exe --home "$PWD\notes"
+   ```
+
+4. *Settings → General → Check Now*, *Update*, *Restart Now*. Floret starts again and
+   says that it is now the new version.
+
+If the rehearsal had no key, it has no `latest.json`, and there is nothing to try.
 
 ## Checking afterwards
 

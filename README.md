@@ -20,15 +20,17 @@ GPUI (Direct3D 11 on Windows, Metal on macOS, wgpu on Linux) through
 [`gpui-kit`](https://crates.io/crates/gpui-kit) 1.0.0. There is no embedded
 browser engine anywhere in the stack.
 
-> [!NOTE]
-> Floret is at **v0.1.0**. The on-disk format is versioned and designed to be
-> stable, but expect rough edges.
+**[Download the latest release](https://github.com/hulyhulyhuly/floret/releases/latest)**
+and see [Install](#install) for what to do with it.
 
 ## Contents
 
 - [Features](#features)
 - [Scope and non-goals](#scope-and-non-goals)
 - [Platform support](#platform-support)
+- [Install](#install)
+- [Updates](#updates)
+- [Add-ons](#add-ons)
 - [Building from source](#building-from-source)
 - [Usage](#usage)
 - [Where your data lives](#where-your-data-lives)
@@ -127,9 +129,11 @@ browser engine anywhere in the stack.
 
 ### Native OS integration
 
-- **CLI and MCP server**: `floret-cli` lets scripts and AI agents work on the
-  same library (see
-  [Usage](#cli-and-mcp-server-for-scripts-and-ai-agents-floret-cli)).
+- **Command line and AI tools**: `floret-cli` lets scripts and AI tools work on
+  the same notes. Set it up in *Settings → Integrations* (see
+  [Add-ons](#add-ons)).
+- **Updates from inside the app**: Floret tells you about a new version, and
+  installs it when you say so (see [Updates](#updates)).
 - **System tray** menu: *Open main window*, *New note*, *Show notes*,
   *Hide notes*, *Settings* and *Quit*. Closing the main window can hide Floret
   to the tray (on by default).
@@ -152,16 +156,19 @@ browser engine anywhere in the stack.
 
 ## Scope and non-goals
 
-These are deliberate choices for v0.1, not oversights:
+These are deliberate choices, not oversights:
 
 - **No TeX math rendering yet.** Inline `$…$` shows as literal text, and a
   `$$` block on its own lines shows as a code block of its TeX source. The
   renderer has a plugin interface (`MarkdownPlugin` in `gpui-component`), so
   math can be added later as an optional feature. See
   [Extension points](docs/ARCHITECTURE.md#extension-points).
-- **No auto-updater, accounts, sync service or telemetry.** Floret is offline
-  and local-first. The only network traffic it ever causes is loading a remote
-  image that a note's own Markdown links to.
+- **No accounts, sync service or telemetry.** Floret is local-first and works
+  offline. All it does on the network is to ask GitHub for a new version, which
+  you can switch off, and to download one when you say so (see
+  [Updates](#updates)). Images on the web that a note links to are not loaded,
+  and links open in your browser. An AI tool that you connect is a program of
+  its own: what it reads in your notes goes to the service it uses.
 - **No built-in sync.** Notes are plain files. Back them up or version them
   with the tools you already trust.
 
@@ -197,6 +204,157 @@ These are deliberate choices for v0.1, not oversights:
 
 On Linux, the window-layer and taskbar hints are reported as unsupported, and
 the UI hides those toggles rather than offering controls that do nothing.
+
+## Install
+
+The [latest release](https://github.com/hulyhulyhuly/floret/releases/latest) has
+the files, under *Assets*. `<version>` stands for its number, such as `1.0.0`.
+
+| Your computer | File |
+| --- | --- |
+| Windows 10 version 1703 or newer, 64-bit (x64) | `floret-<version>-windows-x64-setup.exe` (installer) or `floret-<version>-windows-x64.zip` (portable) |
+| Mac with Apple silicon (M1 or newer), macOS 12 or newer | `floret-<version>-macos-arm64.dmg` |
+| Mac with an Intel processor, macOS 12 or newer | `floret-<version>-macos-x64.dmg` |
+| Linux on a 64-bit PC (x64) | `floret-<version>-linux-x64.tar.gz` |
+
+*About This Mac* in the Apple menu says which kind of Mac you have. The
+`.app.tar.gz` and `latest.json` files are for Floret's own updates. For other
+systems, see [Building from source](#building-from-source).
+
+To check a download, compare its checksum with the one in `SHA256SUMS`, or run
+`gh attestation verify <file> --repo hulyhulyhuly/floret`.
+[SECURITY.md](SECURITY.md#checking-a-download) says how.
+
+### Windows
+
+Open the installer and follow it. It installs Floret for your account only and
+needs no administrator rights. On the way you can choose an icon on the desktop
+and the [add-ons](#add-ons). None of them is chosen beforehand.
+
+The files are not signed with a certificate that Windows knows. If Windows says
+*Windows protected your PC*, choose *More info* and then *Run anyway*. On some
+Windows 11 computers, Smart App Control blocks unknown programs without such a
+button, and
+[allows no exception for a single program](https://support.microsoft.com/en-us/windows/smart-app-control-frequently-asked-questions-285ea03d-fa88-4d56-882e-6698afdb7003).
+
+Without the installer: unpack the zip into a new folder that you can keep, and
+open `floret.exe` there. Your notes are in the
+[usual place](#where-your-data-lives) all the same, unless you start it with
+[`--home`](#usage).
+
+### macOS
+
+1. Open the disk image and drag Floret onto *Applications*.
+2. Open Floret from the Applications folder. Do not skip the first step: macOS
+   otherwise runs Floret from a temporary place, where it can neither update
+   itself nor start at login.
+3. The first time, macOS refuses, because Apple has not checked (*notarized*)
+   Floret. Choose *Done*, not *Move to Trash*.
+4. Open *System Settings → Privacy & Security*, scroll down to *Security* and
+   click *Open Anyway*. The button is there for about an hour after you tried to
+   open Floret. Confirm that you want to open it; macOS may ask for your
+   password.
+
+You need to do this only once. Apple describes it in
+[Open a Mac app from an unknown developer](https://support.apple.com/guide/mac-help/open-a-mac-app-from-an-unknown-developer-mh40616/mac).
+
+### Linux
+
+Unpack the archive, open a terminal in the folder `floret` that comes out of it,
+and run:
+
+```sh
+./install.sh
+```
+
+This installs Floret into `~/.local` for your account, without root rights, and
+adds it to the menu of your desktop. `./install.sh --prefix DIR` installs it
+somewhere else.
+
+Floret needs glibc 2.35 or newer (`ldd --version` prints yours). Ubuntu 22.04,
+Debian 12, Fedora 36, openSUSE Leap 15.6, AlmaLinux 10 and their later versions
+have it; Debian 11 and AlmaLinux 9 do not. It also needs a Vulkan or OpenGL ES
+driver, which desktop systems usually have.
+
+### Uninstall
+
+Your notes and settings are kept. To delete them too, remove the folders in
+[Where your data lives](#where-your-data-lives).
+
+- **Windows, with the installer**: remove Floret in the Windows settings, under
+  *Apps*. This also takes back the add-ons and *Launch at Login*.
+- **macOS, or the zip on Windows**: in Floret's settings, switch off *Launch at
+  Login* and undo what you set up under *Integrations*. Then quit Floret and
+  delete `Floret.app` or the folder.
+- **Linux**: run `~/.local/share/doc/floret/install.sh --uninstall`. This also
+  takes back the add-ons and *Launch at Login*.
+
+## Updates
+
+Floret asks GitHub whether there is a new version: half a minute after it starts,
+and then once a day while it runs. If that fails, it tries again every hour. It
+fetches two small files of the latest release: the list of its packages and the
+signature of that list. The request names the version of Floret that asks, and
+says nothing about you or your notes.
+
+To switch this off, use *Settings → General → Updates → Check Automatically*.
+*Check Now*, in the same place, works either way.
+
+The rest is up to you:
+
+1. If there is a new version, the status bar of the main window shows *New
+   Version*, which leads to the settings. *Update* downloads it.
+2. Floret checks the signature, the size and the SHA-256 checksum, and tries
+   whether the new version starts on your computer.
+3. *Restart Now* saves your notes, replaces the old version and starts the new
+   one. If replacing it fails, the old files are put back.
+
+[SECURITY.md](SECURITY.md#what-protects-an-update) explains what the signature
+protects. If Floret cannot replace itself, for example because you may not write
+to its folder, it says so and leads to the download page. Then install the new
+version over the old one; notes and settings stay.
+
+A copy that was built with plain `cargo build`, or packaged by somebody else, such
+as a Linux distribution, never asks by itself. *Check Now* tells you about a new
+version there too, but you update such a copy the way you got it.
+
+## Add-ons
+
+Your notes can also be used outside the app, in two ways. Both are the program
+`floret-cli`, which comes with every download, so there is nothing more to
+download, only something to set up:
+
+- **Command line**: type `floret-cli` in a terminal to read and change notes.
+  Setting it up puts it on your `PATH`.
+- **AI tools (MCP)**: let an AI tool search, read and change your notes. Setting
+  it up registers `floret-cli mcp` with the tool. What the tool reads goes to the
+  AI service it uses.
+
+There are three ways to set them up:
+
+- in the Windows installer, or when you
+  [install from source](#install-from-source);
+- in *Settings → Integrations*, at any time;
+- with `floret-cli setup path add` and `floret-cli setup mcp add`.
+
+The last two can also undo it (`remove` instead of `add`) and show how things are
+(`status`). As long as `floret-cli` is not on your `PATH`, start it with its full
+path:
+
+| | `floret-cli` |
+| --- | --- |
+| Windows | `%LOCALAPPDATA%\Programs\Floret\floret-cli.exe`, or in the folder you chose |
+| macOS | `/Applications/Floret.app/Contents/MacOS/floret-cli` |
+| Linux | `~/.local/bin/floret-cli`; many systems have this folder on the `PATH` already |
+
+On macOS and Linux, Floret never edits the files of your shell. If a line is
+missing there, it shows you which one to add.
+
+Floret knows **Claude Code**, **Codex CLI** and **Gemini CLI**, and sets them up
+through their own commands. For any other tool that supports MCP, such as Claude
+Desktop, copy the configuration from *Other Tools* in the settings, or print it
+with `floret-cli setup mcp config`. The [agent guide](docs/AGENT_GUIDE.md) has
+the details, also on how to give a tool read-only access.
 
 ## Building from source
 
@@ -245,6 +403,7 @@ cd floret
 cargo run                        # debug build of the `floret` binary
 cargo run -- --help              # pass arguments after `--`
 cargo build --release            # optimized binary: target/release/floret(.exe)
+cargo build --release -p floret-app -p floret-cli    # the same with floret-cli
 cargo test --workspace           # all unit and integration tests
 ```
 
@@ -252,6 +411,48 @@ cargo test --workspace           # all unit and integration tests
 `cargo build` from the repository root build the `floret` binary. Even debug
 builds compile GPUI's rendering and layout crates at `opt-level = 3`, so the
 app stays responsive while your own crates still rebuild incrementally.
+
+### Install from source
+
+```sh
+cargo xtask install              # build Floret and install it for your account
+cargo xtask uninstall            # undo that; notes and settings are kept
+```
+
+This puts Floret into the same folders as the packages do (see
+[Add-ons](#add-ons)). On macOS, it uses `~/Applications` if you may not write to
+`/Applications`. In a terminal, `install` first asks whether to set up the two
+add-ons.
+
+| Option of `install` | Description |
+| --- | --- |
+| `--cli`, `--no-cli` | Set up the command line, or do not, without asking. |
+| `--mcp`, `--no-mcp` | Set up the AI tools, or do not, without asking. |
+| `--yes` | Ask nothing, and set up only what the other options name. |
+| `--dir <DIR>` | Install somewhere else: the program folder on Windows, the folder for `Floret.app` on macOS, the prefix on Linux. `uninstall` takes it too. |
+
+### Build the packages
+
+```sh
+cargo xtask package              # writes the packages to target/package
+```
+
+`--out <DIR>` chooses another folder, and `--target <TRIPLE>` another processor of
+the same system. The Windows installer needs
+[Inno Setup 6](https://jrsoftware.org/isinfo.php); without it, you get only the
+zip.
+
+Both commands work on the systems that Floret is released for: Windows and Linux
+on x64, and macOS. They differ from a plain `cargo build --release` in three ways:
+
+- They build `floret` and `floret-cli`, and add the icon, the menu entry and the
+  licenses. *Settings → Integrations* needs both programs in one folder.
+- They compile in that this copy belongs to a package (`FLORET_SELF_UPDATE=1`).
+  Such a copy looks for [updates](#updates) and can replace itself with a release;
+  any other copy leaves that to you.
+- On Windows, they link the C runtime into the programs, so that nobody needs the
+  Visual C++ Redistributable. On macOS, they make an app that runs from macOS 12 on
+  and is signed ad hoc.
 
 ## Usage
 
@@ -264,6 +465,7 @@ floret [OPTIONS] [FILE]
 | `[FILE]` | A Markdown (`.md`, `.markdown`) or text (`.txt`) file to import and open. If Floret is already running, the file is forwarded to the running instance. |
 | `--hidden` | Start in the tray without opening the main window. Used by *Launch at login*, and ignored when `FILE` is given. If neither a tray nor a restored tile would keep Floret reachable, the main window opens anyway. |
 | `--home <DIR>` | Keep config, notes and images under `DIR`, as `FLORET_HOME` does; it wins over the variable. |
+| `--quit` | Make the running Floret save everything and quit, and wait until it has. Fails after 15 seconds; succeeds at once if none is running. |
 | `-h`, `--help` | Print help and exit. |
 | `-V`, `--version` | Print the version and exit. |
 | `--` | End option parsing, for example `floret -- --odd-name.md`. |
@@ -319,17 +521,14 @@ Tags are part of the note's Markdown, not of the metadata sidecar:
 - **Front matter**: a top-level YAML `tags:` entry, as `[a, b]`, as a `- a`
   list or as comma-separated text.
 
-### CLI and MCP server for scripts and AI agents (`floret-cli`)
+### CLI and MCP server (`floret-cli`)
 
-Floret ships a GUI-free companion for automation and AI agents: `floret-cli`, a
-scriptable command line with a Model Context Protocol (MCP) server built in,
-`floret-cli mcp`. It operates directly on the same Markdown library and
-automatically notifies a running Floret GUI instance over local IPC so changes
-appear immediately.
+`floret-cli` comes with Floret. [Add-ons](#add-ons) says how to put it on your
+`PATH` (`floret-cli setup path add`) and how to connect AI tools
+(`floret-cli setup mcp add`). It works on the same notes as the app, whether the
+app runs or not, and a running app shows every change at once.
 
 ```sh
-cargo build --release -p floret-cli
-
 floret-cli info --json
 floret-cli note list --pinned --json
 floret-cli note create --title "Release checklist" --category Work --stdin --json <<'EOF'
@@ -340,35 +539,24 @@ floret-cli task list <id-or-prefix> --json
 floret-cli task toggle <id-or-prefix> 0 --if-unmodified-since <updated_at> --json
 floret-cli tile open <id-or-prefix> --layer always-on-top --json
 
-# Run as a stdio MCP server
+# Run as a stdio MCP server; AI tools do this themselves
 floret-cli mcp [--read-only]
 ```
 
-See **[docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md)** for Claude Desktop, Claude
-Code, and Codex setup, concurrency rules, and the CLI vs MCP capability matrix,
-and **[skills/floret-notes/SKILL.md](skills/floret-notes/SKILL.md)** for a
-ready-to-use Agent Skill.
+- **For scripts**: `--json` prints results on stdout and errors on stderr as JSON,
+  and the [exit code](docs/AGENT_GUIDE.md#6-shared-error-codes) says what kind of
+  error it was.
+- **Ids**: a note is named by its UUID or by a unique prefix of at least 4 hex
+  digits. Store the full `id`, not the `short_id`.
+- **No lost edits**: with `--if-unmodified-since`, a command refuses to change a
+  note that was edited since you read it. An editor in the app with unsaved text
+  still wins over a change made elsewhere (see
+  [Cross-process concurrency](docs/ARCHITECTURE.md#cross-process-concurrency)).
 
-Key properties for agents and automation:
-
-- **Works online or offline**: reads and writes the plain-file store under a
-  cross-process advisory lock (`.floret.lock`). When the GUI is running,
-  mutations send a best-effort reload or tile notification over the existing
-  single-instance IPC channel (`gui_notified: true` reports delivery, not that
-  the UI has already processed it). The app merges field-level changes made
-  elsewhere, while an open editor with unsaved text still wins over a
-  concurrent CLI body edit (see [Cross-process concurrency](docs/ARCHITECTURE.md#cross-process-concurrency)).
-- **Structured JSON & stable exit codes**: pass `--json` for machine-readable
-  stdout and structured error JSON on stderr (`error.code`, `error.message`,
-  `error.retryable`). Exit codes: `0` success, `1` I/O or internal error, `2`
-  usage / validation error, `3` not found / ambiguous id, `4`
-  `--if-unmodified-since` conflict, `5` busy (data folder locked or moved;
-  retryable), `6` Floret app is not running.
-- **Full IDs, prefixes & optimistic locking**: commands accept full UUIDs or
-  unique prefixes (≥ 4 hex digits; `--permanent` deletion requires a full UUID,
-  and agents should persist `id` rather than `short_id`). Write commands that
-  take `--if-unmodified-since` (`note update`, `note append`, `note delete`,
-  `note restore`, `task toggle`) refuse to apply on top of a newer content edit (exit `4`).
+**[docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md)** describes the setup of each AI tool
+and compares the CLI with the MCP server.
+**[skills/floret-notes/SKILL.md](skills/floret-notes/SKILL.md)** is a ready-to-use
+Agent Skill.
 
 ### Keyboard shortcuts
 
@@ -449,20 +637,23 @@ the sidecars carry a `schema_version` for future migrations.
 
 ## Architecture
 
-Floret is a five-crate Cargo workspace with strictly one-directional
+Floret is a Cargo workspace of seven crates with strictly one-directional
 dependencies:
 
 ```text
 floret-app  (bin: floret)       GPUI + gpui-kit UI, app state, windows, commands
 ├── floret-core                 GUI-free domain model, storage, config, i18n, Markdown helpers
-└── floret-platform             OS integration: tray, hotkeys, autostart, single instance, locale, window hints
+├── floret-platform             OS integration: tray, hotkeys, autostart, single instance, PATH, AI tools
+└── floret-update               finds, checks and installs new releases
 
 floret-cli  (bin: floret-cli)   GUI-free CLI + `floret-cli mcp` (depends on floret-core, floret-platform & floret-mcp)
 floret-mcp                      GUI-free stdio MCP server for AI agents, as a library (depends on floret-core)
+xtask                           `cargo xtask`: packages, and installing from source
 ```
 
-`floret-core` and `floret-platform` do not depend on each other, and neither
-depends on GPUI. All of their logic is unit-tested on a headless CI runner.
+`floret-core`, `floret-platform` and `floret-update` do not depend on each other,
+and none of them depends on GPUI. All of their logic is unit-tested on a headless
+CI runner.
 See **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** for the dependency
 diagram, crate boundaries, the on-disk write protocol, per-OS integration
 mechanisms and extension points.
@@ -478,7 +669,12 @@ cargo test --workspace
 [GitHub Actions](.github/workflows/ci.yml) runs `rustfmt`, then Clippy (with
 warnings denied), the full test suite and release builds of `floret` and
 `floret-cli` on Windows, macOS and Linux for every push and pull request to
-`main`. No test needs a display, so Linux CI runs headless without `xvfb`.
+`main` that changes more than documentation. No test needs a display, so Linux CI
+runs headless without `xvfb`.
+
+- [CHANGELOG.md](CHANGELOG.md): what changed in each version.
+- [docs/RELEASING.md](docs/RELEASING.md): how a release is made.
+- [SECURITY.md](SECURITY.md): how to report a security problem in private.
 
 ## Acknowledgements
 
@@ -504,4 +700,5 @@ Floret also stands on the shoulders of [GPUI](https://www.gpui.rs/) and
 ## License
 
 Floret is released under the [MIT License](LICENSE).
-Copyright © 2026 Huly.
+Copyright © 2026 Huly. The licenses of the libraries in it are in
+[THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt), which every package contains.
