@@ -6,6 +6,8 @@
 //! thread, and [`placement`] and [`move_window`] not inside a GPUI update: a window
 //! that is moved is told so at once.
 
+use std::time::Duration;
+
 use raw_window_handle::RawWindowHandle;
 
 #[cfg(target_os = "linux")]
@@ -99,16 +101,22 @@ pub unsafe fn move_window(
     }
 }
 
+/// How long after a drag [`placement`] may still tell an older place of the window.
+/// macOS tells a program only about every 100 ms where the user has dragged its window.
+pub const SETTLE_TIME: Duration =
+    Duration::from_millis(if cfg!(target_os = "macos") { 150 } else { 0 });
+
 /// What the user is doing right now, wherever the pointer is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct UserInput {
     /// The mouse button that windows are dragged with is held.
     pub button: bool,
-    /// Alt is held, or Option on macOS.
-    pub alt: bool,
+    /// The key is held with which a window stays where it is let go: Alt on Windows,
+    /// and Shift on macOS, which has a use of its own for Option during a drag.
+    pub place_freely: bool,
     /// The system is moving or resizing one of our windows for the user. On Windows,
     /// that goes on for a moment after the button is up, and only then is the window
-    /// in its last place. Never on macOS, where it is there before the button is up.
+    /// in its last place. Never on macOS, which does not tell.
     pub in_move_loop: bool,
 }
 
@@ -302,7 +310,7 @@ mod win32 {
         let is_swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
         UserInput {
             button: is_down(if is_swapped { VK_RBUTTON } else { VK_LBUTTON }),
-            alt: is_down(VK_MENU),
+            place_freely: is_down(VK_MENU),
             in_move_loop: in_move_loop(),
         }
     }
@@ -387,7 +395,7 @@ mod appkit {
     pub(super) fn user_input() -> UserInput {
         UserInput {
             button: NSEvent::pressedMouseButtons() & 1 != 0,
-            alt: NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Option),
+            place_freely: NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Shift),
             in_move_loop: false,
         }
     }

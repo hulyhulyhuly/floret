@@ -112,7 +112,7 @@ app_text_catalog! {
     TileLinks => "Links Between Tiles", "磁貼連結", "磁贴链接";
     TileLinksHint => "Drag the link icon at the bottom of a tile onto another tile. Linked tiles light up together, and each opens the other.", "將磁貼底部的連結圖示拖到另一張磁貼上。相連的磁貼會一起亮起，也能互相開啟。", "将磁贴底部的链接图标拖到另一张磁贴上。相连的磁贴会一起亮起，也能互相打开。";
     TileSnapping => "Snapping Tiles", "磁貼靠齊", "磁贴靠齐";
-    TileSnappingHint => "A tile that you let go near another one or the edge of the screen lines up with it. Hold Alt (Option on a Mac) to place it freely.", "在其他磁貼或螢幕邊緣附近放開磁貼時，它會自動靠齊。按住 Alt（Mac 為 Option）即可自由擺放。", "在其他磁贴或屏幕边缘附近松开磁贴时，它会自动靠齐。按住 Alt（Mac 为 Option）即可自由摆放。";
+    TileSnappingHint => "A tile that you let go near another one or the edge of the screen lines up with it. Hold Alt (Shift on a Mac) to place it freely.", "在其他磁貼或螢幕邊緣附近放開磁貼時，它會自動靠齊。按住 Alt（Mac 為 Shift）即可自由擺放。", "在其他磁贴或屏幕边缘附近松开磁贴时，它会自动靠齐。按住 Alt（Mac 为 Shift）即可自由摆放。";
     LinkTiles => "Link", "連結", "链接";
     RemoveLink => "Remove Link", "取消連結", "取消链接";
     LinkStripHint => "Drag onto another tile to link", "拖到另一張磁貼即可連結", "拖到另一张磁贴即可链接";

@@ -143,19 +143,26 @@ pub(super) fn snap_after_drag(id: NoteId, window: &mut Window, cx: &mut App) {
                 let is_same_size = grown.width.abs() < px(1.) && grown.height.abs() < px(1.);
                 now.origin != before.origin && is_same_size
             });
-            if is_moved.unwrap_or(false) && !input.alt {
+            if is_moved.unwrap_or(false) && !input.place_freely {
                 snap(id, cx);
             }
         })
         .detach();
 }
 
-/// Waits until the user lets go of the mouse button. Tells what else they are doing then.
+/// Waits until the user has let go of the mouse button and it is known where the window
+/// is then. Tells what else they were doing when they let go.
 async fn drag_ended(cx: &AsyncWindowContext) -> UserInput {
+    let executor = cx.background_executor();
     loop {
-        cx.background_executor().timer(DRAG_CHECK_INTERVAL).await;
+        executor.timer(DRAG_CHECK_INTERVAL).await;
         let input = placement::user_input();
-        if !input.button && !input.in_move_loop {
+        if input.button || input.in_move_loop {
+            continue;
+        }
+        executor.timer(placement::SETTLE_TIME).await;
+        // Otherwise the next drag has begun.
+        if !placement::user_input().button {
             return input;
         }
     }
