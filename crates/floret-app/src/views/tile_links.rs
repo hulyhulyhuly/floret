@@ -26,16 +26,16 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Anchor, AnyElement, App, AppContext as _, AsyncWindowContext, ClickEvent, Context, CursorStyle,
     DismissEvent, Div, Entity, Focusable as _, Global, InteractiveElement as _, IntoElement,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point,
-    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
-    canvas, div, px,
+    MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
+    Pixels, Point, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, Window, canvas, div, px,
 };
 
 use crate::assets::Lucide;
 use crate::state::{AppState, FloretAppGlobal};
 use crate::text::{AppText, tr, tr_app};
 use crate::theme::{NotePalette, note_palette_for, ui_rems};
-use crate::views::tile::open_tile_window;
+use crate::views::tile::{open_tile_window, restore_tile_window};
 
 /// How far the pointer moves with the button held until it drags the handle.
 /// Anything less is a click.
@@ -47,6 +47,11 @@ const CHIP_TITLE_WIDTH: f32 = 120.;
 const TILE_GAP: f64 = 8.;
 /// Titles are cut to this many characters in the menu, which does not do it.
 const MENU_TITLE_CHARS: usize = 32;
+
+/// Whether [`Window::is_window_hovered`] tells where the pointer is. On macOS it only
+/// tells whether the window is in front. There, the window is told of the pointer
+/// also when it is not, and that the pointer has left.
+const KNOWS_HOVERED_WINDOW: bool = !cfg!(target_os = "macos");
 
 /// What tiles have to know about each other to show links.
 ///
@@ -423,6 +428,19 @@ impl LinkStrip {
                         }
                     }
                 });
+                window.on_mouse_event({
+                    let this = this.clone();
+                    move |_: &MouseExitEvent, phase, _, cx| {
+                        if phase.capture() {
+                            this.update(cx, |this, cx| {
+                                let id = this.note_id;
+                                this.links
+                                    .update(cx, |links, cx| links.set_hovered(id, false, cx));
+                            })
+                            .ok();
+                        }
+                    }
+                });
                 window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
                     if phase.capture() && event.button == MouseButton::Left {
                         this.update(cx, |this, cx| this.on_release(event, window, cx))
@@ -440,7 +458,7 @@ impl Render for LinkStrip {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let note_id = self.note_id;
         let is_window_hovered = window.is_window_hovered();
-        if !is_window_hovered {
+        if KNOWS_HOVERED_WINDOW && !is_window_hovered {
             // Nothing else reports it when the pointer leaves the strip and the
             // window at once.
             self.links
@@ -466,7 +484,7 @@ impl Render for LinkStrip {
             .text_xs()
             .text_color(palette.accent)
             .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, window, cx| {
-                let is_hovered = window.is_window_hovered();
+                let is_hovered = !KNOWS_HOVERED_WINDOW || window.is_window_hovered();
                 this.links
                     .update(cx, |links, cx| links.set_hovered(note_id, is_hovered, cx));
             }))
@@ -553,10 +571,11 @@ fn gather_linked_tiles(source: NoteId, window: &mut Window, cx: &mut App) {
         .collect();
     for (id, _) in &linked {
         if !state.read(cx).windows.tile_windows.contains_key(id) {
-            open_tile_window(*id, cx);
+            // Not `open_tile_window`: on macOS its tile takes the focus later than
+            // this one could take it back.
+            restore_tile_window(*id, cx);
         }
     }
-    // A tile that opens takes the focus.
     window.activate_window();
     window
         .spawn(cx, async move |cx| {
@@ -983,6 +1002,30 @@ mod tests {
             [0, 1, 2, 3].map(|index| state.windows.tile_windows.contains_key(&app.notes[index]))
         });
         assert_eq!(is_open, [true, true, true, false]);
+        let in_front = cx.update(|cx| cx.active_window());
+        assert_eq!(in_front, Some(tile), "keeps the focus");
+    }
+
+    /// Other platforms ask the window instead; see [`KNOWS_HOVERED_WINDOW`].
+    #[cfg(target_os = "macos")]
+    #[gpui_kit::test]
+    fn the_pointer_on_a_strip_counts_also_in_a_window_behind(cx: &mut TestAppContext) {
+        let (app, tiles) = start(&["first", "second"], cx);
+        let strip = bounds(tiles[0], "link-strip", cx).expect("drawn").center();
+        let shared = cx.update(TileLinks::shared);
+        let mut window = VisualTestContext::from_window(tiles[0], cx);
+        assert!(!window.update(|window, _| window.is_window_active()));
+
+        window.simulate_mouse_move(strip, None, Modifiers::none());
+        let hovered = |cx: &VisualTestContext| shared.read_with(cx, |links, _| links.hovered);
+        assert_eq!(hovered(&window), Some(app.notes[0]));
+
+        window.simulate_event(MouseExitEvent {
+            position: OUTSIDE,
+            pressed_button: None,
+            modifiers: Modifiers::none(),
+        });
+        assert_eq!(hovered(&window), None);
     }
 
     #[gpui_kit::test]
