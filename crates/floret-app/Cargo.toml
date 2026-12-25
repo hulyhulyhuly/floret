@@ -16,6 +16,7 @@ path = "src/main.rs"
 [dependencies]
 floret-core.workspace = true
 floret-platform.workspace = true
+floret-update.workspace = true
 gpui-kit.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true

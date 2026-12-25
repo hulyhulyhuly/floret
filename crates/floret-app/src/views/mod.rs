@@ -17,6 +17,7 @@ pub mod preview;
 pub mod settings;
 pub mod shortcuts;
 pub mod tile;
+pub(crate) mod updates;
 pub(crate) mod widgets;
 
 use gpui_kit::component::{ActiveTheme as _, TitleBar};

@@ -50,6 +50,7 @@ pub enum PaletteCommand {
     ToggleSidebar,
     OpenSettings,
     OpenShortcuts,
+    CheckForUpdates,
     OpenAbout,
     Zoom(ZoomStep),
     SetTheme(ThemePreference),
@@ -407,6 +408,13 @@ fn build_commands(state: &AppState) -> Vec<CommandEntry> {
         Lucide::Keyboard,
         AppText::KeyboardShortcuts,
         Some(ShortcutId::ShortcutsReference),
+        false,
+    ));
+    commands.push(app_cmd(
+        PaletteCommand::CheckForUpdates,
+        Lucide::Download,
+        AppText::CheckForUpdates,
+        None,
         false,
     ));
     commands.push(core_cmd(

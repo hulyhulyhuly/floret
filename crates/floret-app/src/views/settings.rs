@@ -44,11 +44,13 @@ use crate::assets::Lucide;
 use crate::state::{AppEvent, AppState, FloretAppGlobal, WindowSlot};
 use crate::text::{AppText, tr, tr_app, tr_app_fmt, tr_fmt};
 use crate::theme::ui_rems;
+use crate::updates::Updates;
 use crate::views::font_picker::{
     FontSelect, FontSlot, font_field, load_installed_fonts, new_font_select, sync_font_select,
     update_font,
 };
 use crate::views::shortcuts::{ShortcutEditor, action_label};
+use crate::views::updates::updates_group;
 use crate::views::widgets::{
     blossom_badge, color_swatches, key_cap, keystroke_caps, show_window_toast, title_bar,
 };
@@ -171,6 +173,7 @@ impl SettingsView {
             new_font_select(FontSlot::Editor, None, window, cx);
         let subscriptions = vec![
             cx.observe(&app, |_, _, cx| cx.notify()),
+            cx.observe(&Updates::global(cx), |_, _, cx| cx.notify()),
             cx.subscribe_in(&app, window, Self::on_app_event),
             // Dragging previews the number; the tiles change on release.
             cx.subscribe(&opacity, |_, _, event: &SliderEvent, cx| match event {
@@ -381,6 +384,7 @@ impl SettingsView {
                         .disabled(!tray),
                     ),
             )
+            .group(updates_group(cx))
     }
 
     fn appearance_page(&self, cx: &App) -> SettingPage {
@@ -828,7 +832,7 @@ fn update_view(
     view.update(cx, update).ok();
 }
 
-fn switch_item(
+pub(crate) fn switch_item(
     title: &'static str,
     get: fn(&AppConfig) -> bool,
     set: fn(&mut AppConfig, bool),
@@ -847,7 +851,7 @@ fn switch_item(
 /// Where a wide field goes: under the description of its row. A long one takes
 /// 60 % of the row, and beside it the field would end outside a window that is
 /// narrow, or that was open while the UI scale was raised.
-const WIDE_FIELD: Axis = Axis::Vertical;
+pub(crate) const WIDE_FIELD: Axis = Axis::Vertical;
 
 /// A font picker row; resetting the page goes back to the system default.
 fn font_item(slot: FontSlot, select: &FontSelect, loading: bool, cx: &App) -> SettingItem {

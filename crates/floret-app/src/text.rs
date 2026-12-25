@@ -170,6 +170,35 @@ app_text_catalog! {
     MigrateDataHint => "Copies everything into an empty folder and switches to it. The old folder is kept.", "將所有資料複製到空的資料夾並切換過去，舊資料夾會保留。", "将所有数据复制到空文件夹并切换过去，旧文件夹会保留。";
     CleanUnusedImagesHint => "Moves images that no note uses to the trash.", "將沒有任何筆記使用的圖片移至垃圾桶。", "将没有任何笔记使用的图片移至回收站。";
 
+    // Updates. Placeholders: `{version}`, `{size}`, `{percent}`, `{error}`.
+    Updates => "Updates", "更新", "更新";
+    CheckForUpdates => "Check for Updates", "檢查更新", "检查更新";
+    CheckNow => "Check Now", "立即檢查", "立即检查";
+    CheckingForUpdates => "Looking for a new version…", "正在尋找新版本…", "正在查找新版本…";
+    UpToDate => "This is the newest version.", "目前已是最新版本。", "当前已是最新版本。";
+    UpdateAvailable => "Version {version} is available ({size} MB).", "有新版本 {version}（{size} MB）。", "有新版本 {version}（{size} MB）。";
+    UpdateAvailableByHand => "Version {version} is available.", "有新版本 {version}。", "有新版本 {version}。";
+    UpdateNotPackaged => "This copy was not installed from one of Floret's packages, so please update it the way you got it.", "這份 Floret 不是用官方安裝包安裝的，請以原本取得的方式更新。", "这份 Floret 不是用官方安装包安装的，请以原来获取的方式更新。";
+    UpdateTranslocated => "macOS runs Floret from a temporary place. Move it to the Applications folder and open it from there; then it can update itself.", "macOS 目前從暫存位置執行 Floret。請先把它移到「應用程式」資料夾並從那裡開啟，之後就能自行更新。", "macOS 目前从临时位置运行 Floret。请先把它移到“应用程序”文件夹并从那里打开，之后就能自行更新。";
+    UpdateNoPackage => "There is no ready-made package for this system.", "這個系統沒有現成的安裝包。", "此系统没有现成的安装包。";
+    UpdateNotWritable => "Floret can't replace itself in this folder, so please download the new version.", "Floret 無法更換這個資料夾中的檔案，請自行下載新版本。", "Floret 无法替换此文件夹中的文件，请自行下载新版本。";
+    UpdateNow => "Update", "更新", "更新";
+    UpdateDownloading => "Downloading version {version}… {percent}%", "正在下載版本 {version}…{percent}%", "正在下载版本 {version}…{percent}%";
+    UpdateReady => "Version {version} is ready. Floret saves your notes and restarts.", "版本 {version} 已準備就緒。Floret 會先儲存筆記，再重新啟動。", "版本 {version} 已准备就绪。Floret 会先保存笔记，再重新启动。";
+    RestartNow => "Restart Now", "立即重新啟動", "立即重新启动";
+    UpdateInstalling => "Installing version {version}…", "正在安裝版本 {version}…", "正在安装版本 {version}…";
+    UpdateFailed => "Couldn't update: {error}", "無法更新：{error}", "无法更新：{error}";
+    UpdateCheckFailed => "Couldn't look for a new version: {error}", "無法檢查新版本：{error}", "无法检查新版本：{error}";
+    UpdateNotSaved => "Some text can't be saved right now, so Floret doesn't restart yet. Please try again in a moment.", "目前有文字尚未儲存，所以 Floret 還不能重新啟動。請稍後再試一次。", "目前有文字尚未保存，所以 Floret 还不能重新启动。请稍后再试。";
+    UpdateDone => "Floret is now version {version}", "Floret 已更新至版本 {version}", "Floret 已更新到版本 {version}";
+    UpdateHint => "New Version", "有新版本", "有新版本";
+    UpdateHintReady => "Restart to Update", "重新啟動以更新", "重新启动以更新";
+    WhatsNew => "What's New", "更新內容", "更新内容";
+    OpenDownloadPage => "Open Download Page", "開啟下載頁面", "打开下载页面";
+    TryAgain => "Try Again", "再試一次", "重试";
+    CheckAutomatically => "Check Automatically", "自動檢查", "自动检查";
+    CheckAutomaticallyHint => "Asks GitHub once a day whether there is a new version. Floret downloads nothing until you choose to update.", "每天向 GitHub 詢問一次是否有新版本。在您選擇更新之前，Floret 不會下載任何東西。", "每天向 GitHub 询问一次是否有新版本。在您选择更新之前，Floret 不会下载任何内容。";
+
     // Appearance: UI scale and fonts.
     UiScale => "Interface Scale", "介面縮放", "界面缩放";
     UiScaleHint => "Sizes text, controls and windows together. Ctrl/Cmd with =, - or 0 also works in any window.", "一併調整文字、控制項與視窗的大小。在任何視窗按 Ctrl/Cmd 搭配 =、- 或 0 也可調整。", "同时调整文字、控件和窗口的大小。在任何窗口按 Ctrl/Cmd 加 =、- 或 0 也可调整。";

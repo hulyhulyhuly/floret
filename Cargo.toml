@@ -6,6 +6,7 @@ members = [
     "crates/floret-app",
     "crates/floret-cli",
     "crates/floret-mcp",
+    "crates/floret-update",
 ]
 default-members = ["crates/floret-app"]
 
@@ -23,6 +24,7 @@ publish = false
 floret-core = { path = "crates/floret-core" }
 floret-platform = { path = "crates/floret-platform" }
 floret-mcp = { path = "crates/floret-mcp" }
+floret-update = { path = "crates/floret-update" }
 
 # GUI: gpui-kit is the single facade over GPUI, GPUI Base, GPUI Component and
 # the bundled icon assets. Default features are disabled to drop `web-threads`

@@ -213,6 +213,7 @@ impl MainWindow {
             cx.on_focus_lost(window, |this, window, cx| {
                 window.focus(&this.focus_handle, cx);
             }),
+            cx.observe(&crate::updates::Updates::global(cx), |_, _, cx| cx.notify()),
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() && window.focused(cx).is_none() {
                     window.focus(&this.focus_handle, cx);
@@ -307,11 +308,14 @@ impl MainWindow {
         };
         this.sync_title_input(window, cx);
         this.sync_text(cx);
-        // Problems found while starting (e.g. damaged settings) are shown
-        // in the first main window; there is nowhere to show them before.
+        // What happened while starting (e.g. damaged settings) is shown in the
+        // first main window; there is nowhere to show it before.
         let notices = this.app.update(cx, |state, _| state.take_startup_notices());
         if !notices.is_empty() {
-            this.show_toast(notices.join("\n").into(), true, cx);
+            let has_errors = notices.iter().any(|(_, is_error)| *is_error);
+            let messages: Vec<SharedString> =
+                notices.into_iter().map(|(message, _)| message).collect();
+            this.show_toast(messages.join("\n").into(), has_errors, cx);
         }
         this
     }
@@ -684,6 +688,9 @@ impl MainWindow {
             }
             PaletteCommand::OpenShortcuts => {
                 window.dispatch_action(Box::new(OpenShortcutsReference), cx);
+            }
+            PaletteCommand::CheckForUpdates => {
+                crate::views::updates::check_for_updates(cx);
             }
             PaletteCommand::OpenAbout => {
                 self.request(AppEvent::RequestOpenAbout, cx);
@@ -1563,6 +1570,7 @@ impl MainWindow {
                         })),
                 )
             })
+            .children(crate::views::updates::status_bar_hint(cx))
             .child(tr(cx, TextKey::from(mode)))
     }
 }

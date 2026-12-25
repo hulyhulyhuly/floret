@@ -310,9 +310,9 @@ pub struct AppState {
     migration_hold: Option<WriterHold>,
     /// Writes the library's pending changes once the store takes them.
     pending_retry: Option<Task<()>>,
-    /// Warnings from startup (e.g. a damaged settings file) for the main
-    /// window to show once it exists.
-    startup_notices: Vec<SharedString>,
+    /// Messages from the start (e.g. about a damaged settings file), and
+    /// whether they are errors, for the main window to show once it exists.
+    startup_notices: Vec<(SharedString, bool)>,
     pub windows: WindowRegistry,
 }
 
@@ -534,6 +534,12 @@ impl AppState {
     /// folder locked, which is fine once but not every few seconds.
     pub fn accepts_saves(&self) -> bool {
         self.library.accepts_writes()
+    }
+
+    /// Whether there is text that could not be saved yet and would be lost with
+    /// the app.
+    pub fn has_unsaved_text(&self) -> bool {
+        self.library.has_pending()
     }
 
     fn save_pending(&mut self, cx: &mut Context<Self>) {
@@ -1136,13 +1142,13 @@ impl AppState {
 
     // ----- Startup notices -----------------------------------------------
 
-    /// Queues a warning for the main window to show when it opens.
-    pub fn push_startup_notice(&mut self, message: impl Into<SharedString>) {
-        self.startup_notices.push(message.into());
+    /// Queues a message for the main window to show when it opens.
+    pub fn push_startup_notice(&mut self, message: impl Into<SharedString>, is_error: bool) {
+        self.startup_notices.push((message.into(), is_error));
     }
 
-    /// The queued startup warnings, each returned once.
-    pub fn take_startup_notices(&mut self) -> Vec<SharedString> {
+    /// The queued messages, each returned once, and whether they are errors.
+    pub fn take_startup_notices(&mut self) -> Vec<(SharedString, bool)> {
         std::mem::take(&mut self.startup_notices)
     }
 
