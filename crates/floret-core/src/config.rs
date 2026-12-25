@@ -143,6 +143,9 @@ pub struct AppConfig {
     /// Tiles can be linked with each other (see [`crate::links`]). Off by default
     /// while it is an experiment; links that exist are kept either way.
     pub tile_links: bool,
+    /// A tile that is let go near another one or the edge of the screen lines up
+    /// with it. Off by default while it is an experiment.
+    pub tile_snapping: bool,
     /// Raw HTML embedded in notes is rendered rather than shown as text.
     pub render_raw_html: bool,
     /// Custom data directory; `None` uses the platform default. Must be
@@ -179,6 +182,7 @@ impl Default for AppConfig {
             tile_double_click_to_edit: true,
             tile_opacity: 0.96,
             tile_links: false,
+            tile_snapping: false,
             render_raw_html: true,
             data_dir_override: None,
             ui_scale: DEFAULT_UI_SCALE,
@@ -644,6 +648,7 @@ mod tests {
             tile_double_click_to_edit: false,
             tile_opacity: 0.75,
             tile_links: true,
+            tile_snapping: true,
             render_raw_html: false,
             data_dir_override: Some(absolute_dir()),
             ui_scale: 1.35,

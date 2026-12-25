@@ -2,8 +2,9 @@
 //! that fits here: it moves no windows, and tells their place in logical pixels,
 //! which are of different sizes on screens with different scales.
 //!
-//! Like the functions of [`crate::window_ext`], these must be called on the main
-//! thread, and not inside a GPUI update: a window that is moved is told so at once.
+//! Like the functions of [`crate::window_ext`], [`placement`] and [`move_window`]
+//! must be called on the main thread, and not inside a GPUI update: a window that is
+//! moved is told so at once.
 
 use raw_window_handle::RawWindowHandle;
 
@@ -98,6 +99,81 @@ pub unsafe fn move_window(
     }
 }
 
+/// What the user holds down right now, wherever the pointer is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Held {
+    /// The mouse button that windows are dragged with.
+    pub button: bool,
+    /// Option on macOS.
+    pub alt: bool,
+}
+
+/// What the user holds down. Nothing on Linux, where no program is told.
+pub fn held() -> Held {
+    #[cfg(target_os = "windows")]
+    {
+        win32::held()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        appkit::held()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Held::default()
+    }
+}
+
+/// Where to put `window`, which was let go close to something, so that it lines up:
+/// with the edges of the `screen`, and with those of the `others` that are its
+/// neighbors, to which it keeps the `gap`. `None` if it can stay.
+///
+/// `reach` is how far it may move for that, in each direction.
+pub fn snapped(
+    window: ScreenRect,
+    others: &[ScreenRect],
+    screen: ScreenRect,
+    reach: f64,
+    gap: f64,
+) -> Option<(f64, f64)> {
+    let mut lefts = vec![screen.left, screen.right() - window.width];
+    let mut tops = vec![screen.top, screen.bottom() - window.height];
+    for other in others {
+        // How far they are apart; how much they overlap if negative.
+        let across = (other.left - window.right()).max(window.left - other.right());
+        let down = (other.top - window.bottom()).max(window.top - other.bottom());
+        if !(-reach..=gap + reach).contains(&across.max(down)) {
+            // Too far away, or one lies on the other, which is not about edges.
+            continue;
+        }
+        let beside_x = [other.right() + gap, other.left - gap - window.width];
+        let beside_y = [other.bottom() + gap, other.top - gap - window.height];
+        let level_x = [other.left, other.right() - window.width];
+        let level_y = [other.top, other.bottom() - window.height];
+        if across >= down {
+            lefts.extend(beside_x);
+            tops.extend(level_y);
+        } else {
+            lefts.extend(level_x);
+            tops.extend(beside_y);
+        }
+    }
+    let left = nearest(window.left, &lefts, reach);
+    let top = nearest(window.top, &tops, reach);
+    (left != window.left || top != window.top).then_some((left, top))
+}
+
+/// The one of `places` that is closest to `from`, or `from` itself if none is
+/// within `reach`.
+fn nearest(from: f64, places: &[f64], reach: f64) -> f64 {
+    places
+        .iter()
+        .copied()
+        .filter(|place| (place - from).abs() <= reach)
+        .min_by(|a, b| (a - from).abs().total_cmp(&(b - from).abs()))
+        .unwrap_or(from)
+}
+
 /// Places for windows of the given `sizes` next to `anchor`: in a column from its
 /// top edge down, and in further columns if the `screen` is not high enough. On the
 /// right of it, unless there is only room on the left.
@@ -153,11 +229,15 @@ mod win32 {
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     };
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VIRTUAL_KEY, VK_LBUTTON, VK_MENU, VK_RBUTTON,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowRect, HWND_TOP, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+        GetSystemMetrics, GetWindowRect, HWND_TOP, SM_SWAPBUTTON, SWP_NOACTIVATE, SWP_NOSIZE,
+        SWP_NOZORDER, SetWindowPos,
     };
 
-    use super::{Placement, ScreenRect};
+    use super::{Held, Placement, ScreenRect};
     use crate::Result;
     use crate::window_ext::win32::hwnd;
 
@@ -206,6 +286,19 @@ mod win32 {
         // Not known for a window that has never been shown.
         let is_known = result >= 0 && rect.right > rect.left && rect.bottom > rect.top;
         Ok(if is_known { rect } else { outer })
+    }
+
+    pub(super) fn held() -> Held {
+        // The highest bit, which makes the number negative, says that it is down.
+        // SAFETY: plain call.
+        let is_down = |key: VIRTUAL_KEY| unsafe { GetAsyncKeyState(i32::from(key)) } < 0;
+        // That function takes no notice of swapped buttons.
+        // SAFETY: plain call.
+        let is_swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+        Held {
+            button: is_down(if is_swapped { VK_RBUTTON } else { VK_LBUTTON }),
+            alt: is_down(VK_MENU),
+        }
     }
 
     pub(super) fn placement(handle: RawWindowHandle) -> Result<Placement> {
@@ -259,13 +352,20 @@ mod win32 {
 #[cfg(target_os = "macos")]
 mod appkit {
     use objc2::MainThreadMarker;
-    use objc2_app_kit::NSScreen;
+    use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSScreen};
     use objc2_foundation::{NSPoint, NSRect};
     use raw_window_handle::RawWindowHandle;
 
-    use super::{Placement, ScreenRect};
+    use super::{Held, Placement, ScreenRect};
     use crate::window_ext::appkit::{main_thread, window_of};
     use crate::{PlatformError, Result};
+
+    pub(super) fn held() -> Held {
+        Held {
+            button: NSEvent::pressedMouseButtons() & 1 != 0,
+            alt: NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Option),
+        }
+    }
 
     /// AppKit measures from the bottom of the first screen up. The height of that one
     /// turns this around.
@@ -347,6 +447,69 @@ mod tests {
             width,
             height,
         }
+    }
+
+    const REACH: f64 = 10.;
+    const GAP: f64 = 8.;
+
+    fn snapped_to(window: ScreenRect, others: &[ScreenRect]) -> Option<(f64, f64)> {
+        snapped(window, others, SCREEN, REACH, GAP)
+    }
+
+    #[test]
+    fn a_window_let_go_next_to_another_keeps_the_gap_and_is_level_with_it() {
+        let other = rect(400., 200., 200., 150.);
+        for (dropped, snapped) in [
+            // Right, left, below and above; too close or too far away.
+            ((611., 205.), (608., 200.)),
+            ((602., 195.), (608., 200.)),
+            ((297., 206.), (292., 200.)),
+            ((393., 361.), (400., 358.)),
+            ((406., 85.), (400., 92.)),
+            // Level at the lower or right edge, if that one is closer.
+            ((610., 247.), (608., 250.)),
+            ((497., 360.), (500., 358.)),
+        ] {
+            let window = rect(dropped.0, dropped.1, 100., 100.);
+            assert_eq!(snapped_to(window, &[other]), Some(snapped), "{dropped:?}");
+            let window = rect(snapped.0, snapped.1, 100., 100.);
+            assert_eq!(snapped_to(window, &[other]), None, "it can stay there");
+        }
+    }
+
+    #[test]
+    fn the_edges_of_the_screen_count_without_a_gap() {
+        let (window, others) = (|left, top| rect(left, top, 200., 100.), &[]);
+        assert_eq!(snapped_to(window(7., 300.), others), Some((0., 300.)));
+        assert_eq!(snapped_to(window(-6., 4.), others), Some((0., 0.)));
+        assert_eq!(snapped_to(window(795., 507.), others), Some((800., 500.)));
+        // Pushed out on purpose.
+        assert_eq!(snapped_to(window(-60., 300.), others), None);
+    }
+
+    #[test]
+    fn what_is_not_a_neighbor_does_not_matter() {
+        let other = rect(400., 200., 200., 150.);
+        for (left, top) in [
+            // Free on all sides.
+            (640., 260.),
+            // At the height of the other one, but far away.
+            (750., 203.),
+            // One lies on the other.
+            (404., 203.),
+            (450., 230.),
+        ] {
+            let window = rect(left, top, 100., 100.);
+            assert_eq!(snapped_to(window, &[other]), None, "{left}, {top}");
+        }
+    }
+
+    #[test]
+    fn the_closest_edge_wins() {
+        // Between two others, 4 away from the place next to one and 2 from the other.
+        let others = [rect(100., 200., 200., 150.), rect(416., 200., 200., 150.)];
+        let window = rect(306., 200., 100., 100.);
+        assert_eq!(snapped_to(window, &others), Some((308., 200.)));
     }
 
     #[test]

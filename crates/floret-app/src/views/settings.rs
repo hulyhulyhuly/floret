@@ -577,17 +577,26 @@ impl SettingsView {
                 .layout(WIDE_FIELD)
                 .description(tr_app(cx, AppText::TileOpacityHint)),
             );
+        let links = switch_item(
+            tr_app(cx, AppText::TileLinks),
+            |c| c.tile_links,
+            |c, v| c.tile_links = v,
+            defaults.tile_links,
+        )
+        .description(tr_app(cx, AppText::TileLinksHint));
+        let snapping = capabilities.placement.then(|| {
+            switch_item(
+                tr_app(cx, AppText::TileSnapping),
+                |c| c.tile_snapping,
+                |c, v| c.tile_snapping = v,
+                defaults.tile_snapping,
+            )
+            .description(tr_app(cx, AppText::TileSnappingHint))
+        });
         let experiments = SettingGroup::new()
             .title(tr_app(cx, AppText::Experiments))
-            .item(
-                switch_item(
-                    tr_app(cx, AppText::TileLinks),
-                    |c| c.tile_links,
-                    |c, v| c.tile_links = v,
-                    defaults.tile_links,
-                )
-                .description(tr_app(cx, AppText::TileLinksHint)),
-            );
+            .item(links)
+            .items(snapping);
         let page = SettingPage::new(tr(cx, TextKey::SettingsTiles))
             .icon(Icon::new(Lucide::StickyNote))
             .group(group)

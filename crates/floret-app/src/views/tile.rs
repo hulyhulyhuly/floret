@@ -59,6 +59,7 @@ use crate::theme::{NotePalette, note_palette_for, note_text_size, scaled_px, ui_
 use crate::views::color_orb::{PaletteSide, color_orb};
 use crate::views::editor::NoteEditorPane;
 use crate::views::tile_links::{LinkStrip, TileLinks, link_frame};
+use crate::views::tile_placement::TileSnapping;
 use crate::views::widgets::{
     empty_state, show_window_toast, task_progress_badge, title_bar, title_bar_controls,
     title_bar_row, title_bar_separator,
@@ -411,6 +412,8 @@ pub struct TileView {
     /// The inline editor while editing in place.
     editor: Option<Entity<NoteEditorPane>>,
     pub(super) link_strip: Entity<LinkStrip>,
+    /// `None` where windows cannot be moved.
+    _snapping: Option<Entity<TileSnapping>>,
     /// Bounds not yet written; flushed by the timer, on close and on quit.
     pending_geometry: Option<NoteGeometry>,
     save_geometry: Option<Task<()>>,
@@ -473,10 +476,11 @@ impl TileView {
             let focus_handle = focus_handle.clone();
             window.defer(cx, move |window, cx| window.focus(&focus_handle, cx));
         }
+        let capabilities = WindowCapabilities::current();
         let mut this = Self {
             app,
             note_id,
-            capabilities: WindowCapabilities::current(),
+            capabilities,
             layer: LayerState::default(),
             applied_shaded: shaded,
             pending_unshade_height: None,
@@ -487,6 +491,9 @@ impl TileView {
             task_progress: TaskProgress::default(),
             editor: None,
             link_strip: cx.new(|cx| LinkStrip::new(note_id, window, cx)),
+            _snapping: capabilities
+                .placement
+                .then(|| cx.new(|cx| TileSnapping::new(note_id, window, cx))),
             pending_geometry: None,
             save_geometry: None,
             focus_handle,
