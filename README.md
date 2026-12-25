@@ -11,6 +11,11 @@ No WebView. No Electron. No Tauri.
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-informational)
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/floret-dark.png">
+  <img src="docs/images/floret-light.png" width="875" alt="The main window of Floret: a list of notes, and one of them as Markdown next to its preview. In front of it lie three other notes as colored paper tiles on the desktop.">
+</picture>
+
 </div>
 
 Floret keeps your notes as plain Markdown files on your own disk and puts them
