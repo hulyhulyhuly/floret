@@ -240,6 +240,19 @@ impl NoteLibrary {
         self.set_pinned(id, !pinned)
     }
 
+    /// Links `source` to `target`. Links are not part of the text, so
+    /// `updated_at` is kept.
+    pub fn link_notes(&mut self, source: NoteId, target: NoteId) -> Result<bool> {
+        self.require(target)?;
+        // Says what is wrong before the store is asked: `modify` cannot.
+        self.require(source)?.clone().link_to(target, None)?;
+        self.modify(source, |note| note.link_to(target, None).unwrap_or(false))
+    }
+
+    pub fn unlink_notes(&mut self, source: NoteId, target: NoteId) -> Result<bool> {
+        self.modify(source, |note| note.unlink_from(target))
+    }
+
     /// While the store is busy the flag is kept and written by
     /// [`Self::save_pending`]; the error is still returned.
     pub fn set_tile_open(&mut self, id: NoteId, open: bool) -> Result<bool> {

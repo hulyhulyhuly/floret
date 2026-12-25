@@ -107,6 +107,17 @@ app_text_catalog! {
     RollUpTile => "Roll Up", "收起磁貼", "收起磁贴";
     ExpandTile => "Expand", "展開磁貼", "展开磁贴";
 
+    // Links between tiles, an experiment.
+    Experiments => "Experiments", "實驗功能", "实验功能";
+    TileLinks => "Links Between Tiles", "磁貼連結", "磁贴链接";
+    TileLinksHint => "Drag the link icon at the bottom of a tile onto another tile. Linked tiles light up together, and each opens the other.", "將磁貼底部的連結圖示拖到另一張磁貼上。相連的磁貼會一起亮起，也能互相開啟。", "将磁贴底部的链接图标拖到另一张磁贴上。相连的磁贴会一起亮起，也能互相打开。";
+    LinkTiles => "Link", "連結", "链接";
+    RemoveLink => "Remove Link", "取消連結", "取消链接";
+    LinkStripHint => "Drag onto another tile to link", "拖到另一張磁貼即可連結", "拖到另一张磁贴即可链接";
+    LinkHandleHint => "Drag onto another tile to link it, or click to choose", "拖到另一張磁貼即可連結，或點擊選擇", "拖到另一张磁贴即可链接，或点击选择";
+    LinkHandleClickHint => "Choose the tiles to link", "選擇要連結的磁貼", "选择要链接的磁贴";
+    NoTilesToLink => "No other tile is open", "沒有開啟其他磁貼", "没有打开其他磁贴";
+
     // In-app keyboard shortcuts (cheat sheet rows and groups).
     CommandPalette => "Command Palette", "命令面板", "命令面板";
     CommandPalettePlaceholder => "Search notes or type > for commands…", "搜尋筆記，或輸入 > 執行命令…", "搜索笔记，或输入 > 执行命令…";

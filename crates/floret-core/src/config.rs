@@ -140,6 +140,9 @@ pub struct AppConfig {
     pub tile_double_click_to_edit: bool,
     /// See [`TILE_OPACITY_RANGE`].
     pub tile_opacity: f32,
+    /// Tiles can be linked with each other (see [`crate::links`]). Off by default
+    /// while it is an experiment; links that exist are kept either way.
+    pub tile_links: bool,
     /// Raw HTML embedded in notes is rendered rather than shown as text.
     pub render_raw_html: bool,
     /// Custom data directory; `None` uses the platform default. Must be
@@ -175,6 +178,7 @@ impl Default for AppConfig {
             tile_render_markdown: true,
             tile_double_click_to_edit: true,
             tile_opacity: 0.96,
+            tile_links: false,
             render_raw_html: true,
             data_dir_override: None,
             ui_scale: DEFAULT_UI_SCALE,
@@ -639,6 +643,7 @@ mod tests {
             tile_render_markdown: false,
             tile_double_click_to_edit: false,
             tile_opacity: 0.75,
+            tile_links: true,
             render_raw_html: false,
             data_dir_override: Some(absolute_dir()),
             ui_scale: 1.35,

@@ -8,6 +8,7 @@ pub mod config;
 pub mod error;
 pub mod fuzzy;
 pub mod i18n;
+pub mod links;
 pub mod markdown;
 pub mod model;
 pub mod search;

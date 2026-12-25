@@ -1,5 +1,6 @@
 //! Native window hints GPUI does not expose directly (desktop layer,
-//! taskbar visibility, click-through).
+//! taskbar visibility, click-through), and which window is under the pointer
+//! while it is dragged from one to another ([`window_at`]).
 //!
 //! [`NativeWindowExt`] is implemented for every [`HasWindowHandle`] type, which
 //! includes GPUI's `Window`, so the app calls `window.apply_hints(&hints)`
@@ -36,13 +37,15 @@ pub struct WindowHints {
     pub click_through: bool,
 }
 
-/// Which hints the current platform can apply.
+/// Which hints the current platform can apply, and what it can tell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowCapabilities {
     pub always_on_top: bool,
     pub desktop_layer: bool,
     pub skip_taskbar: bool,
     pub click_through: bool,
+    /// Whether [`window_at`] finds windows.
+    pub window_at: bool,
 }
 
 impl WindowCapabilities {
@@ -57,6 +60,7 @@ impl WindowCapabilities {
                 desktop_layer: true,
                 skip_taskbar: true,
                 click_through: true,
+                window_at: true,
             }
         }
         #[cfg(target_os = "linux")]
@@ -66,6 +70,7 @@ impl WindowCapabilities {
                 desktop_layer: false,
                 skip_taskbar: false,
                 click_through: false,
+                window_at: false,
             }
         }
     }
@@ -167,18 +172,64 @@ pub unsafe fn apply_hints_to_raw_handle(
     }
 }
 
+/// Which of `windows` the pointer is over, if it is over any: another window,
+/// also of another program, may be in front of it there.
+///
+/// `position` is the pointer as GPUI reports it to the window behind `source`,
+/// in logical pixels from the top left of its content, with `scale_factor`
+/// physical ones each. While a button is held, that window hears of the pointer
+/// wherever on the screen it goes.
+///
+/// Like [`apply_hints_to_raw_handle`], this must not run inside a GPUI update:
+/// Windows asks the windows of this thread whether they are hit.
+///
+/// Fails with [`crate::PlatformError::Unsupported`] on Linux, where Wayland tells
+/// no program about the windows of the others.
+///
+/// # Safety
+///
+/// All handles must refer to live windows for the duration of the call; on
+/// macOS their `ns_view`s must point to valid `NSView`s.
+pub unsafe fn window_at(
+    source: RawWindowHandle,
+    position: (f32, f32),
+    scale_factor: f32,
+    windows: &[RawWindowHandle],
+) -> Result<Option<usize>> {
+    #[cfg(target_os = "windows")]
+    {
+        win32::window_at(source, position, scale_factor, windows)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Points on macOS are logical pixels already.
+        let _ = scale_factor;
+        // SAFETY: forwarded from this function's own contract.
+        unsafe { appkit::window_at(source, position, windows) }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (source, position, scale_factor, windows);
+        Err(PlatformError::unsupported(
+            "looking up the window under the pointer",
+        ))
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod win32 {
     use std::io;
     use std::time::Duration;
 
     use raw_window_handle::RawWindowHandle;
-    use windows_sys::Win32::Foundation::{HWND, SetLastError};
+    use windows_sys::Win32::Foundation::{HWND, POINT, SetLastError};
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IsWindowVisible, LWA_ALPHA,
-        SW_HIDE, SW_SHOWNA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SetLayeredWindowAttributes, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WS_EX_APPWINDOW,
-        WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+        GA_ROOT, GWL_EXSTYLE, GetAncestor, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST,
+        IsWindowVisible, LWA_ALPHA, SW_HIDE, SW_SHOWNA, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SetLayeredWindowAttributes, SetWindowPos, ShowWindow,
+        WINDOW_EX_STYLE, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_EX_TRANSPARENT, WindowFromPoint,
     };
     #[cfg(any(
         target_arch = "aarch64",
@@ -200,14 +251,41 @@ mod win32 {
     use super::{WindowHints, WindowLayer};
     use crate::{PlatformError, Result};
 
-    pub(super) fn apply(handle: RawWindowHandle, hints: &WindowHints) -> Result<()> {
-        let RawWindowHandle::Win32(handle) = handle else {
-            return Err(PlatformError::InvalidWindowHandle(
+    fn hwnd(handle: RawWindowHandle) -> Result<HWND> {
+        match handle {
+            RawWindowHandle::Win32(handle) => Ok(handle.hwnd.get() as HWND),
+            _ => Err(PlatformError::InvalidWindowHandle(
                 "expected a Win32 window handle",
-            ));
-        };
-        let hwnd = handle.hwnd.get() as HWND;
+            )),
+        }
+    }
 
+    pub(super) fn window_at(
+        source: RawWindowHandle,
+        (x, y): (f32, f32),
+        scale_factor: f32,
+        windows: &[RawWindowHandle],
+    ) -> Result<Option<usize>> {
+        let mut point = POINT {
+            x: (x * scale_factor).round() as i32,
+            y: (y * scale_factor).round() as i32,
+        };
+        // SAFETY: plain call on a window handle; `point` outlives it.
+        if unsafe { ClientToScreen(hwnd(source)?, &mut point) } == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        // SAFETY: read-only queries; both return null if there is no window.
+        let hit = unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) };
+        for (index, window) in windows.iter().enumerate() {
+            if hwnd(*window)? == hit {
+                return Ok(Some(index));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) fn apply(handle: RawWindowHandle, hints: &WindowHints) -> Result<()> {
+        let hwnd = hwnd(handle)?;
         let current = read_ex_style(hwnd)?;
         let desired = desired_ex_style(current, hints);
         let mut flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
@@ -372,7 +450,9 @@ mod win32 {
 #[cfg(target_os = "macos")]
 mod appkit {
     use objc2::MainThreadMarker;
-    use objc2_app_kit::{NSView, NSWindowCollectionBehavior, NSWindowLevel};
+    use objc2::rc::Retained;
+    use objc2_app_kit::{NSView, NSWindow, NSWindowCollectionBehavior, NSWindowLevel};
+    use objc2_foundation::NSPoint;
     use raw_window_handle::RawWindowHandle;
 
     use super::{WindowHints, WindowLayer};
@@ -399,26 +479,64 @@ mod appkit {
         assert!(NORMAL_LEVEL < FLOATING_LEVEL);
     };
 
+    fn main_thread() -> Result<MainThreadMarker> {
+        MainThreadMarker::new().ok_or(PlatformError::InvalidWindowHandle(
+            "AppKit windows can only be used on the main thread",
+        ))
+    }
+
     /// # Safety
     ///
     /// For an AppKit handle, `ns_view` must point to a live `NSView`.
-    pub(super) unsafe fn apply(handle: RawWindowHandle, hints: &WindowHints) -> Result<()> {
+    unsafe fn window_of(
+        handle: RawWindowHandle,
+        _main_thread: MainThreadMarker,
+    ) -> Result<Retained<NSWindow>> {
         let RawWindowHandle::AppKit(handle) = handle else {
             return Err(PlatformError::InvalidWindowHandle(
                 "expected an AppKit window handle",
             ));
         };
-        if MainThreadMarker::new().is_none() {
-            return Err(PlatformError::InvalidWindowHandle(
-                "AppKit windows can only be changed on the main thread",
-            ));
-        }
         // SAFETY: the caller guarantees `ns_view` points to a live NSView, and
         // we are on the main thread, where AppKit objects may be used.
         let view: &NSView = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
-        let window = view.window().ok_or(PlatformError::InvalidWindowHandle(
+        view.window().ok_or(PlatformError::InvalidWindowHandle(
             "the view is not attached to a window",
-        ))?;
+        ))
+    }
+
+    /// # Safety
+    ///
+    /// For AppKit handles, `ns_view` must point to a live `NSView`.
+    pub(super) unsafe fn window_at(
+        source: RawWindowHandle,
+        (x, y): (f32, f32),
+        windows: &[RawWindowHandle],
+    ) -> Result<Option<usize>> {
+        let main_thread = main_thread()?;
+        // SAFETY: forwarded from this function's own contract.
+        let source = unsafe { window_of(source, main_thread) }?;
+        // AppKit counts from the bottom.
+        let height = source
+            .contentView()
+            .map_or(0., |content| content.frame().size.height);
+        let point = source.convertPointToScreen(NSPoint::new(f64::from(x), height - f64::from(y)));
+        let hit = NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(point, 0, main_thread);
+        for (index, window) in windows.iter().enumerate() {
+            // SAFETY: as above.
+            if unsafe { window_of(*window, main_thread) }?.windowNumber() == hit {
+                return Ok(Some(index));
+            }
+        }
+        Ok(None)
+    }
+
+    /// # Safety
+    ///
+    /// For an AppKit handle, `ns_view` must point to a live `NSView`.
+    pub(super) unsafe fn apply(handle: RawWindowHandle, hints: &WindowHints) -> Result<()> {
+        // SAFETY: forwarded from this function's own contract.
+        let window = unsafe { window_of(handle, main_thread()?) }?;
 
         window.setLevel(match hints.layer {
             WindowLayer::Normal => NORMAL_LEVEL,
@@ -483,6 +601,7 @@ mod tests {
             desktop_layer: false,
             skip_taskbar: false,
             click_through: false,
+            window_at: false,
         };
         for hints in [
             WindowHints {
@@ -518,14 +637,28 @@ mod tests {
         // SAFETY: a foreign handle kind is rejected (or, on Linux, ignored)
         // before it could be used.
         let result = unsafe { apply_hints_to_raw_handle(foreign, &WindowHints::default()) };
+        // SAFETY: as above.
+        let found = unsafe { window_at(foreign, (0., 0.), 1., &[foreign]) };
         if cfg!(target_os = "linux") {
             result.expect("Linux accepts default hints for any handle");
+            assert!(matches!(
+                found,
+                Err(crate::PlatformError::Unsupported { .. })
+            ));
         } else {
             assert!(matches!(
                 result,
                 Err(crate::PlatformError::InvalidWindowHandle(_))
             ));
+            assert!(matches!(
+                found,
+                Err(crate::PlatformError::InvalidWindowHandle(_))
+            ));
         }
+        assert_eq!(
+            WindowCapabilities::current().window_at,
+            !cfg!(target_os = "linux")
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -714,6 +847,15 @@ mod tests {
             // Re-applying the same hints is a no-op.
             apply_hints_to_window(&window, &WindowHints::default()).expect("idempotent");
             assert_eq!(window.ex_style(), style);
+        }
+
+        #[test]
+        fn a_window_that_is_not_shown_is_not_found_under_the_pointer() {
+            let window = TestWindow::new();
+            let handle = raw_handle(&window).expect("handle");
+            // SAFETY: `window` is alive until the end of this test.
+            let found = unsafe { window_at(handle, (4., 4.), 1.5, &[handle]) };
+            assert_eq!(found.expect("looked up"), None);
         }
 
         #[test]

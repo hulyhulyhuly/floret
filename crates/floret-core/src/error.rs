@@ -48,6 +48,10 @@ pub enum CoreError {
     #[error("category {0:?} not found")]
     CategoryNotFound(String),
 
+    /// See [`crate::links`].
+    #[error("{0}")]
+    InvalidLink(&'static str),
+
     /// The extension is not in [`crate::storage::IMAGE_EXTENSIONS`].
     #[error("unsupported image extension {0:?}")]
     InvalidImageExtension(String),

@@ -577,9 +577,21 @@ impl SettingsView {
                 .layout(WIDE_FIELD)
                 .description(tr_app(cx, AppText::TileOpacityHint)),
             );
+        let experiments = SettingGroup::new()
+            .title(tr_app(cx, AppText::Experiments))
+            .item(
+                switch_item(
+                    tr_app(cx, AppText::TileLinks),
+                    |c| c.tile_links,
+                    |c, v| c.tile_links = v,
+                    defaults.tile_links,
+                )
+                .description(tr_app(cx, AppText::TileLinksHint)),
+            );
         let page = SettingPage::new(tr(cx, TextKey::SettingsTiles))
             .icon(Icon::new(Lucide::StickyNote))
-            .group(group);
+            .group(group)
+            .group(experiments);
         if capabilities.always_on_top || capabilities.desktop_layer {
             page
         } else {

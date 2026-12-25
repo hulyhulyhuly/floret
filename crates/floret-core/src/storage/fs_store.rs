@@ -23,6 +23,7 @@ use super::{
 };
 use crate::error::{CoreError, Result};
 use crate::i18n::{Locale, TextKey};
+use crate::links::{self, NoteLink};
 use crate::model::{CategoryName, MIN_EDIT_STEP, Note, NoteColor, NoteGeometry, NoteId, NoteKind};
 
 /// Version written into every metadata sidecar, for future migrations.
@@ -57,6 +58,8 @@ struct NoteMeta {
     tile_open: bool,
     shaded: bool,
     title_override: Option<String>,
+    #[serde(deserialize_with = "links::deserialize_leniently")]
+    links: Vec<NoteLink>,
     created_at: Option<DateTime<Utc>>,
     updated_at: Option<DateTime<Utc>>,
     /// [`body_hash`] of the body `updated_at` belongs to. A different body on
@@ -103,6 +106,7 @@ impl NoteMeta {
             tile_open: note.tile_open,
             shaded: note.shaded,
             title_override: note.title_override.clone(),
+            links: note.links.clone(),
             created_at: Some(note.created_at),
             updated_at: Some(note.updated_at),
             body_hash: Some(body_hash(&note.body)),
@@ -847,6 +851,7 @@ impl FsNoteStore {
             tile_open: meta.tile_open,
             shaded: meta.shaded,
             title_override: meta.title_override,
+            links: links::sanitized(meta.links, id),
             created_at: meta.created_at.unwrap_or(times.created),
             updated_at,
         })
@@ -1592,6 +1597,8 @@ mod tests {
         note.tile_open = true;
         note.shaded = true;
         note.title_override = Some("Custom".into());
+        note.link_to(NoteId::new(), Some("next")).expect("link");
+        note.link_to(NoteId::new(), None).expect("link");
         store.save(&note).expect("save");
 
         assert_eq!(store.load(note.id).expect("load"), note);
@@ -1760,6 +1767,31 @@ mod tests {
     }
 
     #[test]
+    fn a_link_that_makes_no_sense_does_not_cost_the_others() {
+        let (_dir, store) = store();
+        let note = note_in("text", "Ideas");
+        store.save(&note).expect("save");
+        let target = NoteId::new();
+        let links = serde_json::json!([
+            { "target": "not an id" },
+            { "target": target, "label": "next" },
+            { "target": note.id },
+            "text",
+        ]);
+        std::fs::write(
+            store.meta_path(note.id),
+            serde_json::json!({ "category": "Ideas", "links": links }).to_string(),
+        )
+        .expect("write");
+
+        let loaded = store.load(note.id).expect("load");
+        assert_eq!(loaded.category, "Ideas");
+        assert_eq!(loaded.links.len(), 1);
+        assert_eq!(loaded.links[0].target, target);
+        assert_eq!(loaded.links[0].label.as_deref(), Some("next"));
+    }
+
+    #[test]
     fn metadata_of_a_newer_version_survives_every_kind_of_edit() {
         let (_dir, store) = store();
         let note = note_in("body", "Work");
@@ -1768,9 +1800,9 @@ mod tests {
         let read = || -> serde_json::Value {
             serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("JSON")
         };
-        let links = serde_json::json!([{ "target": NoteId::new().to_string() }]);
+        let reminders = serde_json::json!([{ "at": "2030-01-01T09:00:00Z" }]);
         let mut newer = read();
-        newer["links"] = links.clone();
+        newer["reminders"] = reminders.clone();
         newer["geometry"]["screen"] = 2.into();
         std::fs::write(&path, newer.to_string()).expect("write");
 
@@ -1787,7 +1819,7 @@ mod tests {
             .expect("save");
 
         let json = read();
-        assert_eq!(json["links"], links);
+        assert_eq!(json["reminders"], reminders);
         assert_eq!(json["geometry"]["screen"], 2);
         assert_eq!(json["pinned"], true);
         assert_eq!(json["category"], "Play");

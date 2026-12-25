@@ -9,7 +9,8 @@
 //! title or pressing `ToggleTileShade`), and close. Titles and categories are
 //! changed in the main window. The body is rendered Markdown (tasks
 //! clickable) or plain text, both selectable, and switches to an inline editor
-//! on double click.
+//! on double click. If links between tiles are on, a strip for them follows
+//! ([`tile_links`](crate::views::tile_links)).
 //!
 //! Keyboard: the root carries [`TILE_CONTEXT`], plus [`TILE_VIEW_CONTEXT`]
 //! while not editing; see [`crate::actions`] for the bindings. Shortcuts
@@ -57,6 +58,7 @@ use crate::text::{AppText, tr, tr_app, tr_app_fmt};
 use crate::theme::{NotePalette, note_palette_for, note_text_size, scaled_px, ui_rems};
 use crate::views::color_orb::{PaletteSide, color_orb};
 use crate::views::editor::NoteEditorPane;
+use crate::views::tile_links::{LinkStrip, TileLinks, link_frame};
 use crate::views::widgets::{
     empty_state, show_window_toast, task_progress_badge, title_bar, title_bar_controls,
     title_bar_row, title_bar_separator,
@@ -408,6 +410,7 @@ pub struct TileView {
     task_progress: TaskProgress,
     /// The inline editor while editing in place.
     editor: Option<Entity<NoteEditorPane>>,
+    pub(super) link_strip: Entity<LinkStrip>,
     /// Bounds not yet written; flushed by the timer, on close and on quit.
     pending_geometry: Option<NoteGeometry>,
     save_geometry: Option<Task<()>>,
@@ -433,6 +436,7 @@ impl TileView {
         cx: &mut Context<Self>,
     ) -> Self {
         let app = FloretAppGlobal::state(cx);
+        let links = TileLinks::shared(cx);
         let subscriptions = vec![
             // `render` picks up body changes; layer and title follow the note.
             cx.observe_in(&app, window, |this, _, window, cx| {
@@ -440,6 +444,7 @@ impl TileView {
                 cx.notify();
             }),
             cx.subscribe_in(&app, window, Self::on_app_event),
+            cx.observe(&links, |_, _, cx| cx.notify()),
             cx.observe_window_bounds(window, |this, window, cx| {
                 this.on_bounds_changed(window, cx);
             }),
@@ -481,6 +486,7 @@ impl TileView {
             prepared,
             task_progress: TaskProgress::default(),
             editor: None,
+            link_strip: cx.new(|cx| LinkStrip::new(note_id, window, cx)),
             pending_geometry: None,
             save_geometry: None,
             focus_handle,
@@ -1249,6 +1255,7 @@ impl Render for TileView {
             1.0
         };
         let editing = self.editor.is_some();
+        let has_link_strip = !note.shaded && self.app.read(cx).config().tile_links;
         let mut key_context = KeyContext::default();
         key_context.add(TILE_CONTEXT);
         if !editing {
@@ -1291,6 +1298,8 @@ impl Render for TileView {
                         .child(self.render_body(&note, cx)),
                 )
             })
+            .when(has_link_strip, |this| this.child(self.link_strip.clone()))
+            .children(link_frame(&note, &palette, cx))
             .into_any_element()
     }
 }

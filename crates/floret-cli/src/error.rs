@@ -179,7 +179,8 @@ impl From<CoreError> for CliError {
             | CoreError::EmptyImage
             | CoreError::PathTraversal(_)
             | CoreError::UnsupportedImportFile(_)
-            | CoreError::TooLarge { .. } => ErrorKind::InvalidInput,
+            | CoreError::TooLarge { .. }
+            | CoreError::InvalidLink(_) => ErrorKind::InvalidInput,
             CoreError::DataDirBusy
             | CoreError::DataDirLocked(_)
             | CoreError::DataDirMoved { .. } => ErrorKind::Busy,

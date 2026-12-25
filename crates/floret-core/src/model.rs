@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::{CoreError, Result};
+use crate::links::NoteLink;
 
 /// Identifier of a note.
 ///
@@ -368,6 +369,10 @@ pub struct Note {
     /// from the body; see [`Note::display_title`].
     #[serde(default)]
     pub title_override: Option<String>,
+    /// Links to other notes, in the order they were made. Change them with
+    /// [`Note::link_to`] and [`Note::unlink_from`].
+    #[serde(default)]
+    pub links: Vec<NoteLink>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -387,6 +392,7 @@ impl Note {
             tile_open: false,
             shaded: false,
             title_override: None,
+            links: Vec::new(),
             created_at: now,
             updated_at: now,
         }

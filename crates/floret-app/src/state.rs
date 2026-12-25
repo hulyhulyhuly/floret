@@ -624,6 +624,19 @@ impl AppState {
         self.apply(result, cx);
     }
 
+    /// Links `source` to `target`, or takes that link back.
+    pub fn toggle_note_link(&mut self, source: NoteId, target: NoteId, cx: &mut Context<Self>) {
+        let is_linked = self
+            .note(source)
+            .is_some_and(|note| note.is_linked_to(target));
+        let result = if is_linked {
+            self.library.unlink_notes(source, target)
+        } else {
+            self.library.link_notes(source, target)
+        };
+        self.apply(result, cx);
+    }
+
     /// Stores a tile's window bounds. Geometry is not shown anywhere, so
     /// observers are not woken for it. While the data folder moves it is
     /// skipped without a toast: the next move or close of the tile saves it.
@@ -1724,12 +1737,14 @@ mod tests {
             desktop_layer: false,
             skip_taskbar: false,
             click_through: false,
+            window_at: false,
         };
         let all = WindowCapabilities {
             always_on_top: true,
             desktop_layer: true,
             skip_taskbar: true,
             click_through: true,
+            window_at: true,
         };
         for layer in [
             TileLayer::Normal,
