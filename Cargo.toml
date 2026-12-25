@@ -75,7 +75,7 @@ arboard = "3.7.0"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 rfd = "0.18.0"
 # 0.12 matches GPUI's own parking_lot, avoiding a second copy of the crate (0.13 exists).
-parking_lot = "0.12.5"
+parking_lot = "0.13.0"
 # Matches gpui-component's notify 9.0.0 so the crate is compiled only once.
 # Pure Rust on all targets; `macos_fsevent` selects FSEvents via objc2 on macOS
 # and has no effect on Windows or Linux.
