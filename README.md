@@ -214,12 +214,12 @@ the files, under *Assets*. `<version>` stands for its number, such as `1.0.0`.
 | --- | --- |
 | Windows 10 version 1703 or newer, 64-bit (x64) | `floret-<version>-windows-x64-setup.exe` (installer) or `floret-<version>-windows-x64.zip` (portable) |
 | Mac with Apple silicon (M1 or newer), macOS 12 or newer | `floret-<version>-macos-arm64.dmg` |
-| Mac with an Intel processor, macOS 12 or newer | `floret-<version>-macos-x64.dmg` |
 | Linux on a 64-bit PC (x64) | `floret-<version>-linux-x64.tar.gz` |
 
-*About This Mac* in the Apple menu says which kind of Mac you have. The
-`.app.tar.gz` and `latest.json` files are for Floret's own updates. For other
-systems, see [Building from source](#building-from-source).
+There is no package for Macs with an Intel processor; *About This Mac* in the Apple
+menu says which kind you have. The `.app.tar.gz` and `latest.json` files are for
+Floret's own updates. For other systems, see
+[Building from source](#building-from-source).
 
 To check a download, compare its checksum with the one in `SHA256SUMS`, or run
 `gh attestation verify <file> --repo hulyhulyhuly/floret`.
@@ -437,13 +437,13 @@ add-ons.
 cargo xtask package              # writes the packages to target/package
 ```
 
-`--out <DIR>` chooses another folder, and `--target <TRIPLE>` another processor of
-the same system. The Windows installer needs
+`--out <DIR>` chooses another folder. The Windows installer needs
 [Inno Setup 6](https://jrsoftware.org/isinfo.php); without it, you get only the
 zip.
 
-Both commands work on the systems that Floret is released for: Windows and Linux
-on x64, and macOS. They differ from a plain `cargo build --release` in three ways:
+Both commands work on the computers that Floret is released for: Windows and Linux
+on x64, and Macs with Apple silicon. They differ from a plain `cargo build --release`
+in three ways:
 
 - They build `floret` and `floret-cli`, and add the icon, the menu entry and the
   licenses. *Settings → Integrations* needs both programs in one folder.

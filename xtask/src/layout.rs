@@ -9,7 +9,6 @@ use anyhow::{Context as _, bail};
 pub enum Target {
     WindowsX64,
     MacosArm64,
-    MacosX64,
     LinuxX64,
 }
 
@@ -20,13 +19,21 @@ pub enum Os {
     Linux,
 }
 
+impl Os {
+    /// The one this runs on. Unlike [`Target::host`], it does not depend on the
+    /// processor: a Mac with an Intel processor can build the package for Apple silicon.
+    pub fn host() -> anyhow::Result<Self> {
+        Ok(match std::env::consts::OS {
+            "windows" => Self::Windows,
+            "macos" => Self::Macos,
+            "linux" => Self::Linux,
+            os => bail!("there is no Floret package for {os}"),
+        })
+    }
+}
+
 impl Target {
-    pub const ALL: [Self; 4] = [
-        Self::WindowsX64,
-        Self::MacosArm64,
-        Self::MacosX64,
-        Self::LinuxX64,
-    ];
+    pub const ALL: [Self; 3] = [Self::WindowsX64, Self::MacosArm64, Self::LinuxX64];
 
     /// The machine this runs on, if Floret is released for it.
     pub fn host() -> anyhow::Result<Self> {
@@ -34,7 +41,6 @@ impl Target {
         Ok(match (os, arch) {
             ("windows", "x86_64") => Self::WindowsX64,
             ("macos", "aarch64") => Self::MacosArm64,
-            ("macos", "x86_64") => Self::MacosX64,
             ("linux", "x86_64") => Self::LinuxX64,
             _ => bail!("there is no Floret package for {os} on {arch}"),
         })
@@ -56,7 +62,6 @@ impl Target {
         match self {
             Self::WindowsX64 => "x86_64-pc-windows-msvc",
             Self::MacosArm64 => "aarch64-apple-darwin",
-            Self::MacosX64 => "x86_64-apple-darwin",
             Self::LinuxX64 => "x86_64-unknown-linux-gnu",
         }
     }
@@ -66,7 +71,6 @@ impl Target {
         match self {
             Self::WindowsX64 => "windows-x64",
             Self::MacosArm64 => "macos-arm64",
-            Self::MacosX64 => "macos-x64",
             Self::LinuxX64 => "linux-x64",
         }
     }
@@ -74,7 +78,7 @@ impl Target {
     pub const fn os(self) -> Os {
         match self {
             Self::WindowsX64 => Os::Windows,
-            Self::MacosArm64 | Self::MacosX64 => Os::Macos,
+            Self::MacosArm64 => Os::Macos,
             Self::LinuxX64 => Os::Linux,
         }
     }
@@ -238,7 +242,6 @@ mod tests {
             [
                 "floret-1.0.1-windows-x64.zip",
                 "floret-1.0.1-macos-arm64.app.tar.gz",
-                "floret-1.0.1-macos-x64.app.tar.gz",
                 "floret-1.0.1-linux-x64.tar.gz",
             ]
         );
@@ -267,7 +270,6 @@ mod tests {
     fn unix_archives_have_one_top_folder() {
         for (target, top) in [
             (Target::MacosArm64, "Floret.app/"),
-            (Target::MacosX64, "Floret.app/"),
             (Target::LinuxX64, "floret/"),
         ] {
             assert!(paths(target).iter().all(|path| path.starts_with(top)));

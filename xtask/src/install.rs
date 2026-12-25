@@ -41,7 +41,7 @@ pub fn install(options: &InstallOptions) -> anyhow::Result<()> {
 
 pub fn uninstall(dir: Option<&Path>) -> anyhow::Result<()> {
     let dir = absolute(dir)?;
-    match Target::host()?.os() {
+    match Os::host()? {
         Os::Windows => uninstall_windows(dir),
         Os::Macos => uninstall_macos(dir),
         Os::Linux => uninstall_linux(dir),
