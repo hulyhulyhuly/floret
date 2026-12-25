@@ -6,7 +6,8 @@
 //! Dragging the handle onto another tile links the note to that one; doing it
 //! again takes the link back. Clicking the handle offers the tiles in a menu
 //! instead. That works without a mouse, and where nothing tells what is under the
-//! pointer outside of a window (Linux).
+//! pointer outside of a window (Linux). The menu also gathers the tiles of all
+//! linked notes next to this one.
 //!
 //! No lines cross the desktop. Instead, a tile gets a frame while it is linked with
 //! the one in front, or with the one whose strip the pointer is on, and its chip
@@ -14,8 +15,9 @@
 
 use floret_core::i18n::TextKey;
 use floret_core::links::{LinkDirection, linked_notes};
-use floret_core::model::{Note, NoteId};
-use floret_platform::window_ext::{self, WindowCapabilities};
+use floret_core::model::{Note, NoteId, NoteKind};
+use floret_platform::placement::{self, ScreenRect};
+use floret_platform::window_ext::{self, RawWindowHandle, WindowCapabilities};
 use gpui_kit::base::Popup;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
@@ -41,6 +43,8 @@ const DRAG_DISTANCE: f64 = 4.;
 /// Sizes at 100 % UI scale.
 const STRIP_HEIGHT: f32 = 26.;
 const CHIP_TITLE_WIDTH: f32 = 120.;
+/// Between tiles that have been gathered.
+const TILE_GAP: f64 = 8.;
 /// Titles are cut to this many characters in the menu, which does not do it.
 const MENU_TITLE_CHARS: usize = 32;
 
@@ -505,18 +509,12 @@ fn tile_at(position: Point<Pixels>, source: NoteId, cx: &mut AsyncWindowContext)
     let (from, scale_factor, tiles) = cx
         .update(|window, cx| {
             let from = window_ext::raw_handle(window).ok()?;
-            let handles = FloretAppGlobal::state(cx)
-                .read(cx)
-                .windows
-                .tile_windows
-                .clone();
-            let tiles: Vec<_> = handles
+            let state = FloretAppGlobal::state(cx).read(cx);
+            let ids: Vec<_> = state.windows.tile_windows.keys().copied().collect();
+            let tiles: Vec<_> = ids
                 .into_iter()
-                .filter(|(id, _)| *id != source)
-                .filter_map(|(id, handle)| {
-                    let raw = handle.update(cx, |_, window, _| window_ext::raw_handle(window));
-                    Some((id, raw.ok()?.ok()?))
-                })
+                .filter(|id| *id != source)
+                .filter_map(|id| Some((id, tile_handle(id, cx)?)))
                 .collect();
             Some((from, window.scale_factor(), tiles))
         })
@@ -534,6 +532,87 @@ fn tile_at(position: Point<Pixels>, source: NoteId, cx: &mut AsyncWindowContext)
             None
         }
     }
+}
+
+/// The window of an open tile, for what GPUI cannot do.
+fn tile_handle(id: NoteId, cx: &mut App) -> Option<RawWindowHandle> {
+    let state = FloretAppGlobal::state(cx).read(cx);
+    let window = *state.windows.tile_windows.get(&id)?;
+    let handle = window.update(cx, |_, window, _| window_ext::raw_handle(window));
+    handle.ok()?.ok()
+}
+
+/// Puts the tiles of the notes linked with `source` next to its own, the one of
+/// `window`, and opens those that are closed.
+fn gather_linked_tiles(source: NoteId, window: &mut Window, cx: &mut App) {
+    let state = FloretAppGlobal::state(cx);
+    let linked: Vec<_> = linked_notes(state.read(cx).notes(), source)
+        .into_iter()
+        // Those pinned to the desktop stay behind other windows.
+        .map(|linked| (linked.note.id, linked.note.kind != NoteKind::Tile))
+        .collect();
+    for (id, _) in &linked {
+        if !state.read(cx).windows.tile_windows.contains_key(id) {
+            open_tile_window(*id, cx);
+        }
+    }
+    // A tile that opens takes the focus.
+    window.activate_window();
+    window
+        .spawn(cx, async move |cx| {
+            let handles = cx.update(|window, cx| {
+                let source = window_ext::raw_handle(window).ok()?;
+                let tiles: Vec<_> = linked
+                    .into_iter()
+                    .filter_map(|(id, raise)| Some((tile_handle(id, cx)?, raise)))
+                    .collect();
+                Some((source, tiles))
+            });
+            let Ok(Some((source, tiles))) = handles else {
+                return;
+            };
+            // Twice, because a tile that comes from a screen with another scale
+            // changes its size on the way.
+            for _ in 0..2 {
+                // SAFETY: as in `tile_at`: nothing runs in between that could close
+                // one of the windows.
+                if let Err(error) = unsafe { arrange_beside(source, &tiles) } {
+                    tracing::warn!(%error, "could not gather the linked tiles");
+                    return;
+                }
+            }
+        })
+        .detach();
+}
+
+/// Moves `tiles` next to `source`; with each comes whether to raise it.
+///
+/// Must run outside of updates; see [`placement`].
+///
+/// # Safety
+///
+/// As for [`placement::placement`], for all of the windows.
+unsafe fn arrange_beside(
+    source: RawWindowHandle,
+    tiles: &[(RawWindowHandle, bool)],
+) -> floret_platform::Result<()> {
+    // SAFETY: forwarded from this function's own contract.
+    let anchor = unsafe { placement::placement(source) }?;
+    let sizes = tiles
+        .iter()
+        .map(|(tile, _)| {
+            // SAFETY: as above.
+            let ScreenRect { width, height, .. } = unsafe { placement::placement(*tile) }?.window;
+            Ok((width, height))
+        })
+        .collect::<floret_platform::Result<Vec<_>>>()?;
+    let gap = TILE_GAP * anchor.logical_pixel;
+    let places = placement::beside(anchor.window, &sizes, anchor.screen, gap);
+    for ((tile, raise), place) in tiles.iter().zip(places) {
+        // SAFETY: as above.
+        unsafe { placement::move_window(*tile, place, *raise) }?;
+    }
+    Ok(())
 }
 
 fn toggle_link(source: NoteId, target: NoteId, cx: &mut App) {
@@ -566,6 +645,8 @@ fn link_items(menu: PopupMenu, source: NoteId, window: &Window, cx: &App) -> Pop
         .scrollable(true)
         // Menus keep 8 px off the window's edges and have a border.
         .max_h(window.viewport_size().height - px(18.));
+    let can_gather =
+        WindowCapabilities::current().placement && !linked_notes(state.notes(), source).is_empty();
     let menu = linked.chain(others).fold(empty, |menu, (note, is_linked)| {
         let target = note.id;
         menu.item(
@@ -577,7 +658,12 @@ fn link_items(menu: PopupMenu, source: NoteId, window: &Window, cx: &App) -> Pop
     if menu.is_empty() {
         return menu.item(PopupMenuItem::new(tr_app(cx, AppText::NoTilesToLink)).disabled(true));
     }
-    menu
+    menu.when(can_gather, |menu| {
+        menu.separator().item(
+            PopupMenuItem::new(tr_app(cx, AppText::GatherTiles))
+                .on_click(move |_, window, cx| gather_linked_tiles(source, window, cx)),
+        )
+    })
 }
 
 fn shortened(title: &str) -> SharedString {
@@ -879,6 +965,24 @@ mod tests {
             state.windows.tile_windows.contains_key(&app.notes[0])
         });
         assert!(is_open);
+    }
+
+    #[gpui_kit::test]
+    fn gathering_opens_the_tiles_of_all_linked_notes(cx: &mut TestAppContext) {
+        let app = TestApp::start(&["first", "second", "third", "fourth"], cx);
+        switch_on(&app, cx);
+        link(&app, 0, 1, cx);
+        link(&app, 2, 0, cx);
+        let tile = app.open_tile(app.notes[0], cx);
+        cx.update_window(tile, |_, window, cx| {
+            gather_linked_tiles(app.notes[0], window, cx);
+        })
+        .expect("the tile is open");
+        cx.run_until_parked();
+        let is_open = app.state.read_with(cx, |state, _| {
+            [0, 1, 2, 3].map(|index| state.windows.tile_windows.contains_key(&app.notes[index]))
+        });
+        assert_eq!(is_open, [true, true, true, false]);
     }
 
     #[gpui_kit::test]

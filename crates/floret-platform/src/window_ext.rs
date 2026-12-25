@@ -14,7 +14,8 @@
 //! inside an update and apply the hints with [`apply_hints_to_raw_handle`]
 //! once that update has returned.
 
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use raw_window_handle::HasWindowHandle;
+pub use raw_window_handle::RawWindowHandle;
 
 #[cfg(target_os = "linux")]
 use crate::PlatformError;
@@ -46,6 +47,8 @@ pub struct WindowCapabilities {
     pub click_through: bool,
     /// Whether [`window_at`] finds windows.
     pub window_at: bool,
+    /// Whether [`crate::placement`] finds and moves windows.
+    pub placement: bool,
 }
 
 impl WindowCapabilities {
@@ -61,6 +64,7 @@ impl WindowCapabilities {
                 skip_taskbar: true,
                 click_through: true,
                 window_at: true,
+                placement: true,
             }
         }
         #[cfg(target_os = "linux")]
@@ -71,6 +75,7 @@ impl WindowCapabilities {
                 skip_taskbar: false,
                 click_through: false,
                 window_at: false,
+                placement: false,
             }
         }
     }
@@ -217,7 +222,7 @@ pub unsafe fn window_at(
 }
 
 #[cfg(target_os = "windows")]
-mod win32 {
+pub(crate) mod win32 {
     use std::io;
     use std::time::Duration;
 
@@ -251,7 +256,7 @@ mod win32 {
     use super::{WindowHints, WindowLayer};
     use crate::{PlatformError, Result};
 
-    fn hwnd(handle: RawWindowHandle) -> Result<HWND> {
+    pub(crate) fn hwnd(handle: RawWindowHandle) -> Result<HWND> {
         match handle {
             RawWindowHandle::Win32(handle) => Ok(handle.hwnd.get() as HWND),
             _ => Err(PlatformError::InvalidWindowHandle(
@@ -448,7 +453,7 @@ mod win32 {
 }
 
 #[cfg(target_os = "macos")]
-mod appkit {
+pub(crate) mod appkit {
     use objc2::MainThreadMarker;
     use objc2::rc::Retained;
     use objc2_app_kit::{NSView, NSWindow, NSWindowCollectionBehavior, NSWindowLevel};
@@ -479,7 +484,7 @@ mod appkit {
         assert!(NORMAL_LEVEL < FLOATING_LEVEL);
     };
 
-    fn main_thread() -> Result<MainThreadMarker> {
+    pub(crate) fn main_thread() -> Result<MainThreadMarker> {
         MainThreadMarker::new().ok_or(PlatformError::InvalidWindowHandle(
             "AppKit windows can only be used on the main thread",
         ))
@@ -488,7 +493,7 @@ mod appkit {
     /// # Safety
     ///
     /// For an AppKit handle, `ns_view` must point to a live `NSView`.
-    unsafe fn window_of(
+    pub(crate) unsafe fn window_of(
         handle: RawWindowHandle,
         _main_thread: MainThreadMarker,
     ) -> Result<Retained<NSWindow>> {
@@ -602,6 +607,7 @@ mod tests {
             skip_taskbar: false,
             click_through: false,
             window_at: false,
+            placement: false,
         };
         for hints in [
             WindowHints {

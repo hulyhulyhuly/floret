@@ -116,6 +116,7 @@ app_text_catalog! {
     LinkStripHint => "Drag onto another tile to link", "拖到另一張磁貼即可連結", "拖到另一张磁贴即可链接";
     LinkHandleHint => "Drag onto another tile to link it, or click to choose", "拖到另一張磁貼即可連結，或點擊選擇", "拖到另一张磁贴即可链接，或点击选择";
     LinkHandleClickHint => "Choose the tiles to link", "選擇要連結的磁貼", "选择要链接的磁贴";
+    GatherTiles => "Gather Linked Tiles", "收攏相連的磁貼", "收拢相连的磁贴";
     NoTilesToLink => "No other tile is open", "沒有開啟其他磁貼", "没有打开其他磁贴";
 
     // In-app keyboard shortcuts (cheat sheet rows and groups).

@@ -1738,6 +1738,7 @@ mod tests {
             skip_taskbar: false,
             click_through: false,
             window_at: false,
+            placement: false,
         };
         let all = WindowCapabilities {
             always_on_top: true,
@@ -1745,6 +1746,7 @@ mod tests {
             skip_taskbar: true,
             click_through: true,
             window_at: true,
+            placement: true,
         };
         for layer in [
             TileLayer::Normal,
