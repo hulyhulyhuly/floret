@@ -34,21 +34,22 @@ use crate::actions::{
     CloseWindow, CopyMarkdown, DeleteActiveNote, ExportMarkdown, FocusSearch, FocusTitle,
     ImportMarkdown, MAIN_CONTEXT, NewNote, OpenAsTile, OpenCommandPalette, OpenShortcutsReference,
     SaveNote, SelectNextNote, SelectPreviousNote, SetEditMode, SetNoteColor, SetPreviewMode,
-    SetSplitMode, ShortcutId, TogglePinNote, ToggleSidebar, color_hint,
+    SetSplitMode, ShortcutId, TogglePinNote, ToggleSidebar,
 };
 use crate::assets::Lucide;
 use crate::library::CategoryFilter;
 use crate::state::{AppEvent, AppState, FloretAppGlobal, WindowSlot};
 use crate::text::{AppText, tr, tr_app, tr_app_fmt, tr_fmt};
 use crate::theme::{note_palette_for, ui_rems};
+use crate::views::color_palette::{ColorTarget, Swatches};
 use crate::views::command_palette::{CommandPalette, CommandPaletteEvent, PaletteCommand};
 use crate::views::editor::{NoteEditorEvent, NoteEditorPane, SaveStatus};
 use crate::views::history::open_version_history;
 use crate::views::note_actions;
 use crate::views::preview::{MarkdownPreviewPane, PreviewEvent};
 use crate::views::widgets::{
-    blossom_badge, color_dot, color_swatches, empty_state, relative_time, row_excerpt,
-    task_progress_badge, title_bar, title_bar_controls, title_bar_row,
+    blossom_badge, color_dot, empty_state, relative_time, row_excerpt, task_progress_badge,
+    title_bar, title_bar_controls, title_bar_row,
 };
 use crate::views::{centered_window_options, open_in_slot};
 
@@ -1397,16 +1398,17 @@ impl MainWindow {
         let id = note.id;
         let theme = cx.theme().clone();
         let tile_open = self.app.read(cx).windows.tile_windows.contains_key(&id);
-        let colors = color_swatches(
-            note.color,
-            ui_rems(12.),
-            color_hint,
-            cx,
-            move |color, _, cx| {
-                let state = FloretAppGlobal::state(cx);
-                state.update(cx, |state, cx| state.set_note_color(id, color, cx));
-            },
-        );
+        let target = ColorTarget::Note(id);
+        let swatches = Swatches::new(target, note.color, 10., move |choice, window, cx| {
+            target.choose(choice, window, cx);
+        });
+        // Two rows of dots, no higher than the title beside them. The latest of the
+        // user's own colors and the button for another one go at their end.
+        let colors = h_flex()
+            .flex_none()
+            .gap_1()
+            .child(swatches.presets(cx))
+            .child(swatches.own(2, 3, cx));
 
         h_flex()
             .flex_none()

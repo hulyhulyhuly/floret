@@ -1733,7 +1733,7 @@ mod tests {
         let json = std::fs::read_to_string(&path).expect("read");
         // A color of a newer version, a hand-edit typo and a BOM.
         let edited = json
-            .replace(r#""color": "blue""#, r#""color": "teal""#)
+            .replace(r#""color": "blue""#, r#""color": "plaid""#)
             .replace(r#""shaded": false"#, r#""shaded": "no""#);
         assert_ne!(edited, json);
         std::fs::write(&path, format!("\u{feff}{edited}")).expect("write");
