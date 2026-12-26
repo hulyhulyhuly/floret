@@ -31,6 +31,7 @@ arboard.workspace = true
 image.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
 tempfile.workspace = true
 # Headless windows for `test_app`; see "Tests" in docs/ARCHITECTURE.md.
 gpui-kit = { workspace = true, features = ["test-support"] }

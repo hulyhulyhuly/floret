@@ -14,9 +14,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use floret_core::config::{
-    AUTO_SAVE_DELAY_MS_RANGE, AppConfig, DEFAULT_UI_SCALE, FONT_SIZE_RANGE, MAX_OWN_COLORS,
-    PAPER_TINT_RANGE, TAB_INDENT_SIZE_RANGE, TILE_OPACITY_RANGE, ThemePreference, UI_SCALE_RANGE,
-    ui_scale_percent,
+    AUTO_SAVE_DELAY_MS_RANGE, AppConfig, ColorTheme, DEFAULT_UI_SCALE, FONT_SIZE_RANGE,
+    MAX_OWN_COLORS, PAPER_TINT_RANGE, TAB_INDENT_SIZE_RANGE, TILE_OPACITY_RANGE, ThemePreference,
+    UI_SCALE_RANGE, ui_scale_percent,
 };
 use floret_core::i18n::{Locale, TextKey};
 use floret_core::model::ViewMode;
@@ -416,7 +416,8 @@ impl SettingsView {
 
     fn appearance_page(&self, cx: &App) -> SettingPage {
         let defaults = AppConfig::default();
-        let themes: Vec<(SharedString, SharedString)> = ThemePreference::ALL
+        let themes = ColorTheme::ALL.map(|theme| (theme.name().into(), theme.name().into()));
+        let modes: Vec<(SharedString, SharedString)> = ThemePreference::ALL
             .into_iter()
             .map(|theme| (theme_value(theme).into(), tr(cx, theme.into()).into()))
             .collect();
@@ -427,6 +428,41 @@ impl SettingsView {
             .icon(Icon::new(Lucide::Palette))
             .group(
                 SettingGroup::new()
+                    .item(
+                        SettingItem::new(
+                            tr(cx, TextKey::Theme),
+                            SettingField::dropdown(
+                                themes.to_vec(),
+                                |cx| read_config(cx, |c| c.color_theme.name().into()),
+                                |value, cx| {
+                                    if let Some(theme) = ColorTheme::ALL
+                                        .into_iter()
+                                        .find(|theme| theme.name() == value.as_ref())
+                                    {
+                                        update_config(cx, |c| c.color_theme = theme);
+                                    }
+                                },
+                            )
+                            .default_value(defaults.color_theme.name()),
+                        )
+                        .description(tr_app(cx, AppText::ThemeHint)),
+                    )
+                    .item(SettingItem::new(
+                        tr_app(cx, AppText::ColorMode),
+                        SettingField::dropdown(
+                            modes,
+                            |cx| read_config(cx, |c| theme_value(c.theme).into()),
+                            |value, cx| {
+                                if let Some(theme) = ThemePreference::ALL
+                                    .into_iter()
+                                    .find(|theme| theme_value(*theme) == value.as_ref())
+                                {
+                                    update_config(cx, |c| c.theme = theme);
+                                }
+                            },
+                        )
+                        .default_value(theme_value(defaults.theme)),
+                    ))
                     .item(
                         SettingItem::new(
                             tr_app(cx, AppText::UiScale),
@@ -455,22 +491,6 @@ impl SettingsView {
                         &self.editor_font,
                         fonts_loading,
                         cx,
-                    ))
-                    .item(SettingItem::new(
-                        tr(cx, TextKey::Theme),
-                        SettingField::dropdown(
-                            themes,
-                            |cx| read_config(cx, |c| theme_value(c.theme).into()),
-                            |value, cx| {
-                                if let Some(theme) = ThemePreference::ALL
-                                    .into_iter()
-                                    .find(|theme| theme_value(*theme) == value.as_ref())
-                                {
-                                    update_config(cx, |c| c.theme = theme);
-                                }
-                            },
-                        )
-                        .default_value(theme_value(defaults.theme)),
                     ))
                     .item(number_item(
                         tr(cx, TextKey::FontSize),

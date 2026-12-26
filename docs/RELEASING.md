@@ -171,6 +171,9 @@ cargo-about only sees crates. If `Cargo.lock` has a new version of
   [list of notices](https://github.com/CosmicHorrorDev/two-face/blob/v0.4.5/generated/acknowledgements_full.md)
   of `two-face`, at the tag of its version.
 
+The part about fonts belongs to the files in `assets/fonts`, which come with their
+licenses.
+
 ## The update key
 
 Floret installs an update only if `latest.json` is signed with the private key

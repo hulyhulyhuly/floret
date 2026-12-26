@@ -539,8 +539,9 @@ matrix.
 | `markdown_plugins` | `floret_markdown_extensions` (front matter, optional raw HTML and a GitHub Alerts `block_surface` for each of the five kinds), `PreparedMarkdown` (maps preview checkbox clicks back to task indices), and the local image resolver. |
 | `actions` | GPUI actions and `SHORTCUTS`, the single table of in-app key bindings: `register_keybindings`, the Settings cheat sheet and the toolbar tooltips all read it. Keys use the `secondary-` modifier (⌘ on macOS, Ctrl elsewhere) and are scoped by key context: `FloretMain`, `FloretTile` (plus `FloretTileView` while not editing inline), `FloretQuickNote`, `FloretEditor`, or none for app-wide commands. Tests check every binding on Windows, macOS and Linux against each other and against gpui-component's text-input keys. |
 | `keycaps` | Pure, per-OS display of bindings: `⇧⌘T` on macOS, `Ctrl+Shift+T` elsewhere, used by tooltips (`Bold (Ctrl+B)`) and key caps. |
-| `theme` | Theme-mode sync with the OS appearance, UI scale and fonts. |
-| `theme::paper` | `NotePalette` per `NoteColor` × light/dark. The ready-made papers (the "floral stationery" palette) are drawn by hand; the paper of any other color is computed from it. Both follow the paper tint of the settings, and tests hold them to minimum contrasts. |
+| `theme` | Applies the color theme, its light or dark side (which may follow the OS), the UI scale and the fonts. |
+| `theme::color_theme` | The windows in each `ColorTheme`: `gpui-component`'s own theme files for *Floret*, `assets/themes/kohaku-gems.json` for *Kohaku Gems*, and the embedded fonts. Tests check that the text of our theme file can be read and that it has no names `gpui-component` would skip. |
+| `theme::paper` | `NotePalette` per `NoteColor`, `ColorTheme` and light/dark. A module per theme has the ready-made papers; the paper of any other color is computed from it. Both follow the paper tint of the settings, and tests hold them to minimum contrasts. |
 | `text` | App-only UI strings (`AppText`), with the same compile-time completeness rule as `floret_core::i18n`. |
 | `assets` | `FloretAssets`: `gpui-kit`'s component icons plus an explicit list of extra Lucide icons embedded via `icon_assets!`. |
 | `test_app` | Tests only: the app on a temp data folder in GPUI's headless test platform. |

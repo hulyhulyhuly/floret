@@ -159,7 +159,9 @@ and see [Install](#install) for what to do with it.
   (`zh-CN`). The language follows the OS by default and can be overridden in
   Settings. Every UI string is checked at compile time to exist in all three
   languages.
-- **Light, dark or follow-the-system** theme.
+- **Two themes**, each light, dark or following the system: *Floret*, and
+  *Kohaku Gems* with warm stone colors, gem accents, papers of its own, and the
+  fonts Inter and JetBrains Mono.
 - **Interface scaling (75 %–200 %)** and **custom interface / editor fonts** in
   *Settings → Appearance*, with live `Ctrl/Cmd+=`, `-` and `0` zoom shortcuts
   for high-DPI and 4K displays.

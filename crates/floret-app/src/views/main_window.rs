@@ -40,7 +40,7 @@ use crate::assets::Lucide;
 use crate::library::CategoryFilter;
 use crate::state::{AppEvent, AppState, FloretAppGlobal, WindowSlot};
 use crate::text::{AppText, tr, tr_app, tr_app_fmt, tr_fmt};
-use crate::theme::{note_palette_for, ui_rems};
+use crate::theme::{note_palette_for, sidebar_muted, ui_rems};
 use crate::views::color_palette::{ColorTarget, Swatches};
 use crate::views::command_palette::{CommandPalette, CommandPaletteEvent, PaletteCommand};
 use crate::views::editor::{NoteEditorEvent, NoteEditorPane, SaveStatus};
@@ -699,6 +699,11 @@ impl MainWindow {
             PaletteCommand::Zoom(step) => {
                 self.app.update(cx, |state, cx| state.zoom(step, cx));
             }
+            PaletteCommand::SetColorTheme(color_theme) => {
+                self.app.update(cx, |state, cx| {
+                    state.change_config(|config| config.color_theme = color_theme, cx)
+                });
+            }
             PaletteCommand::SetTheme(preference) => {
                 let mut config = self.app.read(cx).config().clone();
                 config.theme = preference;
@@ -957,6 +962,7 @@ impl MainWindow {
             .map(|(filter, ..)| state.count_in(filter))
             .collect();
         let theme = cx.theme().clone();
+        let muted = sidebar_muted(&theme);
 
         let header = h_flex()
             .px_3()
@@ -968,7 +974,7 @@ impl MainWindow {
                 div()
                     .text_xs()
                     .font_semibold()
-                    .text_color(theme.muted_foreground)
+                    .text_color(muted)
                     .child(tr(cx, TextKey::Categories)),
             )
             .child(
@@ -1005,14 +1011,9 @@ impl MainWindow {
                                 .text_color(theme.sidebar_accent_foreground)
                         })
                         .hover(|this| this.bg(theme.list_hover))
-                        .child(Icon::new(icon).small().text_color(theme.muted_foreground))
+                        .child(Icon::new(icon).small().text_color(muted))
                         .child(div().flex_1().min_w_0().truncate().child(label))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(count.to_string()),
-                        )
+                        .child(div().text_xs().text_color(muted).child(count.to_string()))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let filter = filter.clone();
                             this.app
@@ -1075,12 +1076,13 @@ impl MainWindow {
             (state.tags(), parsed)
         };
         let theme = cx.theme().clone();
+        let muted = sidebar_muted(&theme);
 
         let header = h_flex().px_3().pt_2().pb_1().items_center().child(
             div()
                 .text_xs()
                 .font_semibold()
-                .text_color(theme.muted_foreground)
+                .text_color(muted)
                 .child(tr_app(cx, AppText::Tags)),
         );
 
@@ -1149,7 +1151,7 @@ impl MainWindow {
                 .px_3()
                 .pb_2()
                 .text_xs()
-                .text_color(theme.muted_foreground)
+                .text_color(muted)
                 .child(tr_app(cx, AppText::TagsHint))
                 .into_any_element()
         } else {
@@ -1183,6 +1185,7 @@ impl MainWindow {
         let searching = !state.search_query().trim().is_empty();
         let tiles: Vec<NoteId> = state.windows.tile_windows.keys().copied().collect();
         let theme = cx.theme().clone();
+        let muted = sidebar_muted(&theme);
 
         if notes.is_empty() {
             let message = if searching {
@@ -1271,9 +1274,7 @@ impl MainWindow {
                                     })
                                     .when(note.pinned, |this| {
                                         this.child(
-                                            Icon::new(Lucide::Pin)
-                                                .xsmall()
-                                                .text_color(theme.muted_foreground),
+                                            Icon::new(Lucide::Pin).xsmall().text_color(muted),
                                         )
                                     })
                                     .when(tiles.contains(&id) || note.tile_open, |this| {
@@ -1294,14 +1295,14 @@ impl MainWindow {
                                     div()
                                         .truncate()
                                         .text_xs()
-                                        .text_color(theme.muted_foreground)
+                                        .text_color(muted)
                                         .child(text.excerpt.clone()),
                                 )
                             })
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(theme.muted_foreground)
+                                    .text_color(muted)
                                     .child(relative_time(note.updated_at, cx)),
                             ),
                     )

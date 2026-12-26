@@ -1,5 +1,5 @@
 //! Font family pickers for Settings → Appearance: a searchable list of the
-//! installed families with "System Default" on top.
+//! installed families, with the font of the theme or of the system on top.
 //!
 //! The installed families are listed by the platform text system, which can
 //! take a moment, so the list is loaded in the background
@@ -22,7 +22,7 @@ use gpui_kit::{
 use crate::assets::Lucide;
 use crate::state::FloretAppGlobal;
 use crate::text::{AppText, tr_app, tr_app_fmt};
-use crate::theme::ui_rems;
+use crate::theme::{theme_file, ui_rems};
 
 /// Which theme font a picker sets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +48,19 @@ impl FontSlot {
         }
     }
 
+    /// The family in use as long as the user has not chosen one.
+    fn default_label(self, cx: &App) -> SharedString {
+        let file = theme_file(cx);
+        let of_theme = match self {
+            Self::Interface => &file.font_family,
+            Self::Editor => &file.mono_font_family,
+        };
+        match of_theme {
+            Some(font) => tr_app_fmt(cx, AppText::FontThemeDefault, &[("font", font)]).into(),
+            None => tr_app(cx, AppText::FontSystemDefault).into(),
+        }
+    }
+
     fn reset_button_id(self) -> &'static str {
         match self {
             Self::Interface => "ui-font-reset",
@@ -59,7 +72,7 @@ impl FontSlot {
 /// One row of a font picker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FontChoice {
-    /// The family to save; `None` is the system default.
+    /// The family to save; `None` is the default.
     family: Option<SharedString>,
     label: SharedString,
 }
@@ -89,18 +102,17 @@ fn matches_query(label: &str, query: &str) -> bool {
         .all(|word| label.contains(&word.to_lowercase()))
 }
 
-/// The rows of a picker: "System Default", then the configured family if it
-/// is not installed, then the installed families in alphabetical order
-/// (ignoring case).
+/// The rows of a picker: the default, then the configured family if it is not
+/// installed, then the installed families in alphabetical order (ignoring case).
 ///
 /// `installed` is `None` while the list is loading; only the default and the
 /// configured family are offered then, so the current choice still shows.
 /// Names starting with `.` are GPUI's virtual families (`.SystemUIFont`),
-/// which "System Default" already stands for.
+/// which the system's default already stands for.
 fn font_choices(
     installed: Option<&[String]>,
     configured: Option<&str>,
-    system_default: SharedString,
+    default: SharedString,
     not_installed: impl FnOnce(&str) -> SharedString,
 ) -> Vec<FontChoice> {
     let family = |name: &str, label: SharedString| FontChoice {
@@ -109,7 +121,7 @@ fn font_choices(
     };
     let mut choices = vec![FontChoice {
         family: None,
-        label: system_default,
+        label: default,
     }];
     let Some(installed) = installed else {
         choices.extend(configured.map(|name| family(name, name.to_owned().into())));
@@ -144,7 +156,7 @@ fn choices_for(slot: FontSlot, installed: Option<&[String]>, cx: &App) -> Vec<Fo
     font_choices(
         installed,
         slot.get(state.read(cx).config()),
-        tr_app(cx, AppText::FontSystemDefault).into(),
+        slot.default_label(cx),
         |name| tr_app_fmt(cx, AppText::FontNotInstalled, &[("font", &name)]).into(),
     )
 }
@@ -174,7 +186,7 @@ pub(crate) fn new_font_select<V: 'static>(
         &select,
         move |_, _, event: &SelectEvent<SearchableVec<FontChoice>>, cx| {
             // `None` would be a cleared selection, which the picker does not
-            // offer; "System Default" arrives as `Some(None)`.
+            // offer; the default arrives as `Some(None)`.
             let SelectEvent::Confirm(Some(family)) = event else {
                 return;
             };
@@ -203,7 +215,7 @@ pub(crate) fn sync_font_select(
     });
 }
 
-/// The picker and a button that goes back to the system default.
+/// The picker and a button that goes back to the default.
 pub(crate) fn font_field(select: &FontSelect, slot: FontSlot, loading: bool, cx: &App) -> Div {
     let customized = configured_value(slot, cx).is_some();
     h_flex()
@@ -212,25 +224,28 @@ pub(crate) fn font_field(select: &FontSelect, slot: FontSlot, loading: bool, cx:
         .gap_1()
         .items_center()
         .child(
-            Select::new(select)
-                .small()
-                .w_full()
-                .menu_width(ui_rems(260.))
-                .search_placeholder(tr_app(cx, AppText::SearchFonts))
-                .empty(move |_, cx| {
-                    div()
-                        .p_2()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(tr_app(
-                            cx,
-                            if loading {
-                                AppText::FontsLoading
-                            } else {
-                                AppText::NoMatchingFonts
-                            },
-                        ))
-                }),
+            // A long name does not push the button aside.
+            div().flex_1().min_w_0().child(
+                Select::new(select)
+                    .small()
+                    .w_full()
+                    .menu_width(ui_rems(260.))
+                    .search_placeholder(tr_app(cx, AppText::SearchFonts))
+                    .empty(move |_, cx| {
+                        div()
+                            .p_2()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(tr_app(
+                                cx,
+                                if loading {
+                                    AppText::FontsLoading
+                                } else {
+                                    AppText::NoMatchingFonts
+                                },
+                            ))
+                    }),
+            ),
         )
         .child(
             Button::new(slot.reset_button_id())
@@ -238,13 +253,13 @@ pub(crate) fn font_field(select: &FontSelect, slot: FontSlot, loading: bool, cx:
                 .icon(Lucide::RotateCcw)
                 .ghost()
                 .small()
-                .tooltip(tr_app(cx, AppText::UseSystemFont))
+                .tooltip(tr_app(cx, AppText::UseDefaultFont))
                 .disabled(!customized)
                 .on_click(move |_, _, cx| update_font(slot, None, cx)),
         )
 }
 
-/// Saves `family` (or the system default) for `slot`.
+/// Saves `family` (or the default) for `slot`.
 pub(crate) fn update_font(slot: FontSlot, family: Option<String>, cx: &mut App) {
     let state = FloretAppGlobal::state(cx);
     let mut config = state.read(cx).config().clone();

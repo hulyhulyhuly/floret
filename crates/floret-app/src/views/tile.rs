@@ -1218,6 +1218,7 @@ impl TileView {
                     config.render_raw_html,
                     Some(on_toggle),
                     window,
+                    cx,
                 )
                 .scrollable(true)
                 .size_full()

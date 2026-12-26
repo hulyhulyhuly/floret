@@ -10,6 +10,11 @@ The section of a version is also the text of its release on GitHub.
 
 ### Added
 
+- A second theme: *Kohaku Gems*, warm stone with seven gems for accents, in light and
+  dark, with papers, code colors and fonts (Inter and JetBrains Mono) of its own.
+  Choose it in *Settings → Appearance → Theme* or in the command palette. What used to
+  be called *Theme* there, light or dark, is now *Color Mode*.
+- Inter and JetBrains Mono come with Floret and can be chosen in every theme.
 - Six more paper colors: orange, teal, indigo, red, brown and white. The first ten
   colors of the palette have number keys.
 - Colors of your own. The + in every palette opens a window with sliders for hue,

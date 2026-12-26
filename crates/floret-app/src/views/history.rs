@@ -286,6 +286,7 @@ impl Render for HistoryView {
                 config.render_raw_html,
                 None,
                 window,
+                cx,
             )
             .scrollable(true)
             .size_full()

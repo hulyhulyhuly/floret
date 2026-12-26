@@ -52,6 +52,30 @@ pub fn step_tile_opacity(opacity: f32, steps: i32) -> f32 {
     ((next * 100.).round() / 100.).clamp(*TILE_OPACITY_RANGE.start(), *TILE_OPACITY_RANGE.end())
 }
 
+/// The colors, corners and fonts of all windows, and the papers of notes. Every
+/// theme has a light and a dark side; [`ThemePreference`] says which one shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorTheme {
+    /// Neutral gray around floral stationery.
+    #[default]
+    Floret,
+    /// Warm stone, and seven gems that each stand for something.
+    KohakuGems,
+}
+
+impl ColorTheme {
+    pub const ALL: [Self; 2] = [Self::Floret, Self::KohakuGems];
+
+    /// What it is called, in every language.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Floret => "Floret",
+            Self::KohakuGems => "Kohaku Gems",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemePreference {
@@ -124,6 +148,7 @@ pub struct AppConfig {
     /// `None` follows the OS locale.
     pub locale: Option<Locale>,
     pub theme: ThemePreference,
+    pub color_theme: ColorTheme,
     pub launch_at_login: bool,
     pub default_note_color: NoteColor,
     /// Colors the user made, the latest first; at most [`MAX_OWN_COLORS`].
@@ -173,6 +198,7 @@ impl Default for AppConfig {
             schema_version: CONFIG_SCHEMA_VERSION,
             locale: None,
             theme: ThemePreference::default(),
+            color_theme: ColorTheme::default(),
             launch_at_login: false,
             default_note_color: NoteColor::default(),
             own_colors: Vec::new(),
@@ -587,6 +613,7 @@ mod tests {
         let config = AppConfig {
             locale: Some(Locale::TraditionalChinese),
             theme: ThemePreference::Dark,
+            color_theme: ColorTheme::KohakuGems,
             close_to_tray: false,
             default_view_mode: ViewMode::Preview,
             font_size: 18,
@@ -653,6 +680,7 @@ mod tests {
     fn partial_file_fills_defaults() {
         let config: AppConfig = serde_json::from_str(r#"{"theme":"light"}"#).expect("parse");
         assert_eq!(config.theme, ThemePreference::Light);
+        assert_eq!(config.color_theme, ColorTheme::Floret);
         assert_eq!(config.hotkeys, HotkeyConfig::default());
         assert!(config.close_to_tray);
         assert_eq!(config.font_size, 14);
@@ -708,6 +736,7 @@ mod tests {
             schema_version: CONFIG_SCHEMA_VERSION + 1,
             locale: Some(Locale::TraditionalChinese),
             theme: ThemePreference::Dark,
+            color_theme: ColorTheme::KohakuGems,
             launch_at_login: true,
             default_note_color: NoteColor::Blue,
             own_colors: vec![Rgb::from_u32(0x7C_3A_ED)],
