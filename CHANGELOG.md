@@ -48,6 +48,8 @@ Tiles*:
 
 - Tables no longer break the longest text of a column into two lines when the UI scale
   is not 100 %.
+- A tile on a second monitor comes back to its place after a restart. It opened in the
+  middle of the main screen before, and far too big.
 
 ## [1.0.0] - 2026-12-25
 
