@@ -8,6 +8,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub use crate::color::{NoteColor, PRESET_NAMES, Rgb, UnknownColor};
 use crate::error::{CoreError, Result};
 use crate::links::NoteLink;
 
@@ -159,31 +160,6 @@ impl FromStr for NoteId {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Uuid::parse_str(s).map(Self)
     }
-}
-
-/// Built-in note palette. Rendering maps each variant to theme-aware colors.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NoteColor {
-    #[default]
-    Yellow,
-    Green,
-    Blue,
-    Pink,
-    Purple,
-    Gray,
-}
-
-impl NoteColor {
-    /// Every color in palette order, for color pickers.
-    pub const ALL: [Self; 6] = [
-        Self::Yellow,
-        Self::Green,
-        Self::Blue,
-        Self::Pink,
-        Self::Purple,
-        Self::Gray,
-    ];
 }
 
 /// How a note is presented on the desktop.
@@ -723,16 +699,6 @@ mod tests {
             crate::markdown::TaskProgress { done: 2, total: 3 }
         );
         assert_eq!(Note::new("no tasks").task_progress().total, 0);
-    }
-
-    #[test]
-    fn palette_lists_every_color_once() {
-        assert_eq!(NoteColor::ALL[0], NoteColor::default());
-        for (i, a) in NoteColor::ALL.iter().enumerate() {
-            assert!(!NoteColor::ALL[i + 1..].contains(a), "{a:?} repeated");
-        }
-        let json = serde_json::to_string(&NoteColor::ALL).expect("serialize");
-        assert_eq!(json, r#"["yellow","green","blue","pink","purple","gray"]"#);
     }
 
     #[test]

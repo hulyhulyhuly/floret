@@ -4,6 +4,7 @@
 //! Markdown helpers. It must never depend on GPUI or any OS-integration crate,
 //! so that everything here stays unit-testable on a headless CI runner.
 
+mod color;
 pub mod config;
 pub mod error;
 pub mod fuzzy;

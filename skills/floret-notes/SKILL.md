@@ -48,7 +48,7 @@ Follow these rules on every mutating operation:
 ## 3. Note IDs, Colors, Categories, and Layers
 
 - **IDs**: Full UUIDv7 (e.g. `0193a4b2-c3d4-7e5f-8a6b-1c2d3e4f5a6b`) or any unique hex prefix of at least 4 hex digits (hyphenated or hyphen-free). On `ambiguous`, inspect `error.candidates` and use a longer prefix or full UUID.
-- **Colors**: `yellow`, `green`, `blue`, `pink`, `purple`, `gray`.
+- **Colors**: `yellow`, `green`, `blue`, `pink`, `purple`, `gray`, `orange`, `teal`, `indigo`, `red`, `brown`, `white`, or any other as a code such as `#7c3aed` (quote it in a shell). Users can make colors of their own, so expect codes in results.
 - **Categories**: Pass `""` (empty string) to clear a note's category or filter for uncategorized notes (`--uncategorized` in `floret-cli note list`). Category names are at most 64 characters and cannot contain path separators, `..`, or control characters.
 - **Tile layers**: `normal`, `always-on-top`, `desktop`.
 - **Links** (experimental): A link starts at one note and leads to another. Its `direction` is seen from the note you ask about: `outgoing`, `incoming`, or `both`. A label is one line of at most 32 characters; adding a link again without a label keeps the label, and `""` removes it. Removing a link leaves one that goes the other way. Tiles show links only if *Settings → Desktop Tiles → Experiments* is on; the tools and commands work without it.
@@ -63,7 +63,7 @@ Follow these rules on every mutating operation:
 | `word`, `"quoted phrase"` | Text in the title, body or category |
 | `-clause` | Notes that do **not** match it (`-draft`, `-"old plan"`, `-#tag`, `-is:pinned`) |
 | `#tag`, `tag:x` | A tag in the Markdown (`#x` in prose or front matter `tags:`) |
-| `color:gray` | Note color |
+| `color:gray`, `color:#7c3aed` | Note color |
 | `is:pinned`, `is:tile` | Pinned notes, open desktop tiles |
 | `has:todo`, `has:open`, `has:done` | Any task item, an unchecked one, a checked one |
 | `cat:x`, `category:"my x"` | Exact category (`cat:""` is uncategorized) |

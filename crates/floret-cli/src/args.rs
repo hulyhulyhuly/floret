@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use floret_core::model::{NoteColor, NoteKind};
+use floret_core::model::{NoteColor, NoteKind, PRESET_NAMES};
 use floret_platform::ai_clients::AiClient;
 
 const ID_HELP: &str = "Note id: the full UUID or a unique prefix of at least 4 hex digits";
@@ -18,6 +18,11 @@ const SEARCH_HELP: &str = "Search query; every clause must match (case-insensiti
      \"quoted phrases\", #tag or tag:x, color:gray, is:pinned, is:tile, has:todo|open|done, \
      cat:x or category:x. A leading - negates (-v excludes notes containing v); quote to search \
      literally (the quotes must reach floret-cli, e.g. '\"-v\"')";
+
+/// `what` and the colors there are.
+fn color_help(what: &str) -> String {
+    format!("{what}: {PRESET_NAMES}, or a code such as '#7c3aed'")
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -261,9 +266,8 @@ pub struct ListArgs {
     /// Only pinned notes
     #[arg(long)]
     pub pinned: bool,
-    /// Only notes of this color
-    #[arg(long, value_enum)]
-    pub color: Option<ColorArg>,
+    #[arg(long, help = color_help("Only notes of this color"))]
+    pub color: Option<NoteColor>,
     /// Only notes shown as desktop tiles
     #[arg(long)]
     pub tile_open: bool,
@@ -299,9 +303,8 @@ pub struct CreateArgs {
     /// File under this category, creating it if needed
     #[arg(long, value_name = "NAME")]
     pub category: Option<String>,
-    /// Note color [default: the app's default color]
-    #[arg(long, value_enum)]
-    pub color: Option<ColorArg>,
+    #[arg(long, help = color_help("Note color [default: the app's default color]"))]
+    pub color: Option<NoteColor>,
     /// Pin the note to the top of the list
     #[arg(long)]
     pub pinned: bool,
@@ -325,9 +328,8 @@ pub struct UpdateArgs {
     /// Move to this category, creating it if needed ("" for none)
     #[arg(long, value_name = "NAME")]
     pub category: Option<String>,
-    /// New color
-    #[arg(long, value_enum)]
-    pub color: Option<ColorArg>,
+    #[arg(long, help = color_help("New color"))]
+    pub color: Option<NoteColor>,
     /// Pin the note to the top of the list
     #[arg(long, conflicts_with = "unpin")]
     pub pin: bool,
@@ -441,30 +443,6 @@ pub enum LinkCommand {
     },
 }
 
-/// [`NoteColor`] as a command-line value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum ColorArg {
-    Yellow,
-    Green,
-    Blue,
-    Pink,
-    Purple,
-    Gray,
-}
-
-impl From<ColorArg> for NoteColor {
-    fn from(color: ColorArg) -> Self {
-        match color {
-            ColorArg::Yellow => Self::Yellow,
-            ColorArg::Green => Self::Green,
-            ColorArg::Blue => Self::Blue,
-            ColorArg::Pink => Self::Pink,
-            ColorArg::Purple => Self::Purple,
-            ColorArg::Gray => Self::Gray,
-        }
-    }
-}
-
 /// Where a tile sits in the window stack, as the app's tile toolbar sets
 /// it: stored as two note fields, `kind` (desktop) and `always_on_top`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, serde::Serialize)]
@@ -526,12 +504,23 @@ mod tests {
     }
 
     #[test]
-    fn colors_cover_the_palette() {
-        let mapped: Vec<NoteColor> = ColorArg::value_variants()
-            .iter()
-            .map(|color| NoteColor::from(*color))
-            .collect();
-        assert_eq!(mapped, NoteColor::ALL);
+    fn colors_are_names_or_codes() {
+        let color = |text: &str| {
+            Cli::try_parse_from(["floret-cli", "note", "list", "--color", text])
+                .map(|cli| match cli.command {
+                    Command::Note(NoteCommand::List(args)) => args.color,
+                    other => panic!("{other:?}"),
+                })
+                .map_err(|error| error.to_string())
+        };
+        for preset in NoteColor::PRESETS {
+            assert_eq!(color(&preset.to_string()), Ok(Some(preset)));
+        }
+        let own = "#7c3aed".parse().expect("a color");
+        assert_eq!(color("#7c3aed"), Ok(Some(own)));
+        assert_eq!(color("7C3AED"), Ok(Some(own)));
+        let error = color("plaid").expect_err("not a color");
+        assert!(error.contains("teal"), "{error}");
     }
 
     #[test]

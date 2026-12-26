@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use floret_core::CoreError;
 use floret_core::links::linked_notes;
 use floret_core::markdown::{list_tasks, toggle_task_checkbox};
-use floret_core::model::{CategoryName, Note, NoteColor, NoteId, display_order};
+use floret_core::model::{CategoryName, Note, NoteId, display_order};
 use floret_core::storage::{DeleteMode, MAX_IMPORT_BYTES, NoteStore as _};
 use floret_platform::single_instance::InstanceMessage;
 use serde::Serialize;
@@ -135,13 +135,12 @@ fn cmd_note_list(args: &ListArgs, ctx: &Context) -> CliResult<Report> {
     } else {
         args.category.as_deref().map(str::trim)
     };
-    let color_filter = args.color.map(NoteColor::from);
     let search = args.search.as_deref().unwrap_or("");
 
     notes.retain(|note| {
         note.in_category(category_filter)
             && (!args.pinned || note.pinned)
-            && color_filter.is_none_or(|color| note.color == color)
+            && args.color.is_none_or(|color| note.color == color)
             && (!args.tile_open || note.tile_open)
             && note.matches_query(search)
     });
@@ -183,7 +182,7 @@ fn cmd_note_create(args: &CreateArgs, ctx: &Context, stdin: &mut impl Read) -> C
         Some(raw) => normalize_optional_category(raw)?,
         None => String::new(),
     };
-    let color = args.color.map_or(ctx.default_note_color, NoteColor::from);
+    let color = args.color.unwrap_or(ctx.default_note_color);
 
     let mut note = Note::new(body);
     note.title_override = normalize_title(args.title.as_deref());
@@ -231,7 +230,6 @@ fn cmd_note_update(args: &UpdateArgs, ctx: &Context, stdin: &mut impl Read) -> C
         Some(raw) => Some(normalize_optional_category(raw)?),
         None => None,
     };
-    let new_color = args.color.map(NoteColor::from);
     let new_title = if args.clear_title {
         Some(None)
     } else {
@@ -274,7 +272,7 @@ fn cmd_note_update(args: &UpdateArgs, ctx: &Context, stdin: &mut impl Read) -> C
             note.category = category;
             changed = true;
         }
-        if let Some(color) = new_color
+        if let Some(color) = args.color
             && note.color != color
         {
             note.color = color;

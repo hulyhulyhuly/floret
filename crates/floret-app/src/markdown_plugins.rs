@@ -38,6 +38,7 @@ use markdown::mdast::Node;
 
 use crate::assets::Lucide;
 use crate::text::{AppText, tr_app};
+use crate::theme::quote_line;
 
 /// Called with the index of the clicked task checkbox, in document order.
 pub type TaskToggleHandler = Arc<dyn Fn(usize, &mut Window, &mut App) + Send + Sync>;
@@ -225,6 +226,7 @@ impl PreparedMarkdown {
         raw_html: bool,
         on_toggle_task: Option<TaskToggleHandler>,
         window: &Window,
+        cx: &App,
     ) -> TextView {
         // Installed for every note, not only ones with local images: the
         // resolver is what keeps any other `file:` URL from being loaded.
@@ -232,6 +234,10 @@ impl PreparedMarkdown {
         let mut view = TextView::markdown(id, rendered.text.clone())
             .markdown_extensions(floret_markdown_extensions(raw_html))
             .style(text_view_style(window))
+            .blockquote_style(StyleRefinement {
+                border_color: quote_line(cx),
+                ..StyleRefinement::default()
+            })
             .selectable(true)
             .image_source(image_resolver(
                 self.local_images.clone(),
@@ -747,7 +753,7 @@ mod tests {
             let text_size = note_text_size(state.read(cx).config());
             let markdown = self
                 .0
-                .view("page-markdown", false, None, window)
+                .view("page-markdown", false, None, window, cx)
                 .text_size(text_size);
             div().child(div().debug_selector(|| "page".into()).child(markdown))
         }

@@ -14,14 +14,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use floret_core::config::{
-    AUTO_SAVE_DELAY_MS_RANGE, AppConfig, DEFAULT_UI_SCALE, FONT_SIZE_RANGE, TAB_INDENT_SIZE_RANGE,
-    TILE_OPACITY_RANGE, ThemePreference, UI_SCALE_RANGE, ui_scale_percent,
+    AUTO_SAVE_DELAY_MS_RANGE, AppConfig, ColorTheme, DEFAULT_UI_SCALE, FONT_SIZE_RANGE,
+    MAX_OWN_COLORS, PAPER_TINT_RANGE, TAB_INDENT_SIZE_RANGE, TILE_OPACITY_RANGE, ThemePreference,
+    UI_SCALE_RANGE, ui_scale_percent,
 };
 use floret_core::i18n::{Locale, TextKey};
 use floret_core::model::ViewMode;
 use floret_platform::hotkey::HotkeyAction;
 use floret_platform::window_ext::WindowCapabilities;
-use gpui_kit::base::Root;
 use gpui_kit::component::button::{Button, ButtonVariant};
 use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::setting::{
@@ -47,6 +47,7 @@ use crate::state::{AppEvent, AppState, FloretAppGlobal, WindowSlot};
 use crate::text::{AppText, tr, tr_app, tr_app_fmt, tr_fmt};
 use crate::theme::ui_rems;
 use crate::updates::Updates;
+use crate::views::color_palette::{ColorTarget, PRESET_COLUMNS, Swatches};
 use crate::views::font_picker::{
     FontSelect, FontSlot, font_field, load_installed_fonts, new_font_select, sync_font_select,
     update_font,
@@ -54,10 +55,8 @@ use crate::views::font_picker::{
 use crate::views::integrations::integrations_page;
 use crate::views::shortcuts::{ShortcutEditor, action_label};
 use crate::views::updates::updates_group;
-use crate::views::widgets::{
-    blossom_badge, color_swatches, key_cap, keystroke_caps, show_window_toast, title_bar,
-};
-use crate::views::{centered_window_options, open_in_slot};
+use crate::views::widgets::{blossom_badge, key_cap, keystroke_caps, show_window_toast, title_bar};
+use crate::views::{centered_window_options, open_in_slot, update_view_in};
 
 /// A page of the settings window, in sidebar order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,17 +103,9 @@ pub fn open_settings_window_at(page: SettingsPage, cx: &mut App) {
 fn open_settings(page: Option<SettingsPage>, cx: &mut App) {
     let open = FloretAppGlobal::state(cx).read(cx).windows.settings_window;
     if let (Some(page), Some(handle)) = (page, open) {
-        handle
-            .update(cx, |root, _, cx| {
-                let view = root
-                    .downcast::<Root>()
-                    .ok()
-                    .and_then(|root| root.read(cx).view().clone().downcast::<SettingsView>().ok());
-                if let Some(view) = view {
-                    view.update(cx, |view, cx| view.show_page(page, cx));
-                }
-            })
-            .ok();
+        update_view_in(handle, cx, |view: &mut SettingsView, _, cx| {
+            view.show_page(page, cx);
+        });
     }
     let options = centered_window_options(820., 600., size(620., 440.), cx);
     open_in_slot(WindowSlot::Settings, options, cx, move |window, cx| {
@@ -137,6 +128,8 @@ pub struct SettingsView {
     opacity: Entity<SliderState>,
     /// UI scale in percent.
     ui_scale: Entity<SliderState>,
+    /// Paper tint in percent.
+    paper_tint: Entity<SliderState>,
     ui_font: FontSelect,
     editor_font: FontSelect,
     /// The installed font families, once listed (see
@@ -158,13 +151,21 @@ impl SettingsView {
             .into_iter()
             .map(|action| (action, cx.new(|cx| ShortcutEditor::new(action, window, cx))))
             .collect();
-        let percent = opacity_percent(app.read(cx).config().tile_opacity);
+        let percent = whole_percent(app.read(cx).config().tile_opacity);
         let opacity = cx.new(|_| {
             SliderState::new()
-                .min(opacity_percent(*TILE_OPACITY_RANGE.start()))
-                .max(opacity_percent(*TILE_OPACITY_RANGE.end()))
+                .min(whole_percent(*TILE_OPACITY_RANGE.start()))
+                .max(whole_percent(*TILE_OPACITY_RANGE.end()))
                 .step(5.)
                 .default_value(percent)
+        });
+        let tint_percent = whole_percent(app.read(cx).config().paper_tint);
+        let paper_tint = cx.new(|_| {
+            SliderState::new()
+                .min(whole_percent(*PAPER_TINT_RANGE.start()))
+                .max(whole_percent(*PAPER_TINT_RANGE.end()))
+                .step(5.)
+                .default_value(tint_percent)
         });
         let scale_percent = f32::from(ui_scale_percent(app.read(cx).config().ui_scale));
         let ui_scale = cx.new(|_| {
@@ -194,6 +195,13 @@ impl SettingsView {
                 SliderEvent::Release(value) => {
                     let opacity = value.end() / 100.;
                     update_config(cx, |config| config.tile_opacity = opacity);
+                }
+                SliderEvent::Change(_) => cx.notify(),
+            }),
+            cx.subscribe(&paper_tint, |_, _, event: &SliderEvent, cx| match event {
+                SliderEvent::Release(value) => {
+                    let tint = value.end() / 100.;
+                    update_config(cx, |config| config.paper_tint = tint);
                 }
                 SliderEvent::Change(_) => cx.notify(),
             }),
@@ -230,6 +238,7 @@ impl SettingsView {
             shortcuts,
             opacity,
             ui_scale,
+            paper_tint,
             ui_font,
             editor_font,
             installed_fonts: None,
@@ -259,9 +268,11 @@ impl SettingsView {
                 // A page reset can change the opacity behind the slider, and
                 // keyboard zoom the UI scale.
                 let config = self.app.read(cx).config();
-                let opacity = opacity_percent(config.tile_opacity);
+                let opacity = whole_percent(config.tile_opacity);
+                let tint = whole_percent(config.paper_tint);
                 let scale = f32::from(ui_scale_percent(config.ui_scale));
                 sync_slider(&self.opacity, opacity, window, cx);
+                sync_slider(&self.paper_tint, tint, window, cx);
                 sync_slider(&self.ui_scale, scale, window, cx);
                 self.sync_font_selects(window, cx);
             }
@@ -405,16 +416,53 @@ impl SettingsView {
 
     fn appearance_page(&self, cx: &App) -> SettingPage {
         let defaults = AppConfig::default();
-        let themes: Vec<(SharedString, SharedString)> = ThemePreference::ALL
+        let themes = ColorTheme::ALL.map(|theme| (theme.name().into(), theme.name().into()));
+        let modes: Vec<(SharedString, SharedString)> = ThemePreference::ALL
             .into_iter()
             .map(|theme| (theme_value(theme).into(), tr(cx, theme.into()).into()))
             .collect();
         let ui_scale = self.ui_scale.clone();
+        let paper_tint = self.paper_tint.clone();
         let fonts_loading = self.installed_fonts.is_none();
         SettingPage::new(tr(cx, TextKey::SettingsAppearance))
             .icon(Icon::new(Lucide::Palette))
             .group(
                 SettingGroup::new()
+                    .item(
+                        SettingItem::new(
+                            tr(cx, TextKey::Theme),
+                            SettingField::dropdown(
+                                themes.to_vec(),
+                                |cx| read_config(cx, |c| c.color_theme.name().into()),
+                                |value, cx| {
+                                    if let Some(theme) = ColorTheme::ALL
+                                        .into_iter()
+                                        .find(|theme| theme.name() == value.as_ref())
+                                    {
+                                        update_config(cx, |c| c.color_theme = theme);
+                                    }
+                                },
+                            )
+                            .default_value(defaults.color_theme.name()),
+                        )
+                        .description(tr_app(cx, AppText::ThemeHint)),
+                    )
+                    .item(SettingItem::new(
+                        tr_app(cx, AppText::ColorMode),
+                        SettingField::dropdown(
+                            modes,
+                            |cx| read_config(cx, |c| theme_value(c.theme).into()),
+                            |value, cx| {
+                                if let Some(theme) = ThemePreference::ALL
+                                    .into_iter()
+                                    .find(|theme| theme_value(*theme) == value.as_ref())
+                                {
+                                    update_config(cx, |c| c.theme = theme);
+                                }
+                            },
+                        )
+                        .default_value(theme_value(defaults.theme)),
+                    ))
                     .item(
                         SettingItem::new(
                             tr_app(cx, AppText::UiScale),
@@ -444,22 +492,6 @@ impl SettingsView {
                         fonts_loading,
                         cx,
                     ))
-                    .item(SettingItem::new(
-                        tr(cx, TextKey::Theme),
-                        SettingField::dropdown(
-                            themes,
-                            |cx| read_config(cx, |c| theme_value(c.theme).into()),
-                            |value, cx| {
-                                if let Some(theme) = ThemePreference::ALL
-                                    .into_iter()
-                                    .find(|theme| theme_value(*theme) == value.as_ref())
-                                {
-                                    update_config(cx, |c| c.theme = theme);
-                                }
-                            },
-                        )
-                        .default_value(theme_value(defaults.theme)),
-                    ))
                     .item(number_item(
                         tr(cx, TextKey::FontSize),
                         NumberFieldOptions {
@@ -473,15 +505,27 @@ impl SettingsView {
                     ))
                     .item(SettingItem::new(
                         tr(cx, TextKey::DefaultNoteColor),
-                        SettingField::render(|_, _, cx| {
-                            let current = read_config(cx, |c| c.default_note_color);
-                            // The color keys do not work here, so only the name.
-                            let hint = |_, name: &str, _: &App| name.to_owned().into();
-                            color_swatches(current, ui_rems(14.), hint, cx, |color, _, cx| {
-                                update_config(cx, |c| c.default_note_color = color);
-                            })
-                        }),
-                    )),
+                        SettingField::render(|_, _, cx| default_note_color(cx)),
+                    ))
+                    .item(
+                        SettingItem::new(
+                            tr_app(cx, AppText::PaperTint),
+                            SettingField::render(move |_, _, cx| percent_slider(&paper_tint, cx))
+                                .on_reset(
+                                    move |cx| {
+                                        read_config(cx, |c| {
+                                            whole_percent(c.paper_tint)
+                                                != whole_percent(defaults.paper_tint)
+                                        })
+                                    },
+                                    move |_, cx| {
+                                        update_config(cx, |c| c.paper_tint = defaults.paper_tint);
+                                    },
+                                ),
+                        )
+                        .layout(WIDE_FIELD)
+                        .description(tr_app(cx, AppText::PaperTintHint)),
+                    ),
             )
     }
 
@@ -861,12 +905,9 @@ fn read_config<T>(cx: &App, read: impl FnOnce(&AppConfig) -> T) -> T {
     read(FloretAppGlobal::state(cx).read(cx).config())
 }
 
-/// Applies `change` to a copy of the config and saves it.
+/// Applies `change` to the config and saves it.
 fn update_config(cx: &mut App, change: impl FnOnce(&mut AppConfig)) {
-    let state = FloretAppGlobal::state(cx);
-    let mut config = state.read(cx).config().clone();
-    change(&mut config);
-    state.update(cx, |state, cx| state.save_config(&config, cx));
+    FloretAppGlobal::state(cx).update(cx, |state, cx| state.change_config(change, cx));
 }
 
 fn update_view(
@@ -935,8 +976,20 @@ fn number_item(
     )
 }
 
-fn opacity_percent(opacity: f32) -> f32 {
-    (opacity * 100.).round()
+/// The palette for the color of new notes.
+fn default_note_color(cx: &App) -> Div {
+    let target = ColorTarget::NewNotes;
+    let current = target.color(cx).unwrap_or_default();
+    let swatches = Swatches::new(target, current, 14., move |choice, window, cx| {
+        target.choose(choice, window, cx);
+    });
+    v_flex()
+        .child(swatches.presets(cx))
+        .child(swatches.own(PRESET_COLUMNS, MAX_OWN_COLORS, cx))
+}
+
+fn whole_percent(share: f32) -> f32 {
+    (share * 100.).round()
 }
 
 /// Moves `slider` to `value` when a change made elsewhere (a page reset,
@@ -1044,9 +1097,9 @@ mod tests {
     }
 
     #[test]
-    fn opacity_round_trips_through_percent() {
-        assert_eq!(opacity_percent(0.4), 40.);
-        assert_eq!(opacity_percent(1.0), 100.);
-        assert_eq!(opacity_percent(0.85), 85.);
+    fn shares_are_shown_in_whole_percent() {
+        assert_eq!(whole_percent(0.4), 40.);
+        assert_eq!(whole_percent(1.0), 100.);
+        assert_eq!(whole_percent(0.85), 85.);
     }
 }

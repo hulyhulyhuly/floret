@@ -107,7 +107,7 @@ impl Render for MarkdownPreviewPane {
         });
         div().size_full().min_h_0().child(
             self.prepared
-                .view("note-preview", raw_html, Some(on_toggle), window)
+                .view("note-preview", raw_html, Some(on_toggle), window, cx)
                 .scrollable(true)
                 .size_full()
                 .px_5()

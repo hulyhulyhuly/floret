@@ -10,6 +10,21 @@ The section of a version is also the text of its release on GitHub.
 
 ### Added
 
+- A second theme: *Kohaku Gems*, warm stone with seven gems for accents, in light and
+  dark, with papers, code colors and fonts (Inter and JetBrains Mono) of its own.
+  Choose it in *Settings → Appearance → Theme* or in the command palette. What used to
+  be called *Theme* there, light or dark, is now *Color Mode*.
+- Inter and JetBrains Mono come with Floret and can be chosen in every theme.
+- Six more paper colors: orange, teal, indigo, red, brown and white. The first ten
+  colors of the palette have number keys.
+- Colors of your own. The + in every palette opens a window with sliders for hue,
+  saturation and lightness, a field for the color code, and a view of the paper in
+  light and dark windows. The note takes the color at once, and the color stays in the
+  palette for other notes. Whatever you pick, Floret keeps the text readable.
+- *Settings → Appearance → Paper Tint* makes the paper of all notes paler or stronger.
+- `floret-cli`, the AI tools and the search take the new colors, too, and any other
+  one by its code: `--color "#7c3aed"`, `color:#7c3aed`.
+
 **Experiments**, which are off until you switch them on under *Settings → Desktop
 Tiles*:
 
@@ -24,6 +39,10 @@ Tiles*:
 
 - `floret-cli link` and the MCP tools `list_links`, `link_notes` and `unlink_notes`
   work with links between notes (experimental).
+
+### Changed
+
+- The menu of a note shows each color next to its name.
 
 ### Fixed
 

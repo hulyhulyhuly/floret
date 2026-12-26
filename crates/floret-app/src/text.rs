@@ -129,9 +129,11 @@ app_text_catalog! {
     PaletteModeEdit => "View: Edit", "檢視：編輯", "视图：编辑";
     PaletteModeSplit => "View: Split", "檢視：分割", "视图：分栏";
     PaletteModePreview => "View: Preview", "檢視：預覽", "视图：预览";
-    PaletteThemeSystem => "Theme: System", "主題：跟隨系統", "主题：跟随系统";
-    PaletteThemeLight => "Theme: Light", "主題：淺色", "主题：浅色";
-    PaletteThemeDark => "Theme: Dark", "主題：深色", "主题：深色";
+    PaletteThemeFloret => "Theme: Floret", "主題：Floret", "主题：Floret";
+    PaletteThemeKohakuGems => "Theme: Kohaku Gems", "主題：Kohaku Gems", "主题：Kohaku Gems";
+    PaletteColorModeSystem => "Color Mode: System", "深淺模式：跟隨系統", "深浅模式：跟随系统";
+    PaletteColorModeLight => "Color Mode: Light", "深淺模式：淺色", "深浅模式：浅色";
+    PaletteColorModeDark => "Color Mode: Dark", "深淺模式：深色", "深浅模式：深色";
     PaletteKindCommand => "Command", "命令", "命令";
     PaletteHintNavigate => "Navigate", "移動", "移动";
     PaletteHintSelect => "Select", "選擇", "选择";
@@ -147,7 +149,7 @@ app_text_catalog! {
     ToggleSidebar => "Show / Hide Sidebar", "顯示／隱藏側邊欄", "显示/隐藏侧边栏";
     TogglePinNote => "Pin to Top / Unpin", "置頂／取消置頂", "置顶/取消置顶";
     CloseWindow => "Close Window", "關閉視窗", "关闭窗口";
-    NoteColorSeries => "Note Color (Yellow, Green, Blue, Pink, Purple, Gray)", "筆記顏色（黃、綠、藍、粉紅、紫、灰）", "笔记颜色（黄、绿、蓝、粉、紫、灰）";
+    NoteColorSeries => "Note Color, in Palette Order", "筆記顏色（依色盤順序）", "笔记颜色（按色板顺序）";
     ToggleEditing => "Start or Finish Editing", "開始或完成編輯", "开始或完成编辑";
     ToggleTileShade => "Roll Up / Expand", "收起／展開磁貼", "收起/展开磁贴";
     IncreaseOpacity => "Increase Opacity", "提高不透明度", "提高不透明度";
@@ -213,7 +215,9 @@ app_text_catalog! {
     CheckAutomatically => "Check Automatically", "自動檢查", "自动检查";
     CheckAutomaticallyHint => "Asks GitHub once a day whether there is a new version. Floret downloads nothing until you choose to update.", "每天向 GitHub 詢問一次是否有新版本。在您選擇更新之前，Floret 不會下載任何東西。", "每天向 GitHub 询问一次是否有新版本。在您选择更新之前，Floret 不会下载任何内容。";
 
-    // Appearance: UI scale and fonts.
+    // Appearance: theme, UI scale and fonts.
+    ThemeHint => "Colors, corners and fonts of all windows, and the papers of notes.", "所有視窗的顏色、圓角與字型，以及筆記的紙張。", "所有窗口的颜色、圆角和字体，以及笔记的纸张。";
+    ColorMode => "Color Mode", "深淺模式", "深浅模式";
     UiScale => "Interface Scale", "介面縮放", "界面缩放";
     UiScaleHint => "Sizes text, controls and windows together. Ctrl/Cmd with =, - or 0 also works in any window.", "一併調整文字、控制項與視窗的大小。在任何視窗按 Ctrl/Cmd 搭配 =、- 或 0 也可調整。", "同时调整文字、控件和窗口的大小。在任何窗口按 Ctrl/Cmd 加 =、- 或 0 也可调整。";
     UiScaleChanged => "Interface scale: {percent}%", "介面縮放：{percent}%", "界面缩放：{percent}%";
@@ -222,11 +226,28 @@ app_text_catalog! {
     EditorFont => "Editor Font", "編輯器字型", "编辑器字体";
     EditorFontHint => "The note editor and code in rendered notes.", "筆記編輯器與筆記預覽中的程式碼。", "笔记编辑器和笔记预览中的代码。";
     FontSystemDefault => "System Default", "系統預設", "系统默认";
+    FontThemeDefault => "{font} (Theme)", "{font}（主題）", "{font}（主题）";
     FontNotInstalled => "{font} (not installed)", "{font}（未安裝）", "{font}（未安装）";
     FontsLoading => "Loading fonts…", "正在載入字型…", "正在加载字体…";
     SearchFonts => "Search fonts…", "搜尋字型…", "搜索字体…";
     NoMatchingFonts => "No matching fonts", "找不到符合的字型", "没有匹配的字体";
-    UseSystemFont => "Use the system default", "改用系統預設", "改用系统默认";
+    UseDefaultFont => "Use the default", "改用預設字型", "改用默认字体";
+
+    // Note colors.
+    PaperTint => "Paper Tint", "紙張濃淡", "纸张浓淡";
+    PaperTintHint => "How strongly the paper of notes shows their color.", "筆記紙張顏色的深淺。", "笔记纸张颜色的深浅。";
+    CustomColor => "Custom Color", "自訂顏色", "自定义颜色";
+    // The entry in the palettes and the "Color" menu that opens the former.
+    CustomColorMenu => "Custom Color…", "自訂顏色…", "自定义颜色…";
+    ColorHue => "Hue", "色相", "色相";
+    ColorSaturation => "Saturation", "飽和度", "饱和度";
+    ColorLightness => "Lightness", "明度", "明度";
+    ColorCode => "Code", "色碼", "色码";
+    PaperSample => "Notes read like this.", "筆記看起來像這樣。", "笔记看起来像这样。";
+    OwnColors => "My Colors", "我的顏色", "我的颜色";
+    NoOwnColors => "The colors you make stay here.", "調出的顏色會留在這裡。", "调出的颜色会留在这里。";
+    ForgetOwnColor => "Remove This Color", "移除這個顏色", "移除这个颜色";
+    Done => "Done", "完成", "完成";
 
     // About.
     AboutTagline => "Lightweight local-first Markdown notes & desktop tiles", "輕巧、本機優先的 Markdown 筆記與桌面磁貼", "轻巧、本地优先的 Markdown 笔记与桌面磁贴";

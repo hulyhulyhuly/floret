@@ -57,6 +57,7 @@ use crate::state::{AppEvent, AppState, FloretAppGlobal, TileLayer, WindowSlot};
 use crate::text::{AppText, tr, tr_app, tr_app_fmt};
 use crate::theme::{NotePalette, note_palette_for, note_text_size, scaled_px, ui_rems};
 use crate::views::color_orb::{PaletteSide, color_orb};
+use crate::views::color_palette::ColorTarget;
 use crate::views::editor::NoteEditorPane;
 use crate::views::tile_links::{LinkStrip, TileLinks, link_frame};
 use crate::views::tile_placement::snap_after_drag;
@@ -1037,10 +1038,8 @@ impl TileView {
         } else {
             PaletteSide::Below
         };
-        let color = color_orb(note.color, palette_side, window, cx, move |color, _, cx| {
-            let state = FloretAppGlobal::state(cx);
-            state.update(cx, |state, cx| state.set_note_color(note_id, color, cx));
-        });
+        let target = ColorTarget::Note(note_id);
+        let color = color_orb(target, note.color, palette_side, window, cx);
 
         let tool = |id: &'static str, icon: Lucide, tooltip: SharedString| {
             Button::new(id).icon(icon).ghost().xsmall().tooltip(tooltip)
@@ -1227,6 +1226,7 @@ impl TileView {
                     config.render_raw_html,
                     Some(on_toggle),
                     window,
+                    cx,
                 )
                 .scrollable(true)
                 .size_full()

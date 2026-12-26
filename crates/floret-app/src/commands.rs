@@ -77,6 +77,7 @@ pub fn reopen(cx: &mut App) {
     let windows = &state.read(cx).windows;
     let other_window = windows.settings_window.is_some()
         || windows.about_window.is_some()
+        || windows.color_editor_window.is_some()
         || !windows.quick_note_windows.is_empty();
     if !other_window {
         views::main_window::open_or_focus_main_window(cx);
@@ -625,6 +626,7 @@ mod tests {
         for slot in [
             Some(WindowSlot::Settings),
             Some(WindowSlot::About),
+            Some(WindowSlot::ColorEditor),
             Some(WindowSlot::QuickNote),
             Some(WindowSlot::Tile(NoteId::new())),
             // A window already handed off for closing (hidden tile, old
