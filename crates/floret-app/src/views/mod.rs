@@ -69,7 +69,13 @@ pub(crate) fn open_in_slot_with<V: Render + 'static>(
     if options.icon.is_none() {
         options.icon = crate::assets::brand_window_icon(cx.theme().is_dark());
     }
-    let task = gpui_kit::open_window(options, cx, build);
+    let wanted = options.window_bounds.map(|bounds| bounds.get_bounds().size);
+    let task = gpui_kit::open_window(options, cx, move |window, cx| {
+        if let Some(wanted) = wanted {
+            insist_on_size(wanted, window);
+        }
+        build(window, cx)
+    });
     cx.spawn(async move |cx| {
         let handle = match task.await {
             Ok((handle, _)) => Some(handle),
@@ -88,6 +94,17 @@ pub(crate) fn open_in_slot_with<V: Render + 'static>(
         });
     })
     .detach();
+}
+
+/// Gives a new window the size it was meant to have, if it has another one.
+///
+/// Windows creates it on the primary display. If the one it opens on has another scale,
+/// the system scales it on the way there, as when the user drags it over.
+fn insist_on_size(wanted: Size<Pixels>, window: &mut Window) {
+    let difference = window.viewport_size() - wanted;
+    if difference.width.abs() > px(1.) || difference.height.abs() > px(1.) {
+        window.resize(wanted);
+    }
 }
 
 /// Brings a window to the front (and the app with it).

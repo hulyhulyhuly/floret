@@ -37,11 +37,11 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Selectable as _, Sizable as _, StyledExt as _, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, AsyncWindowContext, Bounds, Context, Entity, FocusHandle,
-    Focusable, InteractiveElement as _, IntoElement, KeyContext, MouseButton, MouseDownEvent,
-    ParentElement as _, Pixels, Render, SharedString, Size, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowOptions, div, point, px, size,
+    AnyElement, App, AppContext as _, AsyncWindowContext, Bounds, Context, DisplayId, Entity,
+    FocusHandle, Focusable, InteractiveElement as _, IntoElement, KeyContext, MouseButton,
+    MouseDownEvent, ParentElement as _, Pixels, Render, SharedString, Size,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowOptions, div, point, px, size,
 };
 
 use crate::actions::{
@@ -265,13 +265,11 @@ fn open_tile(note_id: NoteId, activate: bool, cx: &mut App) {
     let shaded = note.shaded;
     let initial_size = tile_window_size(geometry, shaded, scale);
     let min_size = tile_window_min_size(scale);
+    let header_height = scaled_px(TITLE_BAR_HEIGHT_AT_100, scale);
+    let (bounds, display_id) = tile_place(geometry, initial_size, header_height, cx);
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(tile_bounds(
-            geometry,
-            initial_size,
-            scaled_px(TITLE_BAR_HEIGHT_AT_100, scale),
-            cx,
-        ))),
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        display_id,
         window_min_size: Some(min_size),
         window_background: background_appearance(opacity),
         ..title_bar_window_options(scale)
@@ -336,27 +334,54 @@ pub fn hide_tile_windows(cx: &mut App) {
     }
 }
 
-/// The saved bounds, or `tile_size` centered on the primary display when the
-/// saved spot is on no display any more (a monitor was unplugged): the header
-/// (`header_height` tall) must be reachable to drag the tile.
-fn tile_bounds(
+/// Where a tile opens, and on which display: where it was, or centered on the primary
+/// display when that is on no display any more (a monitor was unplugged).
+fn tile_place(
     geometry: NoteGeometry,
     tile_size: Size<Pixels>,
     header_height: Pixels,
     cx: &App,
-) -> Bounds<Pixels> {
+) -> (Bounds<Pixels>, Option<DisplayId>) {
     let saved = Bounds::new(point(px(geometry.x), px(geometry.y)), tile_size);
-    let header = Bounds::new(saved.origin, size(tile_size.width, header_height));
     let displays = cx.displays();
-    let reachable = displays.is_empty()
-        || displays
-            .iter()
-            .any(|display| display.bounds().intersects(&header));
-    if reachable {
-        saved
-    } else {
-        Bounds::centered(None, tile_size, cx)
+    if displays.is_empty() {
+        return (saved, None);
     }
+    let areas: Vec<_> = displays.iter().map(|display| display.bounds()).collect();
+    match place_on_display(saved, header_height, &areas) {
+        Some((index, bounds)) => (bounds, Some(displays[index].id())),
+        None => (Bounds::centered(None, tile_size, cx), None),
+    }
+}
+
+/// Which of `displays` a tile with the bounds `saved` belongs to, and its bounds there.
+/// `None` if its header (`header_height` tall), which it is dragged by, is on none.
+///
+/// GPUI wants to know the display, and that the center of the window is on it.
+/// Otherwise, it opens a large window in the middle of the primary display. So a tile
+/// that hangs over the edge by more than half comes back a little further in.
+fn place_on_display(
+    saved: Bounds<Pixels>,
+    header_height: Pixels,
+    displays: &[Bounds<Pixels>],
+) -> Option<(usize, Bounds<Pixels>)> {
+    let header = Bounds::new(saved.origin, size(saved.size.width, header_height));
+    let with_header = displays
+        .iter()
+        .position(|display| display.intersects(&header))?;
+    let center = saved.center();
+    let index = displays
+        .iter()
+        .position(|display| display.contains(&center))
+        .unwrap_or(with_header);
+    let display = displays[index];
+    // Off the very edge, which rounding to the pixels of the screen could cross.
+    let margin = point(px(1.), px(1.));
+    let inside = center
+        .max(&(display.origin + margin))
+        .min(&(display.bottom_right() - margin));
+    let bounds = Bounds::new(saved.origin + (inside - center), saved.size);
+    Some((index, bounds))
 }
 
 /// A window's current bounds in the form tiles persist them.
@@ -1358,6 +1383,40 @@ mod tests {
         resize(window, size(os_min_width, rolled_up.height), cx);
         app.wait(GEOMETRY_SAVE_DELAY, cx);
         assert_eq!(grant_resize(window, cx), rolled_up);
+    }
+
+    #[test]
+    fn a_tile_comes_back_to_the_display_it_was_on() {
+        let bounds =
+            |x, y, width, height| Bounds::new(point(px(x), px(y)), size(px(width), px(height)));
+        // The primary one, and another on its left.
+        let displays = [
+            bounds(0., 0., 2560., 1700.),
+            bounds(-1920., 0., 1920., 1080.),
+        ];
+        let place = |saved| place_on_display(saved, px(34.), &displays);
+
+        for (index, saved) in [
+            (0, bounds(100., 100., 320., 240.)),
+            (1, bounds(-1500., 200., 320., 240.)),
+            // Over the edge between the two, most of it on the left or on the right.
+            (1, bounds(-200., 200., 320., 240.)),
+            (0, bounds(-100., 200., 320., 240.)),
+            // A bit of it is below the screen.
+            (0, bounds(100., 1600., 320., 180.)),
+        ] {
+            assert_eq!(place(saved), Some((index, saved)), "{saved:?}");
+        }
+
+        // More than half of it is below the screen, or beside it.
+        let low = bounds(100., 1650., 320., 240.);
+        assert_eq!(place(low), Some((0, bounds(100., 1579., 320., 240.))));
+        let left = bounds(-2200., 100., 320., 240.);
+        assert_eq!(place(left), Some((1, bounds(-2079., 100., 320., 240.))));
+
+        // On a monitor that is gone, or with a header that cannot be reached.
+        assert_eq!(place(bounds(3000., 100., 320., 240.)), None);
+        assert_eq!(place(bounds(100., -100., 320., 240.)), None);
     }
 
     #[test]
