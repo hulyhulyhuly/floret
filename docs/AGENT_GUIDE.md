@@ -210,7 +210,7 @@ Floret is designed so the desktop GUI, CLI, and MCP server can share one folder 
 
 ## 5. CLI vs MCP Capability Matrix
 
-Searching (`search_notes`, `list_notes` `search`, `note search`, `note list --search`) takes a structured query, not a plain word list: words and `"quoted phrases"`, `-` negation, `#tag` / `tag:`, `color:`, `is:pinned|tile`, `has:todo|open|done`, `cat:` / `category:`. So `-v` returns every note **without** `v`; quote it (`"-v"`) to search literally. See [the skill](../skills/floret-notes/SKILL.md#search-syntax) for details. Category names are at most 64 characters.
+Searching (`search_notes`, `list_notes` `search`, `note search`, `note list --search`) takes a structured query, not a plain word list: words and `"quoted phrases"`, `-` negation, `#tag` / `tag:`, `color:` (a name, or a code such as `color:#7c3aed`), `is:pinned|tile`, `has:todo|open|done`, `cat:` / `category:`. So `-v` returns every note **without** `v`; quote it (`"-v"`) to search literally. See [the skill](../skills/floret-notes/SKILL.md#search-syntax) for details. Category names are at most 64 characters.
 
 
 | Capability | `floret-cli mcp` (MCP stdio) | `floret-cli --json` (Shell CLI) |

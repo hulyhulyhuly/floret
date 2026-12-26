@@ -1,5 +1,6 @@
-//! Floret's visual identity on top of the gpui-kit theme: note paper palettes,
-//! light/dark synchronization, and the user's UI scale and font choices.
+//! Floret's visual identity on top of the gpui-kit theme: note paper (see
+//! [`paper`]), light/dark synchronization, and the user's UI scale and font
+//! choices.
 //!
 //! # How the UI scale works
 //!
@@ -10,153 +11,13 @@
 //! whole interface; the few lengths Floret writes itself go through
 //! [`ui_rems`] so they follow the same rem.
 
+mod paper;
+
 use floret_core::config::{AppConfig, ThemePreference, sanitize_ui_scale};
-use floret_core::model::NoteColor;
 use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode, TypographyTokens};
-use gpui_kit::{App, Global, Hsla, Pixels, Rems, SharedString, WindowAppearance, px, rems, rgb};
+use gpui_kit::{App, Global, Pixels, Rems, SharedString, WindowAppearance, px, rems};
 
-/// Colors of one note color in one appearance.
-///
-/// The palette is "floral stationery": warm, slightly desaturated paper tones
-/// with an ink-like accent, so notes read like tinted notepaper rather than
-/// saturated UI chips.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct NotePalette {
-    /// Paper background of a note surface (tile, quick note, preview card).
-    pub surface_bg: Hsla,
-    /// Slightly deeper band for the headers on that surface, and what opens
-    /// from them.
-    pub header_bg: Hsla,
-    pub border: Hsla,
-    /// Saturated swatch used for color dots and pickers.
-    pub dot: Hsla,
-    /// Ink color for emphasis (icons, selected states) on the surface.
-    pub accent: Hsla,
-    /// Body text on the surface.
-    pub foreground: Hsla,
-}
-
-const fn hex(value: u32) -> u32 {
-    value
-}
-
-/// `[surface, header, border, dot, accent]` per color and appearance.
-const fn palette_hex(color: NoteColor, dark: bool) -> [u32; 5] {
-    match (color, dark) {
-        // Buttercup paper.
-        (NoteColor::Yellow, false) => [
-            hex(0xFFF6D5),
-            hex(0xFCEAA8),
-            hex(0xF0D77A),
-            hex(0xF2B705),
-            hex(0xA86B12),
-        ],
-        (NoteColor::Yellow, true) => [
-            hex(0x3A3322),
-            hex(0x4A4027),
-            hex(0x5E512F),
-            hex(0xE8B931),
-            hex(0xF6CF63),
-        ],
-        // Sage leaf.
-        (NoteColor::Green, false) => [
-            hex(0xEEF6E4),
-            hex(0xDCEDC8),
-            hex(0xC2DCA6),
-            hex(0x7DB46C),
-            hex(0x4F7F3A),
-        ],
-        (NoteColor::Green, true) => [
-            hex(0x263123),
-            hex(0x2F3D2B),
-            hex(0x3F5139),
-            hex(0x8CC47A),
-            hex(0xA9D99A),
-        ],
-        // Forget-me-not.
-        (NoteColor::Blue, false) => [
-            hex(0xE8F1FB),
-            hex(0xD3E4F7),
-            hex(0xB4CFEE),
-            hex(0x5B9BD5),
-            hex(0x2F6DAE),
-        ],
-        (NoteColor::Blue, true) => [
-            hex(0x212C38),
-            hex(0x293747),
-            hex(0x374A60),
-            hex(0x6DAEE8),
-            hex(0x9CC8F2),
-        ],
-        // Cherry blossom.
-        (NoteColor::Pink, false) => [
-            hex(0xFCEBF0),
-            hex(0xF8D6E1),
-            hex(0xF0B9CB),
-            hex(0xE87DA0),
-            hex(0xB4456B),
-        ],
-        (NoteColor::Pink, true) => [
-            hex(0x3A2730),
-            hex(0x4A2F3B),
-            hex(0x5F3C4C),
-            hex(0xEE8FB0),
-            hex(0xF5B3CA),
-        ],
-        // Lavender.
-        (NoteColor::Purple, false) => [
-            hex(0xF1ECFA),
-            hex(0xE2D8F5),
-            hex(0xCDBDEC),
-            hex(0x9B7FD4),
-            hex(0x6A4CA8),
-        ],
-        (NoteColor::Purple, true) => [
-            hex(0x2D2739),
-            hex(0x382F48),
-            hex(0x4A3E5F),
-            hex(0xAE95E6),
-            hex(0xCDB9F5),
-        ],
-        // Pebble linen.
-        (NoteColor::Gray, false) => [
-            hex(0xF3F1EE),
-            hex(0xE6E2DC),
-            hex(0xD3CDC4),
-            hex(0x9C958B),
-            hex(0x625C54),
-        ],
-        (NoteColor::Gray, true) => [
-            hex(0x2A2826),
-            hex(0x34312E),
-            hex(0x45413C),
-            hex(0xA8A198),
-            hex(0xCFC8BE),
-        ],
-    }
-}
-
-/// Warm ink on light paper, warm parchment on dark paper.
-const INK_LIGHT: u32 = 0x3B3326;
-const INK_DARK: u32 = 0xEDE6DA;
-
-/// The palette of `color` for a light (`dark == false`) or dark surface.
-pub fn note_palette(color: NoteColor, dark: bool) -> NotePalette {
-    let [surface, header, border, dot, accent] = palette_hex(color, dark);
-    NotePalette {
-        surface_bg: rgb(surface).into(),
-        header_bg: rgb(header).into(),
-        border: rgb(border).into(),
-        dot: rgb(dot).into(),
-        accent: rgb(accent).into(),
-        foreground: rgb(if dark { INK_DARK } else { INK_LIGHT }).into(),
-    }
-}
-
-/// [`note_palette`] for the active theme's appearance.
-pub fn note_palette_for(color: NoteColor, cx: &App) -> NotePalette {
-    note_palette(color, cx.theme().is_dark())
-}
+pub use paper::{NotePalette, color_code, note_palette, note_palette_for, stationery};
 
 /// Embedded brand app-icon path (full rounded-square tile) for the active theme.
 pub fn brand_icon_path(is_dark: bool) -> &'static str {
@@ -186,8 +47,8 @@ pub fn resolve_mode(preference: ThemePreference, appearance: WindowAppearance) -
 }
 
 /// Applies the configured theme to the global gpui-kit theme: the light or
-/// dark mode, the matching application icons, then the UI scale and fonts
-/// ([`apply_appearance`]).
+/// dark mode, the matching application icons and papers, then the UI scale
+/// and fonts ([`apply_appearance`]).
 ///
 /// With [`ThemePreference::System`] the mode follows `window_appearance`
 /// (pass `window.appearance()` from an appearance observer, which is reliable
@@ -204,6 +65,7 @@ pub fn sync_theme(config: &AppConfig, window_appearance: Option<WindowAppearance
         Theme::change(mode, None, cx);
     }
     crate::platform_runtime::sync_appearance_icons(mode == ThemeMode::Dark, cx);
+    paper::apply_stationery(config, cx);
     apply_appearance(config, cx);
 }
 
@@ -386,40 +248,6 @@ pub fn apply_appearance(config: &AppConfig, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn every_color_has_distinct_light_and_dark_palettes() {
-        for color in NoteColor::ALL {
-            let light = note_palette(color, false);
-            let dark = note_palette(color, true);
-            assert_ne!(light.surface_bg, dark.surface_bg, "{color:?}");
-            assert!(
-                light.surface_bg.l > dark.surface_bg.l,
-                "{color:?}: light paper must be lighter"
-            );
-            assert!(
-                light.foreground.l < light.surface_bg.l,
-                "{color:?}: ink must be darker than light paper"
-            );
-            assert!(
-                dark.foreground.l > dark.surface_bg.l,
-                "{color:?}: ink must be lighter than dark paper"
-            );
-        }
-    }
-
-    #[test]
-    fn color_dots_are_distinguishable() {
-        for (i, a) in NoteColor::ALL.iter().enumerate() {
-            for b in &NoteColor::ALL[i + 1..] {
-                assert_ne!(
-                    note_palette(*a, false).dot,
-                    note_palette(*b, false).dot,
-                    "{a:?} vs {b:?}"
-                );
-            }
-        }
-    }
 
     #[test]
     fn preference_resolution() {

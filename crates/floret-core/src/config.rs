@@ -573,7 +573,10 @@ mod tests {
         let json: Value =
             serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("JSON");
         assert_eq!(json["default_note_color"], "#7c3aed");
-        assert_eq!(json["own_colors"], serde_json::json!(["#7c3aed", "#00b8d9"]));
+        assert_eq!(
+            json["own_colors"],
+            serde_json::json!(["#7c3aed", "#00b8d9"])
+        );
         assert_eq!(AppConfig::load(&path).expect("load"), config);
     }
 

@@ -222,7 +222,9 @@ mod tests {
 
     #[test]
     fn anything_else_is_refused_with_the_choices() {
-        for text in ["", "#", "plaid", "#12", "#1234567", "#12345g", "+12345", "黃"] {
+        for text in [
+            "", "#", "plaid", "#12", "#1234567", "#12345g", "+12345", "黃",
+        ] {
             let error = text.parse::<NoteColor>().expect_err(text).to_string();
             assert!(error.contains("yellow, green"), "{error}");
             assert!(error.contains("#7c3aed"), "{error}");

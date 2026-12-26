@@ -85,6 +85,7 @@ pub enum WindowSlot {
     Main,
     Settings,
     About,
+    ColorEditor,
     Tile(NoteId),
     QuickNote,
 }
@@ -114,6 +115,7 @@ pub struct WindowRegistry<H = AnyWindowHandle> {
     pub quick_note_windows: Vec<H>,
     pub settings_window: Option<H>,
     pub about_window: Option<H>,
+    pub color_editor_window: Option<H>,
     opening: HashSet<WindowSlot>,
 }
 
@@ -125,6 +127,7 @@ impl<H> Default for WindowRegistry<H> {
             quick_note_windows: Vec::new(),
             settings_window: None,
             about_window: None,
+            color_editor_window: None,
             opening: HashSet::new(),
         }
     }
@@ -138,6 +141,7 @@ impl<H: RegisteredWindow> WindowRegistry<H> {
             WindowSlot::Main => self.main_window,
             WindowSlot::Settings => self.settings_window,
             WindowSlot::About => self.about_window,
+            WindowSlot::ColorEditor => self.color_editor_window,
             WindowSlot::Tile(id) => self.tile_windows.get(&id).copied(),
             WindowSlot::QuickNote => None,
         }
@@ -159,6 +163,7 @@ impl<H: RegisteredWindow> WindowRegistry<H> {
             WindowSlot::Main => self.main_window = Some(handle),
             WindowSlot::Settings => self.settings_window = Some(handle),
             WindowSlot::About => self.about_window = Some(handle),
+            WindowSlot::ColorEditor => self.color_editor_window = Some(handle),
             WindowSlot::Tile(id) => {
                 self.tile_windows.insert(id, handle);
             }
@@ -186,6 +191,9 @@ impl<H: RegisteredWindow> WindowRegistry<H> {
         }
         if take_if(&mut self.about_window, id) {
             return Some(WindowSlot::About);
+        }
+        if take_if(&mut self.color_editor_window, id) {
+            return Some(WindowSlot::ColorEditor);
         }
         if let Some(note_id) = self
             .tile_windows
@@ -219,6 +227,7 @@ impl<H: RegisteredWindow> WindowRegistry<H> {
         self.main_window.is_none()
             && self.settings_window.is_none()
             && self.about_window.is_none()
+            && self.color_editor_window.is_none()
             && self.tile_windows.is_empty()
             && self.quick_note_windows.is_empty()
             && self.opening.is_empty()
@@ -812,6 +821,17 @@ impl AppState {
     }
 
     // ----- Configuration -------------------------------------------------
+
+    /// [`Self::save_config`] for one change to the settings in use.
+    pub fn change_config(
+        &mut self,
+        change: impl FnOnce(&mut AppConfig),
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut config = self.config.clone();
+        change(&mut config);
+        self.save_config(&config, cx)
+    }
 
     /// Persists `config` and applies every side effect of the change: UI
     /// locale, theme, launch at login, global shortcuts and the data folder.

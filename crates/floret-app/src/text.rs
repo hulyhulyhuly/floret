@@ -133,7 +133,7 @@ app_text_catalog! {
     ToggleSidebar => "Show / Hide Sidebar", "顯示／隱藏側邊欄", "显示/隐藏侧边栏";
     TogglePinNote => "Pin to Top / Unpin", "置頂／取消置頂", "置顶/取消置顶";
     CloseWindow => "Close Window", "關閉視窗", "关闭窗口";
-    NoteColorSeries => "Note Color (Yellow, Green, Blue, Pink, Purple, Gray)", "筆記顏色（黃、綠、藍、粉紅、紫、灰）", "笔记颜色（黄、绿、蓝、粉、紫、灰）";
+    NoteColorSeries => "Note Color, in Palette Order", "筆記顏色（依色盤順序）", "笔记颜色（按色板顺序）";
     ToggleEditing => "Start or Finish Editing", "開始或完成編輯", "开始或完成编辑";
     ToggleTileShade => "Roll Up / Expand", "收起／展開磁貼", "收起/展开磁贴";
     IncreaseOpacity => "Increase Opacity", "提高不透明度", "提高不透明度";
@@ -213,6 +213,22 @@ app_text_catalog! {
     SearchFonts => "Search fonts…", "搜尋字型…", "搜索字体…";
     NoMatchingFonts => "No matching fonts", "找不到符合的字型", "没有匹配的字体";
     UseSystemFont => "Use the system default", "改用系統預設", "改用系统默认";
+
+    // Note colors.
+    PaperTint => "Paper Tint", "紙張濃淡", "纸张浓淡";
+    PaperTintHint => "How strongly the paper of notes shows their color.", "筆記紙張顏色的深淺。", "笔记纸张颜色的深浅。";
+    CustomColor => "Custom Color", "自訂顏色", "自定义颜色";
+    // The entry in the palettes and the "Color" menu that opens the former.
+    CustomColorMenu => "Custom Color…", "自訂顏色…", "自定义颜色…";
+    ColorHue => "Hue", "色相", "色相";
+    ColorSaturation => "Saturation", "飽和度", "饱和度";
+    ColorLightness => "Lightness", "明度", "明度";
+    ColorCode => "Code", "色碼", "色码";
+    PaperSample => "Notes read like this.", "筆記看起來像這樣。", "笔记看起来像这样。";
+    OwnColors => "My Colors", "我的顏色", "我的颜色";
+    NoOwnColors => "The colors you make stay here.", "調出的顏色會留在這裡。", "调出的颜色会留在这里。";
+    ForgetOwnColor => "Remove This Color", "移除這個顏色", "移除这个颜色";
+    Done => "Done", "完成", "完成";
 
     // About.
     AboutTagline => "Lightweight local-first Markdown notes & desktop tiles", "輕巧、本機優先的 Markdown 筆記與桌面磁貼", "轻巧、本地优先的 Markdown 笔记与桌面磁贴";
