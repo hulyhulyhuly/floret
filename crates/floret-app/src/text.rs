@@ -107,19 +107,38 @@ app_text_catalog! {
     RollUpTile => "Roll Up", "收起磁貼", "收起磁贴";
     ExpandTile => "Expand", "展開磁貼", "展开磁贴";
 
+    // Links between notes.
+    LinkToNote => "Link to a Note…", "連結到筆記…", "链接到笔记…";
+    LinkPickerPlaceholder => "Which note to link to?", "要連結到哪一則筆記？", "要链接到哪条笔记？";
+    PaletteHintLink => "Link / Unlink", "連結／取消連結", "链接/取消链接";
+    LinkedToNote => "Linked to “{title}”", "已連結到「{title}」", "已链接到“{title}”";
+    LinkRemoved => "No longer linked to “{title}”", "已取消到「{title}」的連結", "已取消到“{title}”的链接";
+    LinkIsInText => "The link to “{title}” is in the text of the note. Edit that to remove it.", "到「{title}」的連結寫在筆記的文字裡，請編輯文字來移除。", "到“{title}”的链接写在笔记的文字里，请编辑文字来移除。";
+    CopyLink => "Copy Link", "複製連結", "复制链接";
+    LinkedNotes => "Linked Notes", "相連的筆記", "相连的笔记";
+    LinksTo => "Links to", "連結到", "链接到";
+    LinkedFrom => "Linked from", "連結自", "链接自";
+    LinkGoesTo => "Links to “{title}”", "連結到「{title}」", "链接到“{title}”";
+    LinkComesFrom => "Linked from “{title}”", "連結自「{title}」", "链接自“{title}”";
+    LinkGoesBothWays => "“{title}” and this note link to each other", "與「{title}」互相連結", "与“{title}”互相链接";
+    LinkIsAmbiguous => "Several notes are called “{title}”. Copy a link from the menu of the one you mean.", "有多則筆記叫作「{title}」。請從目標筆記的選單複製連結。", "有多条笔记叫作“{title}”。请从目标笔记的菜单复制链接。";
+    LinkLeadsNowhere => "The linked note no longer exists.", "連結的筆記已不存在。", "链接的笔记已不存在。";
+
     // Links between tiles, an experiment.
     Experiments => "Experiments", "實驗功能", "实验功能";
     TileLinks => "Links Between Tiles", "磁貼連結", "磁贴链接";
     TileLinksHint => "Drag the link icon at the bottom of a tile onto another tile. Linked tiles light up together, and each opens the other.", "將磁貼底部的連結圖示拖到另一張磁貼上。相連的磁貼會一起亮起，也能互相開啟。", "将磁贴底部的链接图标拖到另一张磁贴上。相连的磁贴会一起亮起，也能互相打开。";
+    TileLinkResonance => "Light Up Linked Tiles", "點亮相連的磁貼", "点亮相连的磁贴";
+    TileLinkResonanceHint => "Tiles linked with the one in front get a frame. So do those linked with a tile while the pointer rests on its title or its links.", "與最前面的磁貼相連的磁貼會顯示外框；游標停在某張磁貼的標題或連結列上時也是如此。", "与最前面的磁贴相连的磁贴会显示外框；鼠标停在某张磁贴的标题或链接栏上时也是如此。";
     TileSnapping => "Snapping Tiles", "磁貼靠齊", "磁贴靠齐";
     TileSnappingHint => "A tile that you let go near another one or the edge of the screen lines up with it. Hold Alt (Shift on a Mac) to place it freely.", "在其他磁貼或螢幕邊緣附近放開磁貼時，它會自動靠齊。按住 Alt（Mac 為 Shift）即可自由擺放。", "在其他磁贴或屏幕边缘附近松开磁贴时，它会自动靠齐。按住 Alt（Mac 为 Shift）即可自由摆放。";
     LinkTiles => "Link", "連結", "链接";
     RemoveLink => "Remove Link", "取消連結", "取消链接";
+    LinkedInText => "Linked in the Text", "已在文字中連結", "已在文字中链接";
     LinkStripHint => "Drag onto another tile to link", "拖到另一張磁貼即可連結", "拖到另一张磁贴即可链接";
     LinkHandleHint => "Drag onto another tile to link it, or click to choose", "拖到另一張磁貼即可連結，或點擊選擇", "拖到另一张磁贴即可链接，或点击选择";
     LinkHandleClickHint => "Choose the tiles to link", "選擇要連結的磁貼", "选择要链接的磁贴";
     GatherTiles => "Gather Linked Tiles", "收攏相連的磁貼", "收拢相连的磁贴";
-    NoTilesToLink => "No other tile is open", "沒有開啟其他磁貼", "没有打开其他磁贴";
 
     // In-app keyboard shortcuts (cheat sheet rows and groups).
     CommandPalette => "Command Palette", "命令面板", "命令面板";

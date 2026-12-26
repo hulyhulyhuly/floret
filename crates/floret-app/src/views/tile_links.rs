@@ -2,16 +2,21 @@
 //! ([`AppConfig::tile_links`](floret_core::config::AppConfig::tile_links)).
 //!
 //! While it is on, a tile that is not rolled up ends with a strip: a handle, and a
-//! chip for every note its own is linked with, which opens that note's tile.
-//! Dragging the handle onto another tile links the note to that one; doing it
-//! again takes the link back. Clicking the handle offers the tiles in a menu
-//! instead. That works without a mouse, and where nothing tells what is under the
-//! pointer outside of a window (Linux). The menu also gathers the tiles of all
-//! linked notes next to this one.
+//! chip for every note its own is linked with, which leads to that note's tile. A menu
+//! holds the chips there is no room for. Dragging the handle onto another tile links
+//! the note to that one; doing it again takes the link back. Clicking the handle offers
+//! the tiles in a menu instead. That works without a mouse, and where nothing tells what
+//! is under the pointer outside of a window (Linux). The menu also leads to a list of
+//! all notes, and gathers the tiles of the linked ones next to this one.
 //!
-//! No lines cross the desktop. Instead, a tile gets a frame while it is linked with
-//! the one in front, or with the one whose strip the pointer is on, and its chip
-//! for that tile is marked, which also tells the direction.
+//! A tile that is rolled up has a badge with the number of its links instead, and shows
+//! the chips in place of its title when that is clicked.
+//!
+//! No lines cross the desktop. Instead, a tile gets a frame, and an arrow before its
+//! title, while it is linked with the one in front, or with the one on whose strip or
+//! title the pointer rests.
+
+use std::time::Duration;
 
 use floret_core::i18n::TextKey;
 use floret_core::links::LinkDirection;
@@ -19,32 +24,41 @@ use floret_core::model::{Note, NoteId};
 use floret_platform::window_ext::{self, WindowCapabilities};
 use gpui_kit::base::Popup;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Anchor, AnyElement, App, AppContext as _, AsyncWindowContext, ClickEvent, Context, CursorStyle,
-    DismissEvent, Div, Entity, Focusable as _, Global, InteractiveElement as _, IntoElement,
-    MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
-    Pixels, Point, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, Window, canvas, div, px,
+    Anchor, Animation, AnimationExt as _, AnyElement, App, AppContext as _, AsyncWindowContext,
+    BoxShadow, ClickEvent, Context, CursorStyle, DismissEvent, Div, Entity, Focusable as _, Global,
+    InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, MouseExitEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render, ScrollHandle,
+    Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, canvas,
+    div, ease_out_quint, px,
 };
 
+use crate::actions::LinkToNote;
 use crate::assets::Lucide;
-use crate::state::{AppState, FloretAppGlobal};
+use crate::state::{AppState, FloretAppGlobal, LinkChange};
 use crate::text::{AppText, tr, tr_app};
 use crate::theme::{NotePalette, note_palette_for, ui_rems};
-use crate::views::tile::open_tile_window;
+use crate::views::note_links::{
+    LinkPlace, arrow, go_to_note, goes_elsewhere, linked_note_items, linked_rows, shortened,
+    toggle_link,
+};
 use crate::views::tile_placement::{gather_linked_tiles, other_tiles};
 
 /// How far the pointer moves with the button held until it drags the handle.
 /// Anything less is a click.
 const DRAG_DISTANCE: f64 = 4.;
+/// How long the pointer rests on a strip or a title before the linked tiles light up.
+/// Crossing the desktop takes less.
+const HOVER_DELAY: Duration = Duration::from_millis(120);
+/// How long a tile that a link has led to lights up.
+const FLASH_DURATION: Duration = Duration::from_millis(400);
+const FADE_DURATION: Duration = Duration::from_millis(160);
 /// Sizes at 100 % UI scale.
 const STRIP_HEIGHT: f32 = 26.;
 const CHIP_TITLE_WIDTH: f32 = 120.;
-/// Titles are cut to this many characters in the menu, which does not do it.
-const MENU_TITLE_CHARS: usize = 32;
 
 /// Whether [`Window::is_window_hovered`] tells where the pointer is. On macOS it only
 /// tells whether the window is in front. There, the window is told of the pointer
@@ -60,8 +74,12 @@ pub(crate) struct TileLinks {
     drag: Option<LinkDrag>,
     /// The tile in front.
     active: Option<NoteId>,
-    /// The tile whose strip the pointer is on.
+    /// The tile on whose strip or title the pointer rests.
     hovered: Option<NoteId>,
+    /// The one that will be `hovered` if the pointer stays.
+    reached: Option<(NoteId, Task<()>)>,
+    /// The tile that a link has led to just now.
+    flash: Option<(NoteId, Task<()>)>,
 }
 
 /// The handle of a tile being dragged.
@@ -108,20 +126,96 @@ impl TileLinks {
         }
     }
 
-    fn set_hovered(&mut self, id: NoteId, is_hovered: bool, cx: &mut Context<Self>) {
-        if set_or_clear(&mut self.hovered, id, is_hovered) {
+    /// The pointer is on the strip or the title of `id`.
+    fn pointer_on(&mut self, id: NoteId, cx: &mut Context<Self>) {
+        let is_known = self.hovered == Some(id)
+            || self
+                .reached
+                .as_ref()
+                .is_some_and(|(reached, _)| *reached == id);
+        if is_known {
+            return;
+        }
+        let rests = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(HOVER_DELAY).await;
+            this.update(cx, |this, cx| {
+                this.reached = None;
+                this.hovered = Some(id);
+                cx.notify();
+            })
+            .ok();
+        });
+        self.reached = Some((id, rests));
+    }
+
+    /// The pointer is no longer on the strip or the title of `id`.
+    fn pointer_left(&mut self, id: NoteId, cx: &mut Context<Self>) {
+        self.reached.take_if(|(reached, _)| *reached == id);
+        if set_or_clear(&mut self.hovered, id, false) {
             cx.notify();
         }
+    }
+
+    /// Lights up the tile of `id` for a moment, so that the user finds it.
+    pub(crate) fn flash(&mut self, id: NoteId, cx: &mut Context<Self>) {
+        let ends = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(FLASH_DURATION).await;
+            this.update(cx, |this, cx| {
+                this.flash = None;
+                cx.notify();
+            })
+            .ok();
+        });
+        self.flash = Some((id, ends));
+        cx.notify();
     }
 
     /// The tile of `id` closed.
     fn forget(&mut self, id: NoteId, cx: &mut Context<Self>) {
         self.set_active(id, false, cx);
-        self.set_hovered(id, false, cx);
+        self.pointer_left(id, cx);
         if self.drag.is_some_and(|drag| drag.source == id) {
             self.set_drag(None, cx);
         }
     }
+}
+
+/// Lets `area`, a part of the tile of `id`, show the links of that tile while the
+/// pointer rests on it. The tile needs [`hover_listeners`] as well.
+pub(crate) fn shows_links(area: Stateful<Div>, id: NoteId, cx: &mut App) -> Stateful<Div> {
+    let links = TileLinks::shared(cx);
+    let left = links.clone();
+    area.on_mouse_move(move |_: &MouseMoveEvent, window, cx| {
+        if !KNOWS_HOVERED_WINDOW || window.is_window_hovered() {
+            links.update(cx, |links, cx| links.pointer_on(id, cx));
+        }
+    })
+    .on_hover(move |is_hovered: &bool, _, cx| {
+        if !is_hovered {
+            left.update(cx, |links, cx| links.pointer_left(id, cx));
+        }
+    })
+}
+
+/// Notices that the pointer has left an area of [`shows_links`] and the window of the
+/// tile of `id` at once, which the area is not told. To be drawn with the tile.
+pub(crate) fn hover_listeners(id: NoteId, window: &Window, cx: &mut App) -> impl IntoElement {
+    let links = TileLinks::shared(cx);
+    if KNOWS_HOVERED_WINDOW && !window.is_window_hovered() {
+        links.update(cx, |links, cx| links.pointer_left(id, cx));
+    }
+    canvas(
+        |_, _, _| {},
+        move |_, _, window, _| {
+            window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
+                if phase.capture() {
+                    links.update(cx, |links, cx| links.pointer_left(id, cx));
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_0()
 }
 
 /// Puts `id` into `slot`, or takes it out if it is the one there. Returns
@@ -160,6 +254,12 @@ pub(crate) struct LinkStrip {
     /// Gets Escape before anything else while the handle is dragged.
     escape: Option<Subscription>,
     menu: Option<(Entity<PopupMenu>, Subscription)>,
+    /// Knows how wide the chips are.
+    chips: ScrollHandle,
+    /// How many of them had no room when they were drawn last.
+    hidden_chips: usize,
+    /// The chips stand in place of the title of the tile, which is rolled up.
+    is_over_title: bool,
     _subscriptions: [Subscription; 2],
 }
 
@@ -171,6 +271,9 @@ impl LinkStrip {
                 let id = this.note_id;
                 this.links
                     .update(cx, |links, cx| links.set_active(id, is_active, cx));
+                if !is_active {
+                    this.show_over_title(false, cx);
+                }
             }),
             cx.on_release(|this, cx| {
                 let id = this.note_id;
@@ -186,6 +289,9 @@ impl LinkStrip {
             lookup: None,
             escape: None,
             menu: None,
+            chips: ScrollHandle::new(),
+            hidden_chips: 0,
+            is_over_title: false,
             _subscriptions: subscriptions,
         }
     }
@@ -305,7 +411,7 @@ impl LinkStrip {
     fn drop_on(&mut self, tile: Option<NoteId>, cx: &mut Context<Self>) {
         self.stop_dragging(cx);
         if let Some(target) = tile {
-            toggle_link(self.note_id, target, cx);
+            toggle_link(self.note_id, target, false, cx);
         }
     }
 
@@ -370,46 +476,141 @@ impl LinkStrip {
     }
 
     /// A chip for each note linked with this one.
-    fn render_chips(&self, cx: &App) -> Vec<AnyElement> {
-        let untitled = tr(cx, TextKey::Untitled);
+    fn render_chips(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let shown = self.links.read(cx).shown();
-        let state = self.app.read(cx);
-        let linked = state.linked_with(self.note_id).iter();
-        linked
-            .filter_map(|linked| Some((linked, state.note(linked.id)?)))
+        linked_rows(self.note_id, self.app.read(cx))
+            .into_iter()
             .enumerate()
-            .map(|(index, (linked, note))| {
-                let id = linked.id;
-                let arrow = match linked.direction {
-                    LinkDirection::Outgoing => "→",
-                    LinkDirection::Incoming => "←",
-                    LinkDirection::Both => "↔",
-                };
-                let title = note.display_title(untitled);
-                let hint = match &linked.label {
-                    Some(label) => format!("{arrow} {label}: {title}"),
-                    None => format!("{arrow} {title}"),
-                };
+            .map(|(index, row)| {
+                let id = row.id;
                 Button::new(("linked-note", index))
                     .debug_selector(move || format!("linked-note-{index}"))
                     .ghost()
                     .xsmall()
                     .flex_none()
                     .selected(shown == Some(id))
-                    .accessibility_label(hint.clone())
-                    .tooltip(hint)
+                    .accessibility_label(row.hint.clone())
+                    .tooltip(row.hint)
                     .child(
-                        h_flex().gap_1().child(arrow).child(
-                            div()
-                                .max_w(ui_rems(CHIP_TITLE_WIDTH))
-                                .truncate()
-                                .child(title),
-                        ),
+                        h_flex()
+                            .gap_1()
+                            .child(Icon::new(arrow(row.direction)).xsmall())
+                            .child(
+                                div()
+                                    .max_w(ui_rems(CHIP_TITLE_WIDTH))
+                                    .truncate()
+                                    .child(row.title),
+                            ),
                     )
-                    .on_click(move |_, _, cx| open_tile_window(id, cx))
+                    .on_click(cx.listener(move |this, event, window, cx| {
+                        this.show_over_title(false, cx);
+                        go_to_note(id, LinkPlace::Tile, goes_elsewhere(event, cx), window, cx);
+                    }))
                     .into_any_element()
             })
             .collect()
+    }
+
+    /// The chips in a row as wide as there is room, and a menu for those that do not fit.
+    fn render_chip_row(&self, chips: Vec<AnyElement>, cx: &mut Context<Self>) -> Div {
+        let (note_id, hidden) = (self.note_id, self.hidden_chips);
+        let this = cx.weak_entity();
+        // Drawn after the chips, so it finds out how wide they are now.
+        let measure = canvas(
+            move |_, _, cx| {
+                this.update(cx, Self::count_hidden_chips).ok();
+            },
+            |_, _, _, _| {},
+        );
+        h_flex()
+            .flex_1()
+            .min_w_0()
+            .gap_0p5()
+            .child(
+                h_flex()
+                    .id("linked-notes")
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .overflow_x_scroll()
+                    .track_scroll(&self.chips)
+                    .children(chips),
+            )
+            .child(measure.absolute().size_0())
+            .when(hidden > 0, |this| {
+                let more = Button::new("more-links")
+                    .label(format!("+{hidden}"))
+                    .ghost()
+                    .xsmall()
+                    .tooltip(tr_app(cx, AppText::LinkedNotes))
+                    .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, window, cx| {
+                        let menu = fitted_menu(menu, window);
+                        linked_note_items(menu, note_id, LinkPlace::Tile, cx)
+                    });
+                this.child(
+                    div()
+                        .debug_selector(|| "more-links".into())
+                        .flex_none()
+                        .child(more),
+                )
+            })
+    }
+
+    fn count_hidden_chips(&mut self, cx: &mut Context<Self>) {
+        let right = self.chips.bounds().right() + px(1.);
+        let hidden = (0..self.chips.children_count())
+            .filter_map(|index| self.chips.bounds_for_item(index))
+            .filter(|chip| chip.right() > right)
+            .count();
+        if self.hidden_chips != hidden {
+            self.hidden_chips = hidden;
+            // The window is being drawn, which nothing can ask for meanwhile.
+            let this = cx.weak_entity();
+            cx.defer(move |cx| {
+                this.update(cx, |_, cx| cx.notify()).ok();
+            });
+        }
+    }
+
+    // ----- In the header of a rolled-up tile -------------------------------
+
+    /// How many links there are, for a tile without a strip. A click shows the chips in
+    /// place of its title.
+    pub(crate) fn render_badge(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let count = self.app.read(cx).linked_with(self.note_id).len();
+        if count == 0 {
+            return None;
+        }
+        let badge = Button::new("link-badge")
+            .ghost()
+            .xsmall()
+            .icon(Icon::new(Lucide::Link))
+            .label(count.to_string())
+            .selected(self.is_over_title)
+            .tooltip(tr_app(cx, AppText::LinkedNotes))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.show_over_title(!this.is_over_title, cx);
+            }));
+        let badge = div()
+            .debug_selector(|| "link-badge".into())
+            .flex_none()
+            .child(badge);
+        Some(badge.into_any_element())
+    }
+
+    /// The chips, if they are to be shown in place of the title.
+    pub(crate) fn render_over_title(&self, cx: &mut Context<Self>) -> Option<Div> {
+        self.is_over_title.then(|| {
+            let chips = self.render_chips(cx);
+            self.render_chip_row(chips, cx)
+        })
+    }
+
+    pub(crate) fn show_over_title(&mut self, is_over_title: bool, cx: &mut Context<Self>) {
+        if self.is_over_title != is_over_title {
+            self.is_over_title = is_over_title;
+            cx.notify();
+        }
     }
 
     /// Listens to the pointer in the whole window and, while a button is held,
@@ -425,19 +626,6 @@ impl LinkStrip {
                         if phase.capture() {
                             this.update(cx, |this, cx| this.on_pointer_moved(event, window, cx))
                                 .ok();
-                        }
-                    }
-                });
-                window.on_mouse_event({
-                    let this = this.clone();
-                    move |_: &MouseExitEvent, phase, _, cx| {
-                        if phase.capture() {
-                            this.update(cx, |this, cx| {
-                                let id = this.note_id;
-                                this.links
-                                    .update(cx, |links, cx| links.set_hovered(id, false, cx));
-                            })
-                            .ok();
                         }
                     }
                 });
@@ -457,22 +645,14 @@ impl LinkStrip {
 impl Render for LinkStrip {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let note_id = self.note_id;
-        let is_window_hovered = window.is_window_hovered();
-        if KNOWS_HOVERED_WINDOW && !is_window_hovered {
-            // Nothing else reports it when the pointer leaves the strip and the
-            // window at once.
-            self.links
-                .update(cx, |links, cx| links.set_hovered(note_id, false, cx));
-        }
         let Some(note) = self.app.read(cx).note(note_id) else {
             return div().into_any_element();
         };
         let palette = note_palette_for(note.color, cx);
         let chips = self.render_chips(cx);
-        let shows_hint = chips.is_empty() && self.can_drag && is_window_hovered;
+        let shows_hint = chips.is_empty() && self.can_drag && window.is_window_hovered();
 
-        h_flex()
-            .id("link-strip")
+        shows_links(h_flex().id("link-strip"), note_id, cx)
             .debug_selector(|| "link-strip".into())
             .flex_none()
             .w_full()
@@ -483,37 +663,21 @@ impl Render for LinkStrip {
             .border_color(palette.border)
             .text_xs()
             .text_color(palette.accent)
-            .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, window, cx| {
-                let is_hovered = !KNOWS_HOVERED_WINDOW || window.is_window_hovered();
-                this.links
-                    .update(cx, |links, cx| links.set_hovered(note_id, is_hovered, cx));
-            }))
-            .on_hover(cx.listener(move |this, is_hovered: &bool, _, cx| {
-                if !is_hovered {
-                    this.links
-                        .update(cx, |links, cx| links.set_hovered(note_id, false, cx));
-                }
-            }))
             .child(self.render_handle(cx))
-            .when(shows_hint, |this| {
-                this.child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .opacity(0.7)
-                        .child(tr_app(cx, AppText::LinkStripHint)),
-                )
+            .map(|this| {
+                if shows_hint {
+                    this.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .opacity(0.7)
+                            .child(tr_app(cx, AppText::LinkStripHint)),
+                    )
+                } else {
+                    this.child(self.render_chip_row(chips, cx))
+                }
             })
-            .child(
-                h_flex()
-                    .id("linked-notes")
-                    .when(!shows_hint, |this| this.flex_1())
-                    .min_w_0()
-                    .gap_0p5()
-                    .overflow_x_scroll()
-                    .children(chips),
-            )
             .child(Self::pointer_listeners(cx))
             .into_any_element()
     }
@@ -545,9 +709,11 @@ fn tile_at(position: Point<Pixels>, source: NoteId, cx: &mut AsyncWindowContext)
     }
 }
 
-fn toggle_link(source: NoteId, target: NoteId, cx: &mut App) {
-    let state = FloretAppGlobal::state(cx);
-    state.update(cx, |state, cx| state.toggle_note_link(source, target, cx));
+/// Lets `menu` scroll if the window, which it cannot leave, is too small for it.
+fn fitted_menu(menu: PopupMenu, window: &Window) -> PopupMenu {
+    menu.scrollable(true)
+        // Menus keep 8 px off the window's edges and have a border.
+        .max_h(window.viewport_size().height - px(18.))
 }
 
 /// The notes that `source` links to, checked, and then the other tiles on the
@@ -555,26 +721,21 @@ fn toggle_link(source: NoteId, target: NoteId, cx: &mut App) {
 fn link_items(menu: PopupMenu, source: NoteId, window: &Window, cx: &App) -> PopupMenu {
     let state = FloretAppGlobal::state(cx);
     let state = state.read(cx);
-    let Some(note) = state.note(source) else {
-        return menu;
-    };
-    let linked = note
-        .links
+    let linked = state
+        .linked_with(source)
         .iter()
-        .filter_map(|link| state.note(link.target))
+        .filter(|linked| linked.direction != LinkDirection::Incoming)
+        .filter_map(|linked| state.note(linked.id))
         .map(|note| (note, true));
     let others = state
         .notes()
         .iter()
-        .filter(|other| other.id != source && !note.is_linked_to(other.id))
+        .filter(|other| other.id != source && !state.links_to(source, other.id))
         .filter(|other| state.windows.tile_windows.contains_key(&other.id))
         .map(|note| (note, false));
 
     let untitled = tr(cx, TextKey::Untitled);
-    let empty = menu
-        .scrollable(true)
-        // Menus keep 8 px off the window's edges and have a border.
-        .max_h(window.viewport_size().height - px(18.));
+    let empty = fitted_menu(menu, window);
     let can_gather =
         WindowCapabilities::current().placement && !state.linked_with(source).is_empty();
     let menu = linked.chain(others).fold(empty, |menu, (note, is_linked)| {
@@ -582,101 +743,138 @@ fn link_items(menu: PopupMenu, source: NoteId, window: &Window, cx: &App) -> Pop
         menu.item(
             PopupMenuItem::new(shortened(&note.display_title(untitled)))
                 .checked(is_linked)
-                .on_click(move |_, _, cx| toggle_link(source, target, cx)),
+                .on_click(move |_, _, cx| toggle_link(source, target, false, cx)),
         )
     });
-    if menu.is_empty() {
-        return menu.item(PopupMenuItem::new(tr_app(cx, AppText::NoTilesToLink)).disabled(true));
-    }
-    menu.when(can_gather, |menu| {
-        menu.separator().item(
+    let menu = if menu.is_empty() {
+        menu
+    } else {
+        menu.separator()
+    };
+    menu.item(
+        PopupMenuItem::new(tr_app(cx, AppText::LinkToNote)).on_click(|_, window, cx| {
+            // Once the menu is closed and has given the focus back.
+            window.defer(cx, |window, cx| {
+                window.dispatch_action(Box::new(LinkToNote), cx);
+            });
+        }),
+    )
+    .when(can_gather, |menu| {
+        menu.item(
             PopupMenuItem::new(tr_app(cx, AppText::GatherTiles))
                 .on_click(move |_, window, cx| gather_linked_tiles(source, window, cx)),
         )
     })
 }
 
-fn shortened(title: &str) -> SharedString {
-    match title.char_indices().nth(MENU_TITLE_CHARS) {
-        Some((end, _)) => format!("{}…", title[..end].trim_end()).into(),
-        None => title.to_owned().into(),
-    }
-}
-
 /// Why a tile has a frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LinkFrame {
-    /// It is linked with the tile whose links are shown.
-    Linked,
-    /// The handle of another tile is over it. Dropping it links the two or, if they
-    /// are linked that way already, takes the link back.
-    DropTarget { is_linked: bool },
+    /// It is linked with the tile whose links are shown. Which way, is seen from here.
+    Linked(LinkDirection),
+    /// The handle of another tile is over it. This is what dropping it would do.
+    DropTarget(LinkChange),
+    /// A link has led here just now.
+    Flash,
 }
 
 impl LinkFrame {
     fn of(note: &Note, links: &TileLinks, state: &AppState) -> Option<Self> {
-        if !state.config().tile_links {
+        if links.flash.as_ref().is_some_and(|(id, _)| *id == note.id) {
+            return Some(Self::Flash);
+        }
+        let config = state.config();
+        if !config.tile_links {
             return None;
         }
         let other = state.note(links.shown()?)?;
-        let is_linked = other.is_linked_to(note.id);
         if links.drag.is_some_and(|drag| drag.target == Some(note.id)) {
-            return Some(Self::DropTarget { is_linked });
+            let change = state.next_link_change(other.id, note.id);
+            return Some(Self::DropTarget(change));
         }
-        (other.id != note.id && (is_linked || note.is_linked_to(other.id))).then_some(Self::Linked)
+        if !config.tile_link_resonance {
+            return None;
+        }
+        let linked = state.linked_with(note.id).iter();
+        linked
+            .filter(|linked| linked.id == other.id)
+            .map(|linked| Self::Linked(linked.direction))
+            .next()
+    }
+
+    fn current(note: &Note, cx: &App) -> Option<Self> {
+        let links = cx.try_global::<TileLinksGlobal>()?.0.read(cx);
+        Self::of(note, links, FloretAppGlobal::state(cx).read(cx))
+    }
+}
+
+/// Which way the tile of `note` is linked with the one whose links are shown, if it has
+/// a frame for that. Says what the frame does not, and to those who do not see its color.
+pub(crate) fn link_arrow(note: &Note, cx: &App) -> Option<Lucide> {
+    match LinkFrame::current(note, cx)? {
+        LinkFrame::Linked(direction) => Some(arrow(direction)),
+        LinkFrame::DropTarget(_) | LinkFrame::Flash => None,
     }
 }
 
 /// Drawn over the tile of `note` while its links have something to tell. Lets
 /// the pointer through.
-pub(crate) fn link_frame(note: &Note, palette: &NotePalette, cx: &App) -> Option<Div> {
-    let links = cx.try_global::<TileLinksGlobal>()?.0.read(cx);
-    let state = FloretAppGlobal::state(cx);
-    let frame = LinkFrame::of(note, links, state.read(cx))?;
+pub(crate) fn link_frame(note: &Note, palette: &NotePalette, cx: &App) -> Option<AnyElement> {
+    let frame = LinkFrame::current(note, cx)?;
+    let glow = BoxShadow::new(px(0.), px(0.), palette.accent.opacity(0.5))
+        .blur_radius(px(12.))
+        .inset();
     let around = div()
         .absolute()
         .inset_0()
         .border_2()
         .border_color(palette.accent)
+        .shadow(vec![glow])
         .debug_selector(|| "link-frame".into());
-    let LinkFrame::DropTarget { is_linked } = frame else {
-        return Some(around);
+    // Those who asked the system for less motion see the last state at once.
+    let change = match frame {
+        LinkFrame::Linked(_) => {
+            let fade = Animation::new(FADE_DURATION).with_easing(ease_out_quint());
+            let fading = around.with_animation("link-frame", fade, Div::opacity);
+            return Some(fading.into_any_element());
+        }
+        LinkFrame::Flash => return Some(around.into_any_element()),
+        LinkFrame::DropTarget(change) => change,
     };
-    let label = if is_linked {
-        AppText::RemoveLink
-    } else {
-        AppText::LinkTiles
+    let label = match change {
+        LinkChange::Made => AppText::LinkTiles,
+        LinkChange::Removed => AppText::RemoveLink,
+        LinkChange::InText => AppText::LinkedInText,
     };
-    Some(
-        around
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(palette.accent.opacity(0.12))
-            .child(
-                h_flex()
-                    .gap_1()
-                    .px_2()
-                    .py_0p5()
-                    .rounded_full()
-                    .bg(palette.accent)
-                    .text_color(palette.surface_bg)
-                    .text_sm()
-                    .child(Icon::new(Lucide::Link).small())
-                    .child(tr_app(cx, label)),
-            ),
-    )
+    let around = around
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(palette.accent.opacity(0.12))
+        .child(
+            h_flex()
+                .gap_1()
+                .px_2()
+                .py_0p5()
+                .rounded_full()
+                .bg(palette.accent)
+                .text_color(palette.surface_bg)
+                .text_sm()
+                .child(Icon::new(Lucide::Link).small())
+                .child(tr_app(cx, label)),
+        );
+    Some(around.into_any_element())
 }
 
 #[cfg(test)]
 mod tests {
     use floret_core::config::AppConfig;
     use floret_core::storage::NoteStore as _;
-    use gpui_kit::{AnyWindowHandle, Modifiers, TestAppContext, VisualTestContext, point};
+    use gpui_kit::{AnyWindowHandle, Modifiers, TestAppContext, VisualTestContext, point, size};
 
     use super::*;
     use crate::actions::ToggleTileShade;
-    use crate::test_app::{TestApp, bounds, click, close, view};
+    use crate::test_app::{TestApp, act_and_type, bounds, click, close, resize, view};
     use crate::views::tile::TileView;
 
     /// Anywhere but in the window that a drag started in.
@@ -786,23 +984,48 @@ mod tests {
     fn dropping_the_handle_on_a_tile_links_and_unlinks(cx: &mut TestAppContext) {
         let (app, tiles) = start(&["first", "second"], cx);
         let target = Some(app.notes[1]);
-        for is_linked in [false, true] {
+        for (change, expected) in [(LinkChange::Made, &[1][..]), (LinkChange::Removed, &[])] {
             drag(tiles[0], target, cx);
-            assert_eq!(
-                frame(&app, 1, cx),
-                Some(LinkFrame::DropTarget { is_linked })
-            );
+            assert_eq!(frame(&app, 1, cx), Some(LinkFrame::DropTarget(change)));
             assert!(bounds(tiles[1], "link-frame", cx).is_some());
 
             strip(tiles[0], cx).update(cx, |strip, cx| strip.drop_on(target, cx));
             cx.run_until_parked();
-            let expected: &[usize] = if is_linked { &[] } else { &[1] };
             assert_eq!(linked_from(&app, 0), expected);
             assert!(!has_menu(tiles[0], cx));
         }
         assert_eq!(frame(&app, 1, cx), None);
         // The link belongs to the note that the handle was dragged from.
         assert!(linked_from(&app, 1).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn a_link_in_the_text_is_left_to_the_text(cx: &mut TestAppContext) {
+        let (app, tiles) = start(&["first\n\nsee [[second]]", "second"], cx);
+        assert!(bounds(tiles[0], "linked-note-0", cx).is_some());
+        assert!(bounds(tiles[1], "linked-note-0", cx).is_some());
+
+        let target = Some(app.notes[1]);
+        drag(tiles[0], target, cx);
+        let nothing = LinkFrame::DropTarget(LinkChange::InText);
+        assert_eq!(frame(&app, 1, cx), Some(nothing));
+        strip(tiles[0], cx).update(cx, |strip, cx| strip.drop_on(target, cx));
+        cx.run_until_parked();
+        assert!(linked_from(&app, 0).is_empty());
+
+        // Stored as well, by another program: without that, it is still in the text.
+        app.other_process()
+            .update_note::<floret_core::CoreError>(app.notes[0], |note| {
+                note.link_to(app.notes[1], None)
+            })
+            .expect("link elsewhere");
+        app.reload(cx);
+        assert_eq!(linked_from(&app, 0), [1]);
+        let change = app.state.update(cx, |state, cx| {
+            state.toggle_note_link(app.notes[0], app.notes[1], cx)
+        });
+        assert_eq!(change, Some(LinkChange::InText));
+        assert!(linked_from(&app, 0).is_empty());
     }
 
     #[gpui_kit::test]
@@ -908,6 +1131,7 @@ mod tests {
         assert!(!window.update(|window, _| window.is_window_active()));
 
         window.simulate_mouse_move(strip, None, Modifiers::none());
+        app.wait(HOVER_DELAY, &mut window);
         let hovered = |cx: &VisualTestContext| shared.read_with(cx, |links, _| links.hovered);
         assert_eq!(hovered(&window), Some(app.notes[0]));
 
@@ -933,10 +1157,10 @@ mod tests {
         assert_eq!(framed_with(1, cx), [true, false, false]);
         assert_eq!(framed_with(2, cx), [false, false, false]);
 
-        // The strip that the pointer is on says more than which tile is in front,
-        // and a drag says more than both.
+        // Where the pointer rests says more than which tile is in front, and a drag says
+        // more than both.
         shared.update(cx, |links, cx| {
-            links.set_hovered(app.notes[1], true, cx);
+            links.hovered = Some(app.notes[1]);
             assert_eq!(links.shown(), Some(app.notes[1]));
             let drag = LinkDrag {
                 source: app.notes[2],
@@ -953,10 +1177,169 @@ mod tests {
         assert!(shown.is_none_or(|id| id == app.notes[0]), "{shown:?}");
     }
 
-    #[test]
-    fn long_titles_are_cut_in_the_menu() {
-        let longest = "字".repeat(MENU_TITLE_CHARS);
-        assert_eq!(shortened(&longest), longest);
-        assert_eq!(shortened(&format!("{longest}字")), format!("{longest}…"));
+    #[gpui_kit::test]
+    fn crossing_a_tile_shows_no_links_but_resting_on_it_does(cx: &mut TestAppContext) {
+        let app = TestApp::start(&["first", "second"], cx);
+        let shared = cx.update(TileLinks::shared);
+        let [first, second] = app.notes[..] else {
+            panic!("two notes");
+        };
+        let hovered = |cx: &TestAppContext| shared.read_with(cx, |links, _| links.hovered);
+
+        shared.update(cx, |links, cx| links.pointer_on(first, cx));
+        app.wait(HOVER_DELAY / 2, cx);
+        assert_eq!(hovered(cx), None);
+        shared.update(cx, |links, cx| links.pointer_left(first, cx));
+        app.wait(HOVER_DELAY, cx);
+        assert_eq!(hovered(cx), None);
+
+        shared.update(cx, |links, cx| links.pointer_on(first, cx));
+        app.wait(HOVER_DELAY, cx);
+        assert_eq!(hovered(cx), Some(first));
+        // Moving on within the tile starts nothing over. Reaching the next one does.
+        shared.update(cx, |links, cx| {
+            links.pointer_on(first, cx);
+            assert!(links.reached.is_none());
+            links.pointer_left(first, cx);
+            links.pointer_on(second, cx);
+        });
+        assert_eq!(hovered(cx), None);
+        app.wait(HOVER_DELAY, cx);
+        assert_eq!(hovered(cx), Some(second));
+    }
+
+    #[gpui_kit::test]
+    fn linked_tiles_light_up_only_if_the_user_wants_that(cx: &mut TestAppContext) {
+        let (app, tiles) = start(&["first", "second"], cx);
+        link(&app, 0, 1, cx);
+        cx.update(TileLinks::shared)
+            .update(cx, |links, cx| links.set_active(app.notes[0], true, cx));
+        let arrow = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                let note = app.state.read(cx).note(app.notes[1]).expect("the note");
+                link_arrow(note, cx)
+            })
+        };
+        // Seen from the tile with the frame.
+        let incoming = LinkFrame::Linked(LinkDirection::Incoming);
+        assert_eq!(frame(&app, 1, cx), Some(incoming));
+        assert_eq!(arrow(cx), Some(Lucide::MoveLeft));
+
+        app.state.update(cx, |state, cx| {
+            let config = AppConfig {
+                tile_link_resonance: false,
+                ..state.config().clone()
+            };
+            assert!(state.save_config(&config, cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(frame(&app, 1, cx), None);
+        assert_eq!(arrow(cx), None);
+        // What a drag does is still to be seen, and so is where a link has led.
+        drag(tiles[0], Some(app.notes[1]), cx);
+        let removes = LinkFrame::DropTarget(LinkChange::Removed);
+        assert_eq!(frame(&app, 1, cx), Some(removes));
+        release(tiles[0], OUTSIDE, cx);
+        cx.update(TileLinks::shared)
+            .update(cx, |links, cx| links.flash(app.notes[1], cx));
+        assert_eq!(frame(&app, 1, cx), Some(LinkFrame::Flash));
+        app.wait(FLASH_DURATION, cx);
+        assert_eq!(frame(&app, 1, cx), None);
+    }
+
+    #[gpui_kit::test]
+    fn chips_without_room_are_in_a_menu(cx: &mut TestAppContext) {
+        let app = TestApp::start(
+            &["source", "first target", "second one", "third of them"],
+            cx,
+        );
+        switch_on(&app, cx);
+        for target in 1..4 {
+            link(&app, 0, target, cx);
+        }
+        let tile = app.open_tile(app.notes[0], cx);
+        let hidden = |cx: &mut TestAppContext| {
+            cx.run_until_parked();
+            strip(tile, cx).read_with(cx, |strip, _| strip.hidden_chips)
+        };
+        resize(tile, size(px(600.), px(200.)), cx);
+        assert_eq!(hidden(cx), 0);
+        assert_eq!(bounds(tile, "more-links", cx), None);
+
+        resize(tile, size(px(200.), px(200.)), cx);
+        let count = hidden(cx);
+        assert!((1..3).contains(&count), "{count} of 3");
+        let more = bounds(tile, "more-links", cx).expect("drawn");
+        assert!(more.right() <= px(200.), "{more:?}");
+        click(tile, more.center(), cx);
+        cx.run_until_parked();
+        // Below its heading, the menu starts with the first of all linked notes.
+        cx.simulate_keystrokes(tile, "down enter");
+        cx.run_until_parked();
+        let open = app.state.read_with(cx, |state, _| {
+            [1, 2, 3].map(|index| state.windows.tile_windows.contains_key(&app.notes[index]))
+        });
+        assert_eq!(open, [true, false, false]);
+    }
+
+    #[gpui_kit::test]
+    fn a_rolled_up_tile_shows_its_links_over_its_title(cx: &mut TestAppContext) {
+        let (app, tiles) = start(&["first", "second", "third"], cx);
+        link(&app, 0, 1, cx);
+        close(tiles[1], cx);
+        for tile in [tiles[0], tiles[2]] {
+            resize(tile, size(px(320.), px(200.)), cx);
+            assert_eq!(bounds(tile, "link-badge", cx), None);
+            cx.dispatch_action(tile, ToggleTileShade);
+            cx.run_until_parked();
+        }
+        assert_eq!(bounds(tiles[2], "link-badge", cx), None, "without links");
+        assert!(bounds(tiles[0], "tile-title", cx).is_some());
+
+        let badge = bounds(tiles[0], "link-badge", cx).expect("drawn");
+        let controls = bounds(tiles[0], "title-bar-controls", cx).expect("drawn");
+        assert!(badge.right() <= controls.left());
+        click(tiles[0], badge.center(), cx);
+        cx.run_until_parked();
+        assert_eq!(bounds(tiles[0], "tile-title", cx), None);
+        let chip = bounds(tiles[0], "linked-note-0", cx).expect("drawn");
+        assert!(chip.right() <= badge.left());
+
+        // It leads to the other tile, and the title is back.
+        click(tiles[0], chip.center(), cx);
+        cx.run_until_parked();
+        assert!(bounds(tiles[0], "tile-title", cx).is_some());
+        let is_open = app.state.read_with(cx, |state, _| {
+            state.windows.tile_windows.contains_key(&app.notes[1])
+        });
+        assert!(is_open);
+    }
+
+    #[gpui_kit::test]
+    fn any_note_can_be_chosen_from_a_list(cx: &mut TestAppContext) {
+        let app = TestApp::start(&["source", "alpha", "beta"], cx);
+        let tile = app.open_tile(app.notes[0], cx);
+        for expected in [&[1][..], &[]] {
+            act_and_type(tile, LinkToNote, "alp", cx);
+            // Its keys are not those of the tile.
+            cx.simulate_keystrokes(tile, "enter");
+            cx.run_until_parked();
+            assert_eq!(linked_from(&app, 0), expected);
+            let is_editing = view::<TileView>(tile, cx).read_with(cx, |tile, _| tile.is_editing());
+            assert!(!is_editing);
+        }
+
+        // Escape closes the list and nothing else.
+        act_and_type(tile, crate::actions::EditInPlace, "more ", cx);
+        act_and_type(tile, LinkToNote, "alp", cx);
+        cx.simulate_keystrokes(tile, "escape");
+        cx.run_until_parked();
+        cx.simulate_input(tile, "text ");
+        cx.run_until_parked();
+        assert!(view::<TileView>(tile, cx).read_with(cx, |tile, _| tile.is_editing()));
+        cx.simulate_keystrokes(tile, "escape");
+        cx.run_until_parked();
+        assert!(app.body_on_disk(app.notes[0]).contains("more text "));
+        assert!(linked_from(&app, 0).is_empty());
     }
 }

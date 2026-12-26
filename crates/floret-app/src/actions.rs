@@ -102,6 +102,8 @@ gpui_kit::actions!(
         FocusTitle,
         /// Open (or close) the command palette / quick switcher.
         OpenCommandPalette,
+        /// Choose a note to link the window's note to, or to take the link back.
+        LinkToNote,
     ]
 );
 
@@ -344,6 +346,7 @@ shortcut_table! {
     MainPin => Shortcut::new(Scope::Main, Local(AppText::TogglePinNote), &["secondary-p"], unit::<TogglePinNote>),
     MainTile => Shortcut::new(Scope::Main, Core(TextKey::PinAsTile), &["secondary-shift-t"], unit::<OpenAsTile>),
     MainCopy => Shortcut::new(Scope::Main, Core(TextKey::CopyMarkdown), &["secondary-shift-c"], unit::<CopyMarkdown>),
+    MainLink => Shortcut::new(Scope::Main, Local(AppText::LinkToNote), &["secondary-l"], unit::<LinkToNote>),
     MainColor => Shortcut::new(Scope::Main, Local(AppText::NoteColorSeries), COLOR_KEYS, set_color).series(),
     MainImport => Shortcut::new(Scope::Main, Core(TextKey::ImportMarkdown), &["secondary-o"], unit::<ImportMarkdown>),
     MainExport => Shortcut::new(Scope::Main, Core(TextKey::ExportMarkdown), &["secondary-e"], unit::<ExportMarkdown>),
@@ -362,6 +365,7 @@ shortcut_table! {
     TileLessOpaque => Shortcut::new(Scope::Tile, Local(AppText::DecreaseOpacity), &["secondary-alt--"], unit::<DecreaseTileOpacity>),
     TileMarkdown => Shortcut::new(Scope::Tile, Core(TextKey::TileRenderMarkdown), &["secondary-shift-m"], unit::<ToggleTileMarkdown>),
     TileCopy => Shortcut::new(Scope::Tile, Core(TextKey::CopyMarkdown), &["secondary-shift-c"], unit::<CopyMarkdown>),
+    TileLink => Shortcut::new(Scope::Tile, Local(AppText::LinkToNote), &["secondary-l"], unit::<LinkToNote>),
     TileColor => Shortcut::new(Scope::Tile, Local(AppText::NoteColorSeries), COLOR_KEYS, set_color).series(),
     TileDelete => Shortcut::new(Scope::Tile, Core(TextKey::DeleteNote), &["secondary-shift-backspace"], unit::<DeleteActiveNote>),
     TileClose => Shortcut::new(Scope::Tile, Core(TextKey::CloseTile), &["secondary-w"], unit::<CloseWindow>),

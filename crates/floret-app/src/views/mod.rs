@@ -15,6 +15,8 @@ pub mod history;
 pub mod integrations;
 pub mod main_window;
 pub mod note_actions;
+pub(crate) mod note_links;
+pub(crate) mod note_text;
 pub mod notepad;
 pub mod preview;
 pub mod settings;
@@ -176,6 +178,7 @@ pub(crate) fn window_options_beside(
             opener.window_bounds().get_bounds(),
             rescaled_window_size(desired, current_ui_scale(cx), opener, cx),
             display.visible_bounds(),
+            &[],
         );
         options.window_bounds = Some(WindowBounds::Windowed(bounds));
         options.window_min_size = Some(bounds.size);
@@ -184,22 +187,33 @@ pub(crate) fn window_options_beside(
     options
 }
 
-/// Where something of `size` stands next to `anchor`: on its right, on its left
-/// if the screen ends there, or over the middle of it if there is no room on
-/// either side. All of it is on the `screen`.
-fn beside(anchor: Bounds<Pixels>, size: Size<Pixels>, screen: Bounds<Pixels>) -> Bounds<Pixels> {
+/// Where something of `size` stands next to `anchor`: on its right, on its left, below it
+/// or above it, whichever comes first that has room on the `screen` and is free of
+/// `others`. If none of them is free, it covers some of `others`, and if there is no room
+/// next to `anchor` at all, the middle of that. All of it is on the `screen`.
+fn beside(
+    anchor: Bounds<Pixels>,
+    size: Size<Pixels>,
+    screen: Bounds<Pixels>,
+    others: &[Bounds<Pixels>],
+) -> Bounds<Pixels> {
     let gap = px(8.);
-    let right = anchor.right() + gap;
-    let left = anchor.left() - gap - size.width;
-    let place = if right + size.width <= screen.right() {
-        point(right, anchor.top())
-    } else if left >= screen.left() {
-        point(left, anchor.top())
-    } else {
-        Bounds::centered_at(anchor.center(), size).origin
-    };
     let last = screen.bottom_right() - point(size.width, size.height);
-    Bounds::new(place.min(&last).max(&screen.origin), size)
+    let on_screen =
+        |origin: Point<Pixels>| Bounds::new(origin.min(&last).max(&screen.origin), size);
+    let with_room = [
+        point(anchor.right() + gap, anchor.top()),
+        point(anchor.left() - gap - size.width, anchor.top()),
+        point(anchor.left(), anchor.bottom() + gap),
+        point(anchor.left(), anchor.top() - gap - size.height),
+    ]
+    .into_iter()
+    .map(on_screen)
+    .filter(|place| !place.intersects(&anchor));
+    let is_free = |place: &Bounds<Pixels>| others.iter().all(|other| !place.intersects(other));
+    let free = with_room.clone().find(is_free);
+    free.or_else(|| with_room.clone().next())
+        .unwrap_or_else(|| on_screen(Bounds::centered_at(anchor.center(), size).origin))
 }
 
 /// The size of a window designed as `desired` at 100 % UI scale, at
@@ -310,17 +324,29 @@ mod tests {
             |x, y, width, height| Bounds::new(point(px(x), px(y)), size(px(width), px(height)));
         // The second one, right of the first and below a menu bar.
         let screen = bounds(1000., 24., 1000., 776.);
-        let place = |anchor| {
-            let placed = beside(anchor, size(px(300.), px(400.)), screen);
+        let place_among = |anchor, others: &[_]| {
+            let placed = beside(anchor, size(px(300.), px(400.)), screen, others);
             assert_eq!(placed.size, size(px(300.), px(400.)));
             (f32::from(placed.left()), f32::from(placed.top()))
         };
+        let place = |anchor| place_among(anchor, &[]);
         assert_eq!(place(bounds(1100., 100., 200., 200.)), (1308., 100.));
         assert_eq!(place(bounds(1700., 100., 200., 200.)), (1392., 100.));
         assert_eq!(place(bounds(1100., 700., 200., 200.)), (1308., 400.), "low");
         assert_eq!(place(bounds(1100., -50., 200., 200.)), (1308., 24.), "high");
+        let wide = bounds(1100., 100., 800., 200.);
+        assert_eq!(place(wide), (1100., 308.), "below it");
         let maximized = bounds(1000., 24., 1000., 776.);
         assert_eq!(place(maximized), (1350., 212.), "over it");
+
+        // Around others that are there already, as long as that is possible.
+        let anchor = bounds(1400., 30., 200., 200.);
+        let right = bounds(1700., 100., 50., 50.);
+        assert_eq!(place_among(anchor, &[right]), (1092., 30.));
+        let left = bounds(1100., 100., 50., 50.);
+        assert_eq!(place_among(anchor, &[right, left]), (1400., 238.));
+        let below = bounds(1400., 300., 50., 50.);
+        assert_eq!(place_among(anchor, &[right, left, below]), (1608., 30.));
     }
 
     #[test]

@@ -179,6 +179,9 @@ pub struct AppConfig {
     /// Tiles can be linked with each other (see [`crate::links`]). Off by default
     /// while it is an experiment; links that exist are kept either way.
     pub tile_links: bool,
+    /// While [`Self::tile_links`] is on, the tiles linked with the one in front, or with
+    /// the one that the pointer rests on, have a frame.
+    pub tile_link_resonance: bool,
     /// A tile that is let go near another one or the edge of the screen lines up
     /// with it. Off by default while it is an experiment.
     pub tile_snapping: bool,
@@ -221,6 +224,7 @@ impl Default for AppConfig {
             tile_double_click_to_edit: true,
             tile_opacity: 0.96,
             tile_links: false,
+            tile_link_resonance: true,
             tile_snapping: false,
             render_raw_html: true,
             data_dir_override: None,
@@ -765,6 +769,7 @@ mod tests {
             tile_double_click_to_edit: false,
             tile_opacity: 0.75,
             tile_links: true,
+            tile_link_resonance: false,
             tile_snapping: true,
             render_raw_html: false,
             data_dir_override: Some(absolute_dir()),

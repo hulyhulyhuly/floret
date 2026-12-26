@@ -1,19 +1,21 @@
-//! Where tiles stand on the desktop: puts those of linked notes next to each other,
-//! and lines up a tile that is moved close to another one or to the edge of the
-//! screen.
+//! Where tiles stand on the desktop: opens one next to another, puts those of linked
+//! notes next to each other, and lines up a tile that is moved close to another one or
+//! to the edge of the screen.
 //!
-//! GPUI moves no windows, so both work through [`floret_platform::placement`], and
-//! only on Windows and macOS.
+//! GPUI moves no windows, so the last two work through [`floret_platform::placement`],
+//! and only on Windows and macOS.
 
 use std::time::Duration;
 
-use floret_core::model::{NoteId, NoteKind};
+use floret_core::model::{NoteGeometry, NoteId, NoteKind};
 use floret_platform::placement::{self, ScreenRect, UserInput};
-use floret_platform::window_ext::{self, RawWindowHandle};
-use gpui_kit::{App, AsyncWindowContext, Window, px};
+use floret_platform::window_ext::{self, RawWindowHandle, WindowCapabilities};
+use gpui_kit::{AnyWindowHandle, App, AsyncWindowContext, Bounds, Pixels, Window, px};
 
 use crate::state::FloretAppGlobal;
-use crate::views::tile::restore_tile_window;
+use crate::views::beside;
+use crate::views::tile::{open_tile_window, restore_tile_window, tile_window_size};
+use crate::views::tile_links::TileLinks;
 
 /// Between tiles that stand next to each other. In logical pixels, as is the next one.
 const TILE_GAP: f64 = 8.;
@@ -21,6 +23,61 @@ const TILE_GAP: f64 = 8.;
 const SNAP_REACH: f64 = 10.;
 /// How often to look whether the user has let go of a tile.
 const DRAG_CHECK_INTERVAL: Duration = Duration::from_millis(30);
+
+// ----- Following a link ----------------------------------------------------
+
+/// Shows the tile of `id` after a click on a link in the tile of `window`. One that is
+/// open already lights up for a moment. Any other opens next to that tile and not where it
+/// was last, which may be far away or covered.
+pub(super) fn open_tile_beside(id: NoteId, window: &Window, cx: &mut App) {
+    let state = FloretAppGlobal::state(cx);
+    if state.read(cx).windows.tile_windows.contains_key(&id) {
+        TileLinks::shared(cx).update(cx, |links, cx| links.flash(id, cx));
+    } else if let Some(geometry) = place_beside(id, window, cx) {
+        state.update(cx, |state, cx| state.update_note_geometry(id, geometry, cx));
+    }
+    open_tile_window(id, cx);
+}
+
+/// Where the tile of `id` stands next to the one of `window` without covering others, if
+/// that can be told and tiles can be put there.
+fn place_beside(id: NoteId, window: &Window, cx: &mut App) -> Option<NoteGeometry> {
+    if !WindowCapabilities::current().placement {
+        return None;
+    }
+    let display = window.display(cx)?;
+    let (geometry, size, tiles) = {
+        let state = FloretAppGlobal::state(cx).read(cx);
+        let note = state.note(id)?;
+        let geometry = note.geometry.sanitized();
+        let size = tile_window_size(geometry, note.shaded, state.config().ui_scale);
+        let tiles: Vec<_> = state.windows.tile_windows.values().copied().collect();
+        (geometry, size, tiles)
+    };
+    // Those on another display do not count. If its scale is another one, too, their bounds
+    // only seem to be in the way.
+    let bounds_here = |tile: AnyWindowHandle, cx: &mut App| -> Option<Bounds<Pixels>> {
+        let here = tile.update(cx, |_, window, cx| {
+            let is_here = window.display(cx)?.id() == display.id();
+            is_here.then(|| window.window_bounds().get_bounds())
+        });
+        // Not for the tile of `window`, which is in use.
+        here.ok()?
+    };
+    let others: Vec<_> = tiles
+        .into_iter()
+        .filter_map(|tile| bounds_here(tile, cx))
+        .collect();
+    let anchor = window.window_bounds().get_bounds();
+    let place = beside(anchor, size, display.visible_bounds(), &others).origin;
+    Some(NoteGeometry {
+        x: place.x.into(),
+        y: place.y.into(),
+        ..geometry
+    })
+}
+
+// ----- The windows of tiles ------------------------------------------------
 
 /// The windows of all open tiles but the one of `id`, for what GPUI cannot do.
 pub(super) fn other_tiles(id: NoteId, cx: &mut App) -> Vec<(NoteId, RawWindowHandle)> {
@@ -220,7 +277,52 @@ mod tests {
     use gpui_kit::{AppContext as _, TestAppContext};
 
     use super::*;
-    use crate::test_app::TestApp;
+    use crate::test_app::{TestApp, close};
+
+    #[gpui_kit::test]
+    fn a_link_opens_a_tile_next_to_the_one_it_is_in(cx: &mut TestAppContext) {
+        let app = TestApp::start(&["first", "second", "third"], cx);
+        let place = |index: usize, cx: &TestAppContext| {
+            let id = app.notes[index];
+            let geometry =
+                |state: &crate::state::AppState| state.note(id).map(|note| note.geometry);
+            app.state
+                .read_with(cx, |state, _| geometry(state))
+                .expect("the note")
+        };
+        let tile = app.open_tile(app.notes[0], cx);
+        let follow_link = |index: usize, cx: &mut TestAppContext| {
+            let id = app.notes[index];
+            cx.update_window(tile, |_, window, cx| open_tile_beside(id, window, cx))
+                .expect("the tile is open");
+            cx.run_until_parked();
+        };
+        let before = [1, 2].map(|index| place(index, cx));
+
+        follow_link(1, cx);
+        follow_link(2, cx);
+        let (first, second, third) = (place(0, cx), place(1, cx), place(2, cx));
+        if WindowCapabilities::current().placement {
+            assert_eq!((second.x, second.y), (first.x + first.width + 8., first.y));
+            assert_ne!(
+                (third.x, third.y),
+                (second.x, second.y),
+                "not over the second"
+            );
+        } else {
+            assert_eq!([second, third], before);
+        }
+
+        // One that is open stays where it is.
+        follow_link(1, cx);
+        assert_eq!(place(1, cx), second);
+        let in_front = cx.update(|cx| cx.active_window());
+        let windows = app
+            .state
+            .read_with(cx, |state, _| state.windows.tile_windows.clone());
+        assert_eq!(in_front, windows.get(&app.notes[1]).copied());
+        close(tile, cx);
+    }
 
     #[gpui_kit::test]
     fn gathering_opens_the_tiles_of_all_linked_notes(cx: &mut TestAppContext) {

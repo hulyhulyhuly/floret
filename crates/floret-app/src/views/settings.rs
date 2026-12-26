@@ -628,6 +628,13 @@ impl SettingsView {
             defaults.tile_links,
         )
         .description(tr_app(cx, AppText::TileLinksHint));
+        let resonance = switch_item(
+            tr_app(cx, AppText::TileLinkResonance),
+            |c| c.tile_link_resonance,
+            |c, v| c.tile_link_resonance = v,
+            defaults.tile_link_resonance,
+        )
+        .description(tr_app(cx, AppText::TileLinkResonanceHint));
         let snapping = capabilities.placement.then(|| {
             switch_item(
                 tr_app(cx, AppText::TileSnapping),
@@ -640,6 +647,7 @@ impl SettingsView {
         let experiments = SettingGroup::new()
             .title(tr_app(cx, AppText::Experiments))
             .item(links)
+            .item(resonance)
             .items(snapping);
         let page = SettingPage::new(tr(cx, TextKey::SettingsTiles))
             .icon(Icon::new(Lucide::StickyNote))

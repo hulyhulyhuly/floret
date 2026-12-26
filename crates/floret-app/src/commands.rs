@@ -130,6 +130,7 @@ fn route_window_requests(state: &Entity<AppState>, cx: &mut App) {
         | AppEvent::ActiveNoteChanged(_)
         | AppEvent::ConfigChanged
         | AppEvent::FlushEditors
+        | AppEvent::RequestLinkPicker(_)
         | AppEvent::Toast { .. } => {}
     })
     .detach();
@@ -340,13 +341,17 @@ fn close_tile_from_elsewhere(id: NoteId, reloaded: &mut bool, cx: &mut App) {
     }
 }
 
-/// `FocusNote`: selects the note in the main window and shows that window,
-/// clearing a search or category filter that would hide it.
+/// `FocusNote`: selects the note in the main window and shows that window.
 fn focus_note_from_elsewhere(id: NoteId, reloaded: &mut bool, cx: &mut App) {
     ensure_reloaded(reloaded, cx);
-    if !note_exists(id, "focus_note", cx) {
-        return;
+    if note_exists(id, "focus_note", cx) {
+        show_in_main_window(id, cx);
     }
+}
+
+/// Selects the note in the main window and shows that window, clearing a search or
+/// category filter that would hide it.
+pub fn show_in_main_window(id: NoteId, cx: &mut App) {
     let state = FloretAppGlobal::state(cx);
     state.update(cx, |state, cx| {
         if !state.visible_notes().any(|note| note.id == id) {

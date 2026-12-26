@@ -3,6 +3,7 @@
 
 use floret_core::config::MAX_OWN_COLORS;
 use floret_core::i18n::TextKey;
+use floret_core::links::markdown_link;
 use floret_core::model::{Note, NoteColor, NoteId};
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogButtonProps;
@@ -119,7 +120,28 @@ pub fn copy_text(text: &str, cx: &mut App) {
     state.update(cx, |state, cx| state.toast(message, false, cx));
 }
 
-/// The note context menu: pin, tile, color, category, history, export, delete.
+/// Puts a link to the note on the clipboard, to be pasted into another one.
+pub fn copy_link(id: NoteId, cx: &mut App) {
+    let state = FloretAppGlobal::state(cx).read(cx);
+    if let Some(note) = state.note(id) {
+        let title = note.display_title(tr(cx, TextKey::Untitled));
+        copy_text(&markdown_link(id, &title), cx);
+    }
+}
+
+/// Lets the user choose what to link the note to, in the main window.
+pub fn request_link_picker(id: NoteId, cx: &mut App) {
+    let state = FloretAppGlobal::state(cx);
+    // The menu that this is chosen from gives the focus back first, which the list of
+    // notes needs.
+    cx.defer(move |cx| {
+        state.update(cx, |state, cx| {
+            state.request(AppEvent::RequestLinkPicker(id), cx);
+        });
+    });
+}
+
+/// The note context menu: pin, tile, color, category, links, history, export, delete.
 pub fn note_menu(
     menu: PopupMenu,
     id: NoteId,
@@ -191,6 +213,16 @@ pub fn note_menu(
             window,
             cx,
             move |menu, window, cx| category_items(menu, id, &current_category, window, cx),
+        )
+        .separator()
+        .item(
+            PopupMenuItem::new(tr_app(cx, AppText::LinkToNote))
+                .icon(Icon::new(Lucide::Link))
+                .on_click(move |_, _, cx| request_link_picker(id, cx)),
+        )
+        .item(
+            PopupMenuItem::new(tr_app(cx, AppText::CopyLink))
+                .on_click(move |_, _, cx| copy_link(id, cx)),
         )
         .separator()
         .item(

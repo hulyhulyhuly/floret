@@ -4,9 +4,12 @@
 //! commands, ranked with [`floret_core::fuzzy::fuzzy_score`]. A leading `>`
 //! narrows the list to commands only.
 //!
-//! The palette is rendered as a modal overlay inside [`super::main_window::MainWindow`]
-//! and reports choices back via [`CommandPaletteEvent`] so it never depends on
-//! other windows or pane internals.
+//! With [`PaletteContent::LinksOf`], it is the way to link a note with any other one
+//! instead: it offers nothing but notes, and checks those that are linked already.
+//!
+//! The palette is rendered as a modal overlay inside the main window or a tile
+//! ([`PaletteOverlay`]) and reports choices back via [`CommandPaletteEvent`] so it
+//! never depends on other windows or pane internals.
 
 use std::cmp::Ordering;
 
@@ -20,9 +23,9 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render,
-    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
-    div, hsla, transparent_black,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Pixels,
+    Render, ScrollHandle, SharedString, Size, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window, div, hsla, size, transparent_black,
 };
 
 use crate::actions::ShortcutId;
@@ -35,6 +38,22 @@ use crate::views::widgets::{color_dot, key_cap, keystroke_caps, row_excerpt};
 /// Maximum characters pulled from a note's body for search and subtitle display.
 const PALETTE_EXCERPT_CHARS: usize = 90;
 
+/// A window smaller than this at 100 % UI scale, such as most tiles, gets the palette
+/// without its margins and hints.
+const ROOMY: Size<f32> = Size {
+    width: 440.,
+    height: 420.,
+};
+
+/// What a palette offers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaletteContent {
+    /// Every note, to go there, and the commands.
+    NotesAndCommands,
+    /// The notes that this one can be linked to. Those it is linked to are checked.
+    LinksOf(NoteId),
+}
+
 /// Built-in commands offered by the command palette.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteCommand {
@@ -43,6 +62,8 @@ pub enum PaletteCommand {
     ToggleTile,
     TogglePin,
     CopyMarkdown,
+    LinkToNote,
+    CopyLink,
     ImportMarkdown,
     ExportMarkdown,
     VersionHistory,
@@ -60,7 +81,7 @@ pub enum PaletteCommand {
 /// Events emitted by [`CommandPalette`] for its host window to handle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandPaletteEvent {
-    /// Switch the main window to this note and close the palette.
+    /// Switch the main window to this note, or link to it, and close the palette.
     SelectNote(NoteId),
     /// Execute a built-in command and close the palette.
     RunCommand(PaletteCommand),
@@ -74,6 +95,8 @@ struct NoteEntry {
     id: NoteId,
     color: NoteColor,
     pinned: bool,
+    /// See [`PaletteContent::LinksOf`].
+    linked: bool,
     title: SharedString,
     category: SharedString,
     excerpt: SharedString,
@@ -178,7 +201,11 @@ fn filter_entries(
     notes: &[NoteEntry],
     commands: &[CommandEntry],
 ) -> Vec<MatchRef> {
-    let (commands_only, query) = parse_query(raw_query);
+    let (commands_only, query) = if commands.is_empty() {
+        (false, raw_query.trim())
+    } else {
+        parse_query(raw_query)
+    };
 
     if query.is_empty() {
         let capacity = commands.len() + if commands_only { 0 } else { notes.len() };
@@ -242,11 +269,17 @@ fn note_secondary_hint(note: &NoteEntry, uncategorized: &'static str) -> SharedS
     }
 }
 
-fn snapshot_notes(state: &AppState) -> Vec<NoteEntry> {
+fn snapshot_notes(content: PaletteContent, state: &AppState) -> Vec<NoteEntry> {
     let untitled = state.locale().tr(TextKey::Untitled);
-    state
+    let source = match content {
+        PaletteContent::NotesAndCommands => None,
+        PaletteContent::LinksOf(id) => state.note(id),
+    };
+    let is_linked = |id: NoteId| source.is_some_and(|source| state.links_to(source.id, id));
+    let mut entries: Vec<NoteEntry> = state
         .notes()
         .iter()
+        .filter(|note| source.is_none_or(|source| source.id != note.id))
         .map(|note| {
             let title = note.display_title(untitled);
             let raw_excerpt = note.excerpt(PALETTE_EXCERPT_CHARS + title.chars().count());
@@ -255,15 +288,22 @@ fn snapshot_notes(state: &AppState) -> Vec<NoteEntry> {
                 id: note.id,
                 color: note.color,
                 pinned: note.pinned,
+                linked: is_linked(note.id),
                 title: title.into(),
                 category: note.category.clone().into(),
                 excerpt: excerpt.into(),
             }
         })
-        .collect()
+        .collect();
+    // The order of the sidebar otherwise.
+    entries.sort_by_key(|entry| !entry.linked);
+    entries
 }
 
-fn build_commands(state: &AppState) -> Vec<CommandEntry> {
+fn build_commands(content: PaletteContent, state: &AppState) -> Vec<CommandEntry> {
+    if content != PaletteContent::NotesAndCommands {
+        return Vec::new();
+    }
     let locale = state.locale();
     let active_note = state.active_note();
     let tile_open =
@@ -343,6 +383,20 @@ fn build_commands(state: &AppState) -> Vec<CommandEntry> {
             Lucide::Clipboard,
             TextKey::CopyMarkdown,
             Some(ShortcutId::MainCopy),
+            false,
+        ));
+        commands.push(app_cmd(
+            PaletteCommand::LinkToNote,
+            Lucide::Link,
+            AppText::LinkToNote,
+            Some(ShortcutId::MainLink),
+            false,
+        ));
+        commands.push(app_cmd(
+            PaletteCommand::CopyLink,
+            Lucide::Clipboard,
+            AppText::CopyLink,
+            None,
             false,
         ));
     }
@@ -482,8 +536,54 @@ fn build_commands(state: &AppState) -> Vec<CommandEntry> {
     commands
 }
 
+/// A palette over a window. The view of the window keeps it as long as it is open.
+pub struct PaletteOverlay {
+    palette: Entity<CommandPalette>,
+    /// What had the focus before.
+    return_focus: Option<FocusHandle>,
+    _events: Subscription,
+}
+
+impl PaletteOverlay {
+    /// Opens a palette that tells `on_event` what the user chose.
+    pub fn open<V: 'static>(
+        content: PaletteContent,
+        window: &mut Window,
+        cx: &mut Context<V>,
+        on_event: fn(&mut V, &CommandPaletteEvent, &mut Window, &mut Context<V>),
+    ) -> Self {
+        let return_focus = window.focused(cx);
+        let palette = cx.new(|cx| CommandPalette::new(content, window, cx));
+        let events = cx.subscribe_in(&palette, window, move |view, _, event, window, cx| {
+            on_event(view, event, window, cx);
+        });
+        Self {
+            palette,
+            return_focus,
+            _events: events,
+        }
+    }
+
+    pub fn content(&self, cx: &App) -> PaletteContent {
+        self.palette.read(cx).content
+    }
+
+    /// Gives the focus back to what had it, or else to `fallback`. To be called when the
+    /// palette closes, unless the focus goes somewhere else.
+    pub fn return_focus(self, fallback: &FocusHandle, window: &mut Window, cx: &mut App) {
+        let target = self.return_focus.unwrap_or_else(|| fallback.clone());
+        window.focus(&target, cx);
+    }
+
+    /// Covers the window.
+    pub fn element(&self) -> impl IntoElement + use<> {
+        div().absolute().inset_0().child(self.palette.clone())
+    }
+}
+
 /// Modal command palette / quick switcher overlay.
 pub struct CommandPalette {
+    content: PaletteContent,
     input: Entity<InputState>,
     scroll_handle: ScrollHandle,
     notes: Vec<NoteEntry>,
@@ -502,15 +602,22 @@ impl Focusable for CommandPalette {
 }
 
 impl CommandPalette {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(content: PaletteContent, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let app = FloretAppGlobal::state(cx);
-        let placeholder = tr_app(cx, AppText::CommandPalettePlaceholder);
+        let hint = match content {
+            PaletteContent::NotesAndCommands => AppText::CommandPalettePlaceholder,
+            PaletteContent::LinksOf(_) => AppText::LinkPickerPlaceholder,
+        };
+        let placeholder = tr_app(cx, hint);
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         input.update(cx, |input, cx| input.focus(window, cx));
 
         let (notes, commands) = {
             let state = app.read(cx);
-            (snapshot_notes(state), build_commands(state))
+            (
+                snapshot_notes(content, state),
+                build_commands(content, state),
+            )
         };
         let matches = filter_entries("", &notes, &commands);
 
@@ -521,25 +628,30 @@ impl CommandPalette {
                     this.update_matches(&query, cx);
                 }
             }),
-            cx.subscribe_in(&app, window, |this, app, event, window, cx| match event {
-                // The active note decides which commands exist and how they read.
-                AppEvent::NotesChanged
-                | AppEvent::LibraryReplaced
-                | AppEvent::ActiveNoteChanged(_) => {
-                    this.refresh_catalog(app, cx);
-                }
-                AppEvent::ConfigChanged => {
-                    let placeholder = tr_app(cx, AppText::CommandPalettePlaceholder);
-                    this.input.update(cx, |input, cx| {
-                        input.set_placeholder(placeholder, window, cx);
-                    });
-                    this.refresh_catalog(app, cx);
-                }
-                _ => {}
-            }),
+            cx.subscribe_in(
+                &app,
+                window,
+                move |this, app, event, window, cx| match event {
+                    // The active note decides which commands exist and how they read.
+                    AppEvent::NotesChanged
+                    | AppEvent::LibraryReplaced
+                    | AppEvent::ActiveNoteChanged(_) => {
+                        this.refresh_catalog(app, cx);
+                    }
+                    AppEvent::ConfigChanged => {
+                        let placeholder = tr_app(cx, hint);
+                        this.input.update(cx, |input, cx| {
+                            input.set_placeholder(placeholder, window, cx);
+                        });
+                        this.refresh_catalog(app, cx);
+                    }
+                    _ => {}
+                },
+            ),
         ];
 
         Self {
+            content,
             input,
             scroll_handle: ScrollHandle::new(),
             notes,
@@ -556,8 +668,8 @@ impl CommandPalette {
             .get(self.selected)
             .map(|&entry| item_id(entry, &self.notes, &self.commands));
         let state = app.read(cx);
-        self.notes = snapshot_notes(state);
-        self.commands = build_commands(state);
+        self.notes = snapshot_notes(self.content, state);
+        self.commands = build_commands(self.content, state);
         let query = self.input.read(cx).value();
         self.matches = filter_entries(&query, &self.notes, &self.commands);
         let index = reselect(
@@ -701,6 +813,9 @@ impl CommandPalette {
                                 .text_color(theme.muted_foreground),
                         )
                     })
+                    .when(note.linked, |this| {
+                        this.child(Icon::new(Lucide::Check).xsmall().text_color(theme.link))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.execute_at(ix, cx);
                     }))
@@ -775,8 +890,17 @@ impl CommandPalette {
 }
 
 impl Render for CommandPalette {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let is_roomy = has_room(window.viewport_size(), window.rem_size());
+        let has_commands = self.content == PaletteContent::NotesAndCommands;
+        let choose_hint = tr_app(
+            cx,
+            match self.content {
+                PaletteContent::NotesAndCommands => AppText::PaletteHintSelect,
+                PaletteContent::LinksOf(_) => AppText::PaletteHintLink,
+            },
+        );
         let backdrop = hsla(0., 0., 0., if theme.is_dark() { 0.45 } else { 0.22 });
         let rows: Vec<AnyElement> = self
             .matches
@@ -795,7 +919,12 @@ impl Render for CommandPalette {
                 .justify_center()
                 .text_sm()
                 .text_color(theme.muted_foreground)
-                .child(tr_app(cx, AppText::CommandPaletteNoResults))
+                .child(match self.content {
+                    PaletteContent::NotesAndCommands => {
+                        tr_app(cx, AppText::CommandPaletteNoResults)
+                    }
+                    PaletteContent::LinksOf(_) => tr(cx, TextKey::NoSearchResults),
+                })
                 .into_any_element()
         } else {
             v_flex()
@@ -843,7 +972,7 @@ impl Render for CommandPalette {
                     .gap_1()
                     .items_center()
                     .child(key_cap("↵", cx))
-                    .child(tr_app(cx, AppText::PaletteHintSelect)),
+                    .child(choose_hint),
             )
             .child(
                 h_flex()
@@ -852,23 +981,26 @@ impl Render for CommandPalette {
                     .child(key_cap("Esc", cx))
                     .child(tr(cx, TextKey::Close)),
             )
-            .child(div().flex_1())
-            .child(
-                h_flex()
-                    .gap_1()
-                    .items_center()
-                    .child(key_cap(">", cx))
-                    .child(tr_app(cx, AppText::PaletteHintCommands)),
-            );
+            .when(has_commands, |this| {
+                this.child(div().flex_1()).child(
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(key_cap(">", cx))
+                        .child(tr_app(cx, AppText::PaletteHintCommands)),
+                )
+            });
 
         v_flex()
             .id("command-palette-overlay")
             .relative()
             .size_full()
             .items_center()
-            .pt(ui_rems(56.))
-            .pb_6()
-            .px_4()
+            .when_else(
+                is_roomy,
+                |this| this.pt(ui_rems(56.)).pb_6().px_4(),
+                |this| this.p_1(),
+            )
             .capture_key_down(cx.listener(Self::on_key_down))
             .child(
                 div()
@@ -919,9 +1051,16 @@ impl Render for CommandPalette {
                             ),
                     )
                     .child(results)
-                    .child(footer),
+                    .when(is_roomy, |this| this.child(footer)),
             )
     }
+}
+
+/// Whether a window of this size has room for more than the palette itself; see
+/// [`ROOMY`].
+fn has_room(window: Size<Pixels>, rem: Pixels) -> bool {
+    let needed = size(ui_rems(ROOMY.width), ui_rems(ROOMY.height));
+    window.width >= needed.width.to_pixels(rem) && window.height >= needed.height.to_pixels(rem)
 }
 
 #[cfg(test)]
@@ -933,6 +1072,7 @@ mod tests {
             id: NoteId::new(),
             color: NoteColor::Yellow,
             pinned: false,
+            linked: false,
             title: title.to_owned().into(),
             category: category.to_owned().into(),
             excerpt: excerpt.to_owned().into(),

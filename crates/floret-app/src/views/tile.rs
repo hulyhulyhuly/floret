@@ -9,8 +9,8 @@
 //! title or pressing `ToggleTileShade`), and close. Titles and categories are
 //! changed in the main window. The body is rendered Markdown (tasks
 //! clickable) or plain text, both selectable, and switches to an inline editor
-//! on double click. If links between tiles are on, a strip for them follows
-//! ([`tile_links`](crate::views::tile_links)).
+//! on double click. If links between tiles are on, a strip for them follows, and a
+//! rolled-up tile has a badge instead ([`tile_links`](crate::views::tile_links)).
 //!
 //! Keyboard: the root carries [`TILE_CONTEXT`], plus [`TILE_VIEW_CONTEXT`]
 //! while not editing; see [`crate::actions`] for the bindings. Shortcuts
@@ -35,7 +35,7 @@ use floret_core::model::{Note, NoteGeometry, NoteId};
 use floret_platform::window_ext::{self, WindowCapabilities, WindowHints, WindowLayer};
 use gpui_kit::base::{Root, SelectableText};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Selectable as _, Sizable as _, StyledExt as _, v_flex};
+use gpui_kit::component::{Icon, Selectable as _, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, AsyncWindowContext, Bounds, Context, DisplayId, Entity,
@@ -47,19 +47,24 @@ use gpui_kit::{
 
 use crate::actions::{
     CloseWindow, CopyMarkdown, DecreaseTileOpacity, DeleteActiveNote, EditInPlace,
-    IncreaseTileOpacity, OpenInMainWindow, SetNoteColor, ShortcutId, StopEditing, TILE_CONTEXT,
-    TILE_VIEW_CONTEXT, ToggleAlwaysOnTop, ToggleEditInPlace, TogglePinToDesktop,
+    IncreaseTileOpacity, LinkToNote, OpenInMainWindow, SetNoteColor, ShortcutId, StopEditing,
+    TILE_CONTEXT, TILE_VIEW_CONTEXT, ToggleAlwaysOnTop, ToggleEditInPlace, TogglePinToDesktop,
     ToggleTileMarkdown, ToggleTileShade,
 };
 use crate::assets::Lucide;
-use crate::markdown_plugins::{PreparedMarkdown, TaskToggleHandler};
+use crate::markdown_plugins::TaskToggleHandler;
 use crate::state::{AppEvent, AppState, FloretAppGlobal, TileLayer, WindowSlot};
 use crate::text::{AppText, tr, tr_app, tr_app_fmt};
 use crate::theme::{NotePalette, note_palette_for, note_text_size, scaled_px, ui_rems};
 use crate::views::color_orb::{PaletteSide, color_orb};
 use crate::views::color_palette::ColorTarget;
+use crate::views::command_palette::{CommandPaletteEvent, PaletteContent, PaletteOverlay};
 use crate::views::editor::NoteEditorPane;
-use crate::views::tile_links::{LinkStrip, TileLinks, link_frame};
+use crate::views::note_links::{LinkPlace, toggle_link};
+use crate::views::note_text::NoteText;
+use crate::views::tile_links::{
+    LinkStrip, TileLinks, hover_listeners, link_arrow, link_frame, shows_links,
+};
 use crate::views::tile_placement::snap_after_drag;
 use crate::views::widgets::{
     empty_state, show_window_toast, task_progress_badge, title_bar, title_bar_controls,
@@ -86,8 +91,11 @@ const SHOW_CLOSE_BUTTON: bool = !cfg!(target_os = "macos");
 const HEADER_CONTROLS_WIDTH: f32 = if SHOW_CLOSE_BUTTON { 165. } else { 143. };
 /// What even the narrowest tile leaves for its title, and to drag it by.
 const HEADER_MIN_TITLE_WIDTH: f32 = 23.;
-/// The task progress badge and as much of the title as it should not displace.
-const TASK_BADGE_AND_TITLE_WIDTH: f32 = 90.;
+/// What the badges in the header take, and as much of the title as they should not
+/// displace.
+const TASK_BADGE_WIDTH: f32 = 45.;
+const LINK_BADGE_WIDTH: f32 = 36.;
+const BADGED_TITLE_WIDTH: f32 = 45.;
 
 /// The narrowest tile at `scale`: every control stays in the window. They grow
 /// with the UI scale, the padding before the title does not.
@@ -95,10 +103,10 @@ fn tile_min_width(scale: f32) -> Pixels {
     px(TITLE_BAR_START_PADDING) + scaled_px(HEADER_CONTROLS_WIDTH + HEADER_MIN_TITLE_WIDTH, scale)
 }
 
-/// Whether a tile this wide shows its task progress next to the title. Its body
-/// shows the tasks themselves.
-fn has_room_for_task_badge(tile_width: Pixels, rem: Pixels) -> bool {
-    let content = ui_rems(HEADER_CONTROLS_WIDTH + TASK_BADGE_AND_TITLE_WIDTH);
+/// Whether a tile this wide has room for badges of `badges_width` next to its title.
+/// Without them, its body still shows the tasks and the links themselves.
+fn has_room_for_badges(badges_width: f32, tile_width: Pixels, rem: Pixels) -> bool {
+    let content = ui_rems(HEADER_CONTROLS_WIDTH + BADGED_TITLE_WIDTH + badges_width);
     tile_width >= px(TITLE_BAR_START_PADDING) + content.to_pixels(rem)
 }
 
@@ -129,7 +137,7 @@ fn unshaded_tile_height(stored_height: f32, scale: f32) -> Pixels {
 }
 
 /// Target window size for a tile with stored (unshaded) `geometry`.
-fn tile_window_size(geometry: NoteGeometry, shaded: bool, scale: f32) -> Size<Pixels> {
+pub(super) fn tile_window_size(geometry: NoteGeometry, shaded: bool, scale: f32) -> Size<Pixels> {
     let width = px(geometry.width).max(tile_unshaded_min_size(scale).width);
     let height = if shaded {
         shaded_tile_height(scale)
@@ -431,12 +439,12 @@ pub struct TileView {
     translucent: bool,
     /// The OS window title (taskbar, Alt-Tab), kept equal to the note title.
     window_title: String,
-    /// The note text `prepared` renders; shared with task-toggle handlers.
-    source: Arc<str>,
-    prepared: PreparedMarkdown,
+    text: NoteText,
     task_progress: TaskProgress,
     /// The inline editor while editing in place.
     editor: Option<Entity<NoteEditorPane>>,
+    /// The list of notes to link this one to, while it is open.
+    palette: Option<PaletteOverlay>,
     pub(super) link_strip: Entity<LinkStrip>,
     /// Bounds not yet written; flushed by the timer, on close and on quit.
     pending_geometry: Option<NoteGeometry>,
@@ -493,7 +501,7 @@ impl TileView {
             true
         });
 
-        let prepared = PreparedMarkdown::new("", app.read(cx).store().data_dir());
+        let text = NoteText::new(app.read(cx));
         let focus_handle = cx.focus_handle();
         if activate {
             // The root is not in the element tree until the first frame.
@@ -510,17 +518,17 @@ impl TileView {
             pending_unshade_height: None,
             translucent,
             window_title: String::new(),
-            source: Arc::from(""),
-            prepared,
+            text,
             task_progress: TaskProgress::default(),
             editor: None,
+            palette: None,
             link_strip: cx.new(|cx| LinkStrip::new(note_id, window, cx)),
             pending_geometry: None,
             save_geometry: None,
             focus_handle,
             _subscriptions: subscriptions,
         };
-        this.refresh_source(cx);
+        this.refresh_text(cx);
         this.sync_window(window, cx);
         this.restyle_root(window, cx);
         // In case the opacity setting changed while the window was opening.
@@ -560,6 +568,10 @@ impl TileView {
                 if self.editor.is_some() {
                     self.stop_editing(window, cx);
                 }
+                self.close_palette(window, cx);
+            } else {
+                self.link_strip
+                    .update(cx, |strip, cx| strip.show_over_title(false, cx));
             }
             let min_width = tile_unshaded_min_size(scale).width;
             let width = window.viewport_size().width.max(min_width);
@@ -792,16 +804,19 @@ impl TileView {
 
     // ----- Content -------------------------------------------------------
 
-    fn refresh_source(&mut self, cx: &App) {
+    fn refresh_text(&mut self, cx: &App) {
         let state = self.app.read(cx);
         let Some(note) = state.note(self.note_id) else {
             return;
         };
-        if *note.body != *self.source {
-            self.source = Arc::from(note.body.as_str());
-            self.prepared = PreparedMarkdown::new(&self.source, state.store().data_dir());
-            self.task_progress = floret_core::markdown::task_progress(&self.source);
+        if self.text.set(Some(note.id), &note.body, state) {
+            self.task_progress = floret_core::markdown::task_progress(&note.body);
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_editing(&self) -> bool {
+        self.editor.is_some()
     }
 
     fn is_shaded(&self, cx: &App) -> bool {
@@ -834,15 +849,15 @@ impl TileView {
         self.set_shaded(next, window, cx);
     }
 
+    /// Makes sure that the tile has a body to show something in, and tells whether it has.
+    fn unroll(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.set_shaded(false, window, cx);
+        !self.is_shaded(cx)
+    }
+
     fn start_editing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editor.is_some() {
+        if self.editor.is_some() || !self.unroll(window, cx) {
             return;
-        }
-        if self.is_shaded(cx) {
-            self.set_shaded(false, window, cx);
-            if self.is_shaded(cx) {
-                return;
-            }
         }
         let note_id = self.note_id;
         let editor = cx.new(|cx| {
@@ -898,6 +913,39 @@ impl TileView {
         }
     }
 
+    /// Lets the user choose a note to link this one to.
+    fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.is_some() || !self.unroll(window, cx) {
+            return;
+        }
+        // So that what they are writing right now is saved with the link.
+        self.flush_editor(cx);
+        let content = PaletteContent::LinksOf(self.note_id);
+        let palette = PaletteOverlay::open(content, window, cx, Self::on_palette_event);
+        self.palette = Some(palette);
+        cx.notify();
+    }
+
+    fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(palette) = self.palette.take() {
+            palette.return_focus(&self.focus_handle, window, cx);
+            cx.notify();
+        }
+    }
+
+    fn on_palette_event(
+        &mut self,
+        event: &CommandPaletteEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_palette(window, cx);
+        if let CommandPaletteEvent::SelectNote(target) = *event {
+            let has_strip = self.app.read(cx).config().tile_links;
+            toggle_link(self.note_id, target, !has_strip, cx);
+        }
+    }
+
     fn open_in_main(&mut self, cx: &mut Context<Self>) {
         self.flush_editor(cx);
         let note_id = self.note_id;
@@ -949,13 +997,18 @@ impl TileView {
     }
 
     /// Escape reaches the tile only after the editor's text field and find
-    /// bar passed it on; while not editing it belongs to whoever is next.
+    /// bar passed it on; while not editing it belongs to whoever is next, and as
+    /// long as there is a palette to that.
     fn on_stop_editing(&mut self, _: &StopEditing, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editor.is_some() {
+        if self.editor.is_some() && self.palette.is_none() {
             self.stop_editing(window, cx);
         } else {
             cx.propagate();
         }
+    }
+
+    fn on_link_to_note(&mut self, _: &LinkToNote, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_palette(window, cx);
     }
 
     fn on_close(&mut self, _: &CloseWindow, window: &mut Window, cx: &mut Context<Self>) {
@@ -993,7 +1046,7 @@ impl TileView {
     fn on_copy(&mut self, _: &CopyMarkdown, _: &mut Window, cx: &mut Context<Self>) {
         let text = match &self.editor {
             Some(editor) => editor.read(cx).text(cx),
-            None => SharedString::from(self.source.to_string()),
+            None => SharedString::from(self.text.source().to_string()),
         };
         note_actions::copy_text(&text, cx);
     }
@@ -1053,10 +1106,57 @@ impl TileView {
         let layer = TileLayer::of(note);
         let shaded = note.shaded;
         let editing = self.editor.is_some();
+        let has_links = self.app.read(cx).config().tile_links;
+
+        let (width, rem) = (window.viewport_size().width, window.rem_size());
+        let mut badges_width = 0.;
+        let mut has_room = |badge_width: f32| {
+            let fits = has_room_for_badges(badges_width + badge_width, width, rem);
+            if fits {
+                badges_width += badge_width;
+            }
+            fits
+        };
         let progress = self.task_progress;
-        let show_progress = progress.has_tasks()
-            && has_room_for_task_badge(window.viewport_size().width, window.rem_size());
-        let title = note.display_title(tr(cx, TextKey::Untitled));
+        let show_progress = progress.has_tasks() && has_room(TASK_BADGE_WIDTH);
+        let show_links = shaded && has_links && has_room(LINK_BADGE_WIDTH);
+        let (link_badge, links) = if show_links {
+            self.link_strip.update(cx, |strip, cx| {
+                (strip.render_badge(cx), strip.render_over_title(cx))
+            })
+        } else {
+            (None, None)
+        };
+
+        let title = h_flex()
+            .id("tile-title")
+            .debug_selector(|| "tile-title".into())
+            .flex_1()
+            .min_w_0()
+            .gap_1()
+            .text_sm()
+            .font_semibold()
+            .text_color(palette.accent)
+            .when(has_links, |this| shows_links(this, note_id, cx))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    if event.click_count == 2 {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        this.toggle_shaded(window, cx);
+                    }
+                }),
+            )
+            .when_some(link_arrow(note, cx), |this, arrow| {
+                this.child(Icon::new(arrow).small())
+            })
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .child(note.display_title(tr(cx, TextKey::Untitled))),
+            );
 
         let palette_side = if shaded {
             PaletteSide::OverTitle
@@ -1082,29 +1182,16 @@ impl TileView {
                 title_bar_row()
                     .pr_1p5()
                     .gap_1p5()
-                    .child(
-                        div()
-                            .id("tile-title")
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .font_semibold()
-                            .text_color(palette.accent)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                                    if event.click_count == 2 {
-                                        window.prevent_default();
-                                        cx.stop_propagation();
-                                        this.toggle_shaded(window, cx);
-                                    }
-                                }),
-                            )
-                            .child(title),
-                    )
+                    .map(|this| match links {
+                        // Occluded, or else the system takes the clicks for the title bar.
+                        Some(links) => this.child(links.occlude().text_xs()),
+                        None => this.child(title),
+                    })
                     .when(show_progress, |this| {
                         this.child(task_progress_badge(progress, palette, true, cx))
+                    })
+                    .when_some(link_badge, |this, badge| {
+                        this.child(div().occlude().text_color(palette.accent).child(badge))
                     })
                     .child(
                         title_bar_controls()
@@ -1237,7 +1324,7 @@ impl TileView {
             let note_id = self.note_id;
             // The text the clicked checkbox belongs to; see
             // `AppState::toggle_task_checkbox`.
-            let shown = Arc::clone(&self.source);
+            let shown = Arc::clone(self.text.source());
             let on_toggle: TaskToggleHandler = Arc::new(move |task_index, _, cx| {
                 let state = FloretAppGlobal::state(cx);
                 let shown = shown.to_string();
@@ -1245,14 +1332,8 @@ impl TileView {
                     state.toggle_task_checkbox(note_id, task_index, shown, cx);
                 });
             });
-            self.prepared
-                .view(
-                    "tile-preview",
-                    config.render_raw_html,
-                    Some(on_toggle),
-                    window,
-                    cx,
-                )
+            self.text
+                .view("tile-preview", LinkPlace::Tile, Some(on_toggle), window, cx)
                 .scrollable(true)
                 .size_full()
                 .px_3()
@@ -1275,7 +1356,7 @@ impl TileView {
 
 impl Render for TileView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.refresh_source(cx);
+        self.refresh_text(cx);
         let Some(note) = self.app.read(cx).note(self.note_id).cloned() else {
             // Deleted: `AppState` is closing this window.
             return div().into_any_element();
@@ -1287,10 +1368,10 @@ impl Render for TileView {
             1.0
         };
         let editing = self.editor.is_some();
-        let has_link_strip = !note.shaded && self.app.read(cx).config().tile_links;
+        let has_links = self.app.read(cx).config().tile_links;
         let mut key_context = KeyContext::default();
         key_context.add(TILE_CONTEXT);
-        if !editing {
+        if !editing && self.palette.is_none() {
             key_context.add(TILE_VIEW_CONTEXT);
         }
 
@@ -1312,6 +1393,7 @@ impl Render for TileView {
             .on_action(cx.listener(Self::on_more_opaque))
             .on_action(cx.listener(Self::on_less_opaque))
             .on_action(cx.listener(Self::on_toggle_markdown))
+            .on_action(cx.listener(Self::on_link_to_note))
             .size_full()
             .bg(palette.surface_bg.opacity(opacity))
             .text_color(palette.foreground)
@@ -1339,8 +1421,14 @@ impl Render for TileView {
                         .child(self.render_body(&note, window, cx)),
                 )
             })
-            .when(has_link_strip, |this| this.child(self.link_strip.clone()))
+            .when(has_links && !note.shaded, |this| {
+                this.child(self.link_strip.clone())
+            })
+            .when(has_links, |this| {
+                this.child(hover_listeners(self.note_id, window, cx))
+            })
             .children(link_frame(&note, &palette, cx))
+            .children(self.palette.as_ref().map(PaletteOverlay::element))
             .into_any_element()
     }
 }
@@ -1456,12 +1544,16 @@ mod tests {
     }
 
     #[test]
-    fn the_task_badge_needs_room_beside_the_title() {
+    fn badges_need_room_beside_the_title() {
         let min = tile_min_width(1.0);
-        assert!(!has_room_for_task_badge(min, px(16.)));
-        assert!(has_room_for_task_badge(px(320.), px(16.)));
+        let has_room = |width, rem| has_room_for_badges(TASK_BADGE_WIDTH, width, px(rem));
+        assert!(!has_room(min, 16.));
+        assert!(has_room(px(320.), 16.));
         // Bigger text needs a wider tile.
-        assert!(!has_room_for_task_badge(px(320.), px(24.)));
+        assert!(!has_room(px(320.), 24.));
+        // As wide as tiles are at first, one has room for both badges.
+        let both = TASK_BADGE_WIDTH + LINK_BADGE_WIDTH;
+        assert!(has_room_for_badges(both, px(320.), px(16.)));
     }
 
     #[test]
