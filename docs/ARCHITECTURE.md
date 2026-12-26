@@ -106,7 +106,7 @@ compiled only once.
 
 | Module | Responsibility |
 | --- | --- |
-| `model` | `NoteId` (UUIDv7, so ids sort by creation time), `Note`, `NoteColor` (six paper colors), `NoteKind` (`Sticky` / `Tile`), `ViewMode` (`Edit` / `Split` / `Preview`), `NoteGeometry` (sanitized so NaN or negative sizes never reach disk), `CategoryName`, `search_notes` and `display_order`. |
+| `model` | `NoteId` (UUIDv7, so ids sort by creation time), `Note`, `NoteColor` (one of twelve ready-made paper colors, stored by name, or any other, stored as `#rrggbb`), `NoteKind` (`Sticky` / `Tile`), `ViewMode` (`Edit` / `Split` / `Preview`), `NoteGeometry` (sanitized so NaN or negative sizes never reach disk), `CategoryName`, `search_notes` and `display_order`. |
 | `storage` | `AppDirs` (platform folders, or everything under one root), the `NoteStore` trait, `InMemoryNoteStore` for tests, `FsNoteStore` (production), `write_atomic`, `remove_file` with `DeleteMode::{Trash, Permanent}`, and `migrate_data_dir`. |
 | `config` | `AppConfig` persisted as JSON. Every field is `#[serde(default)]`, so older files keep loading. `schema_version` tracks the format. Values are clamped (`sanitized`) on load, and fields are read one by one, so an invalid value resets only itself (the GUI backs the file up first). A file that is not a JSON object, or a non-string `data_dir_override`, is an error, never a silent reset. |
 | `search` | `SearchQuery` (the search syntax shared by the sidebar, the CLI and the MCP server), `extract_tags` and `collect_tags` for inline `#tag` and front matter `tags:`, and `toggle_tag_in_query`. |
@@ -539,7 +539,9 @@ matrix.
 | `markdown_plugins` | `floret_markdown_extensions` (front matter, optional raw HTML and a GitHub Alerts `block_surface` for each of the five kinds), `PreparedMarkdown` (maps preview checkbox clicks back to task indices), and the local image resolver. |
 | `actions` | GPUI actions and `SHORTCUTS`, the single table of in-app key bindings: `register_keybindings`, the Settings cheat sheet and the toolbar tooltips all read it. Keys use the `secondary-` modifier (⌘ on macOS, Ctrl elsewhere) and are scoped by key context: `FloretMain`, `FloretTile` (plus `FloretTileView` while not editing inline), `FloretQuickNote`, `FloretEditor`, or none for app-wide commands. Tests check every binding on Windows, macOS and Linux against each other and against gpui-component's text-input keys. |
 | `keycaps` | Pure, per-OS display of bindings: `⇧⌘T` on macOS, `Ctrl+Shift+T` elsewhere, used by tooltips (`Bold (Ctrl+B)`) and key caps. |
-| `theme` | `NotePalette` per `NoteColor` × light/dark (the "floral stationery" palette) and theme-mode sync with the OS appearance. |
+| `theme` | Applies the color theme, its light or dark side (which may follow the OS), the UI scale and the fonts. |
+| `theme::color_theme` | The windows in each `ColorTheme`: `gpui-component`'s own theme files for *Floret*, `assets/themes/kohaku-gems.json` for *Kohaku Gems*, and the embedded fonts. Tests check that the text of our theme file can be read and that it has no names `gpui-component` would skip. |
+| `theme::paper` | `NotePalette` per `NoteColor`, `ColorTheme` and light/dark. A module per theme has the ready-made papers; the paper of any other color is computed from it. Both follow the paper tint of the settings, and tests hold them to minimum contrasts. |
 | `text` | App-only UI strings (`AppText`), with the same compile-time completeness rule as `floret_core::i18n`. |
 | `assets` | `FloretAssets`: `gpui-kit`'s component icons plus an explicit list of extra Lucide icons embedded via `icon_assets!`. |
 | `test_app` | Tests only: the app on a temp data folder in GPUI's headless test platform. |
@@ -555,6 +557,8 @@ matrix.
 | `TileView` | `views/tile.rs` | `Tile(NoteId)` | Desktop tile: color, layer toggles, opacity, task progress badge, roll-up to the header bar, inline editing on double-click, and geometry saved shortly after each move or resize. Titles and categories are changed in the main window. |
 | `QuickNoteView` | `views/notepad.rs` | `QuickNote` (several allowed) | Capture window with the note's color and category in its header. It drops its note on close if nothing was written. |
 | `color_orb` | `views/color_orb.rs` | — | The one-dot color picker in the headers of tiles and quick notes. Its palette opens on hover, on a click or from the keyboard. It never covers the dot, and the buttons beside it only if clicked open in a rolled-up tile that is too narrow for the palette to fit over the title. |
+| `Swatches`, `ColorTarget` | `views/color_palette.rs` | — | The dots of a palette (ready-made colors, the user's own, and a + for another one), wherever there is one, and what a palette colors: a note, or the notes to come. |
+| `ColorEditor` | `views/color_editor.rs` | `ColorEditor` | A small window beside the one it was opened from, with sliders for a color of the user's own. The note takes the color whenever a slider is let go; *Cancel* undoes that, and closing the window keeps the color in `AppConfig::own_colors`. |
 | `SettingsView` | `views/settings.rs` | `Settings` | Pages: General, Appearance, Editor, Desktop Tiles, Shortcuts, Integrations, Storage. |
 | `updates_group`, `status_bar_hint` | `views/updates.rs` | — | The group *Updates* of the General page, where everything about updates is done, and the hint in the main window's status bar that leads there. |
 | `integrations_page` | `views/integrations.rs` | — | The settings page Integrations: the command line, one row per AI tool, and the configuration to copy for others. |

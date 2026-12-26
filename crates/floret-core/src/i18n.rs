@@ -312,6 +312,13 @@ text_catalog! {
     ColorPink => "Pink", "粉紅色", "粉色";
     ColorPurple => "Purple", "紫色", "紫色";
     ColorGray => "Gray", "灰色", "灰色";
+    ColorOrange => "Orange", "橙色", "橙色";
+    ColorTeal => "Teal", "藍綠色", "蓝绿色";
+    ColorIndigo => "Indigo", "靛藍色", "靛蓝色";
+    ColorRed => "Red", "紅色", "红色";
+    ColorBrown => "Brown", "棕色", "棕色";
+    ColorWhite => "White", "白色", "白色";
+    ColorCustom => "Custom", "自訂顏色", "自定义颜色";
 
     // --- Common actions ---
     Ok => "OK", "確定", "确定";
@@ -348,6 +355,13 @@ impl From<NoteColor> for TextKey {
             NoteColor::Pink => Self::ColorPink,
             NoteColor::Purple => Self::ColorPurple,
             NoteColor::Gray => Self::ColorGray,
+            NoteColor::Orange => Self::ColorOrange,
+            NoteColor::Teal => Self::ColorTeal,
+            NoteColor::Indigo => Self::ColorIndigo,
+            NoteColor::Red => Self::ColorRed,
+            NoteColor::Brown => Self::ColorBrown,
+            NoteColor::White => Self::ColorWhite,
+            NoteColor::Custom(_) => Self::ColorCustom,
         }
     }
 }
@@ -677,7 +691,7 @@ mod tests {
     fn enum_labels_map_to_keys() {
         assert_eq!(TextKey::from(ViewMode::Split), TextKey::ModeSplit);
         assert_eq!(Locale::English.tr(ViewMode::Preview.into()), "Preview");
-        for color in NoteColor::ALL {
+        for color in NoteColor::PRESETS {
             assert!(!Locale::TraditionalChinese.tr(color.into()).is_empty());
         }
         assert_eq!(Locale::SimplifiedChinese.tr(NoteColor::Gray.into()), "灰色");

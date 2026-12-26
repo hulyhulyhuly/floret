@@ -205,6 +205,7 @@ fn start(start_as: GuiStart, inbox: platform_runtime::Inbox, cx: &mut App) -> an
     }
 
     gpui_kit::component::set_locale(locale.tag());
+    theme::add_fonts(cx);
     theme::sync_theme(&config, Some(cx.window_appearance()), cx);
     if config.launch_at_login
         && let Err(error) = platform_runtime::repair_autostart()

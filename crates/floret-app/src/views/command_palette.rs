@@ -10,7 +10,7 @@
 
 use std::cmp::Ordering;
 
-use floret_core::config::{ThemePreference, ZoomStep};
+use floret_core::config::{ColorTheme, ThemePreference, ZoomStep};
 use floret_core::fuzzy::fuzzy_score;
 use floret_core::i18n::{Locale, TextKey};
 use floret_core::model::{NoteColor, NoteId, ViewMode};
@@ -53,6 +53,7 @@ pub enum PaletteCommand {
     CheckForUpdates,
     OpenAbout,
     Zoom(ZoomStep),
+    SetColorTheme(ColorTheme),
     SetTheme(ThemePreference),
 }
 
@@ -445,24 +446,36 @@ fn build_commands(state: &AppState) -> Vec<CommandEntry> {
         Some(ShortcutId::ZoomReset),
         false,
     ));
+    for color_theme in ColorTheme::ALL {
+        commands.push(app_cmd(
+            PaletteCommand::SetColorTheme(color_theme),
+            Lucide::Palette,
+            match color_theme {
+                ColorTheme::Floret => AppText::PaletteThemeFloret,
+                ColorTheme::KohakuGems => AppText::PaletteThemeKohakuGems,
+            },
+            None,
+            color_theme == state.config().color_theme,
+        ));
+    }
     commands.push(app_cmd(
         PaletteCommand::SetTheme(ThemePreference::System),
         Lucide::Monitor,
-        AppText::PaletteThemeSystem,
+        AppText::PaletteColorModeSystem,
         None,
         theme == ThemePreference::System,
     ));
     commands.push(app_cmd(
         PaletteCommand::SetTheme(ThemePreference::Light),
         Lucide::Sun,
-        AppText::PaletteThemeLight,
+        AppText::PaletteColorModeLight,
         None,
         theme == ThemePreference::Light,
     ));
     commands.push(app_cmd(
         PaletteCommand::SetTheme(ThemePreference::Dark),
         Lucide::Moon,
-        AppText::PaletteThemeDark,
+        AppText::PaletteColorModeDark,
         None,
         theme == ThemePreference::Dark,
     ));
@@ -706,8 +719,9 @@ impl CommandPalette {
                     .rounded(theme.radius)
                     .cursor_pointer()
                     .border_l_2()
+                    // Not `primary`, which is there to be written on.
                     .border_color(if is_selected {
-                        theme.primary
+                        theme.link
                     } else {
                         transparent_black()
                     })
@@ -746,7 +760,7 @@ impl CommandPalette {
                             ),
                     )
                     .when(cmd.active, |this| {
-                        this.child(Icon::new(Lucide::Check).xsmall().text_color(theme.primary))
+                        this.child(Icon::new(Lucide::Check).xsmall().text_color(theme.link))
                     })
                     .when_some(cmd.shortcut, |this, shortcut| {
                         this.child(keystroke_caps(shortcut.shortcut().keys[0], cx))
@@ -981,8 +995,8 @@ mod tests {
         let commands = [
             sample_cmd(
                 PaletteCommand::SetTheme(ThemePreference::Dark),
-                "主題：深色",
-                "Theme: Dark",
+                "深淺模式：深色",
+                "Color Mode: Dark",
             ),
             sample_cmd(PaletteCommand::OpenSettings, "設定", "Settings"),
         ];

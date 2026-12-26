@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 
 use crate::error::{CoreError, Result};
 use crate::i18n::{Locale, TextKey};
-use crate::model::{NoteColor, ViewMode};
+use crate::model::{NoteColor, Rgb, ViewMode};
 use crate::storage::{AppDirs, json_keeping_unknown_fields, strip_bom, write_atomic};
 
 /// Bump when a change needs an explicit migration step on load.
@@ -31,6 +31,12 @@ pub const UI_SCALE_RANGE: RangeInclusive<f32> = 0.75..=2.0;
 pub const UI_SCALE_STEP: f32 = 0.10;
 /// The UI scale that reproduces the original, unscaled layout.
 pub const DEFAULT_UI_SCALE: f32 = 1.0;
+/// How strongly the paper of notes shows their color: from half of what the
+/// theme has in mind, which is almost white (or black) paper, to twice as much.
+pub const PAPER_TINT_RANGE: RangeInclusive<f32> = 0.5..=2.0;
+/// How many colors of their own users can keep. Two rows of six in the palette
+/// hold them and the button that makes another one.
+pub const MAX_OWN_COLORS: usize = 11;
 
 /// `opacity` moved by `steps` [`TILE_OPACITY_STEP`]s (negative to lower it),
 /// rounded to a whole percent so repeated steps do not accumulate float
@@ -44,6 +50,30 @@ pub fn step_tile_opacity(opacity: f32, steps: i32) -> f32 {
     };
     let next = current + steps as f32 * TILE_OPACITY_STEP;
     ((next * 100.).round() / 100.).clamp(*TILE_OPACITY_RANGE.start(), *TILE_OPACITY_RANGE.end())
+}
+
+/// The colors, corners and fonts of all windows, and the papers of notes. Every
+/// theme has a light and a dark side; [`ThemePreference`] says which one shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorTheme {
+    /// Neutral gray around floral stationery.
+    #[default]
+    Floret,
+    /// Warm stone, and seven gems that each stand for something.
+    KohakuGems,
+}
+
+impl ColorTheme {
+    pub const ALL: [Self; 2] = [Self::Floret, Self::KohakuGems];
+
+    /// What it is called, in every language.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Floret => "Floret",
+            Self::KohakuGems => "Kohaku Gems",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -118,8 +148,14 @@ pub struct AppConfig {
     /// `None` follows the OS locale.
     pub locale: Option<Locale>,
     pub theme: ThemePreference,
+    pub color_theme: ColorTheme,
     pub launch_at_login: bool,
     pub default_note_color: NoteColor,
+    /// Colors the user made, the latest first; at most [`MAX_OWN_COLORS`].
+    /// Notes hold their own copy, so forgetting one here changes none.
+    pub own_colors: Vec<Rgb>,
+    /// See [`PAPER_TINT_RANGE`].
+    pub paper_tint: f32,
     pub hotkeys: HotkeyConfig,
     /// Closing the main window hides it to the tray instead of quitting.
     pub close_to_tray: bool,
@@ -162,8 +198,11 @@ impl Default for AppConfig {
             schema_version: CONFIG_SCHEMA_VERSION,
             locale: None,
             theme: ThemePreference::default(),
+            color_theme: ColorTheme::default(),
             launch_at_login: false,
             default_note_color: NoteColor::default(),
+            own_colors: Vec::new(),
+            paper_tint: 1.0,
             hotkeys: HotkeyConfig::default(),
             close_to_tray: true,
             check_for_updates: true,
@@ -272,7 +311,8 @@ impl AppConfig {
 
     /// A copy with every value forced into its supported range:
     /// - numeric settings are clamped to their `*_RANGE` constants;
-    /// - a non-finite tile opacity falls back to the default;
+    /// - a non-finite tile opacity or paper tint falls back to the default;
+    /// - own colors are listed once each, and only [`MAX_OWN_COLORS`] of them;
     /// - the UI scale is cleaned up by [`sanitize_ui_scale`];
     /// - blank hotkeys and font families become `None` (disabled / system
     ///   default), and the others are trimmed;
@@ -281,11 +321,12 @@ impl AppConfig {
     ///   directory the app happened to be launched from.
     pub fn sanitized(&self) -> Self {
         let defaults = Self::default();
-        let tile_opacity = if self.tile_opacity.is_finite() {
-            self.tile_opacity
-                .clamp(*TILE_OPACITY_RANGE.start(), *TILE_OPACITY_RANGE.end())
-        } else {
-            defaults.tile_opacity
+        let fit = |value: f32, range: RangeInclusive<f32>, default: f32| {
+            if value.is_finite() {
+                value.clamp(*range.start(), *range.end())
+            } else {
+                default
+            }
         };
         let data_dir_override = self
             .data_dir_override
@@ -297,12 +338,24 @@ impl AppConfig {
             font_size: clamp_to(self.font_size, &FONT_SIZE_RANGE),
             tab_indent_size: clamp_to(self.tab_indent_size, &TAB_INDENT_SIZE_RANGE),
             auto_save_delay_ms: clamp_to(self.auto_save_delay_ms, &AUTO_SAVE_DELAY_MS_RANGE),
-            tile_opacity,
+            tile_opacity: fit(self.tile_opacity, TILE_OPACITY_RANGE, defaults.tile_opacity),
+            own_colors: distinct_own_colors(&self.own_colors),
+            paper_tint: fit(self.paper_tint, PAPER_TINT_RANGE, defaults.paper_tint),
             data_dir_override,
             ui_scale: sanitize_ui_scale(self.ui_scale),
             ui_font_family: sanitize_font_family(self.ui_font_family.as_deref()),
             editor_font_family: sanitize_font_family(self.editor_font_family.as_deref()),
             ..self.clone()
+        }
+    }
+
+    /// Puts a color that the user made first among [`Self::own_colors`]. One
+    /// that is there already keeps its place, so that the palette stays as the
+    /// user knows it.
+    pub fn keep_own_color(&mut self, color: Rgb) {
+        if !self.own_colors.contains(&color) {
+            self.own_colors.insert(0, color);
+            self.own_colors.truncate(MAX_OWN_COLORS);
         }
     }
 
@@ -313,6 +366,16 @@ impl AppConfig {
             .data_dir_override
             .unwrap_or_else(|| dirs.data_dir.clone())
     }
+}
+
+fn distinct_own_colors(colors: &[Rgb]) -> Vec<Rgb> {
+    let mut distinct = Vec::new();
+    for color in colors {
+        if distinct.len() < MAX_OWN_COLORS && !distinct.contains(color) {
+            distinct.push(*color);
+        }
+    }
+    distinct
 }
 
 fn clamp_to<T: Ord + Copy>(value: T, range: &RangeInclusive<T>) -> T {
@@ -491,7 +554,56 @@ mod tests {
         assert!((config.ui_scale - 1.0).abs() < f32::EPSILON);
         assert_eq!(config.ui_font_family, None);
         assert_eq!(config.editor_font_family, None);
+        assert_eq!(config.own_colors, []);
+        assert!((config.paper_tint - 1.0).abs() < f32::EPSILON);
         assert_eq!(config.sanitized(), config, "defaults are already sane");
+    }
+
+    #[test]
+    fn own_colors_are_kept_once_and_the_latest_first() {
+        let color = Rgb::from_u32;
+        let mut config = AppConfig::default();
+        config.keep_own_color(color(1));
+        config.keep_own_color(color(2));
+        assert_eq!(config.own_colors, [color(2), color(1)]);
+        // Using one again moves nothing under the pointer.
+        config.keep_own_color(color(1));
+        assert_eq!(config.own_colors, [color(2), color(1)]);
+
+        for value in 3..=20 {
+            config.keep_own_color(color(value));
+        }
+        assert_eq!(config.own_colors.len(), MAX_OWN_COLORS);
+        assert_eq!(config.own_colors[0], color(20));
+        assert_eq!(config.sanitized(), config);
+
+        // By hand, anything can get into the file.
+        config.own_colors = [5, 5, 6].map(color).to_vec();
+        config.own_colors.extend((100..200).map(color));
+        let colors = config.sanitized().own_colors;
+        assert_eq!(colors[..3], [5, 6, 100].map(color));
+        assert_eq!(colors.len(), MAX_OWN_COLORS);
+    }
+
+    #[test]
+    fn colors_are_written_as_people_write_them() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.json");
+        let config = AppConfig {
+            default_note_color: "#7c3aed".parse().expect("a color"),
+            own_colors: vec![Rgb::from_u32(0x7C_3A_ED), Rgb::from_u32(0x00_B8_D9)],
+            paper_tint: 1.5,
+            ..AppConfig::default()
+        };
+        config.save(&path).expect("save");
+        let json: Value =
+            serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("JSON");
+        assert_eq!(json["default_note_color"], "#7c3aed");
+        assert_eq!(
+            json["own_colors"],
+            serde_json::json!(["#7c3aed", "#00b8d9"])
+        );
+        assert_eq!(AppConfig::load(&path).expect("load"), config);
     }
 
     #[test]
@@ -501,6 +613,7 @@ mod tests {
         let config = AppConfig {
             locale: Some(Locale::TraditionalChinese),
             theme: ThemePreference::Dark,
+            color_theme: ColorTheme::KohakuGems,
             close_to_tray: false,
             default_view_mode: ViewMode::Preview,
             font_size: 18,
@@ -567,6 +680,7 @@ mod tests {
     fn partial_file_fills_defaults() {
         let config: AppConfig = serde_json::from_str(r#"{"theme":"light"}"#).expect("parse");
         assert_eq!(config.theme, ThemePreference::Light);
+        assert_eq!(config.color_theme, ColorTheme::Floret);
         assert_eq!(config.hotkeys, HotkeyConfig::default());
         assert!(config.close_to_tray);
         assert_eq!(config.font_size, 14);
@@ -622,8 +736,11 @@ mod tests {
             schema_version: CONFIG_SCHEMA_VERSION + 1,
             locale: Some(Locale::TraditionalChinese),
             theme: ThemePreference::Dark,
+            color_theme: ColorTheme::KohakuGems,
             launch_at_login: true,
             default_note_color: NoteColor::Blue,
+            own_colors: vec![Rgb::from_u32(0x7C_3A_ED)],
+            paper_tint: 1.5,
             hotkeys: HotkeyConfig {
                 new_note: Some("Alt+N".into()),
                 toggle_notes: None,
@@ -694,7 +811,7 @@ mod tests {
     fn unknown_enum_values_fall_back_to_the_default() {
         let loaded = load_text(
             r#"{"theme": "Dark", "default_view_mode": "kanban", "locale": "fr",
-                "default_note_color": "teal", "font_size": 18}"#,
+                "default_note_color": "plaid", "font_size": 18}"#,
         )
         .expect("load");
         let mut ignored = loaded.ignored;

@@ -5,7 +5,9 @@
 //! [`open_in_slot`]).
 
 pub mod about;
+pub(crate) mod color_editor;
 pub(crate) mod color_orb;
+pub(crate) mod color_palette;
 pub mod command_palette;
 pub mod editor;
 pub(crate) mod font_picker;
@@ -21,10 +23,11 @@ pub mod tile;
 pub(crate) mod updates;
 pub(crate) mod widgets;
 
+use gpui_kit::base::Root;
 use gpui_kit::component::{ActiveTheme as _, TitleBar};
 use gpui_kit::{
-    AnyWindowHandle, App, Bounds, Entity, Pixels, Point, Render, Size, Window, WindowBounds,
-    WindowOptions, point, px, size,
+    AnyWindowHandle, App, Bounds, Context, Entity, Pixels, Point, Render, Size, Window,
+    WindowBounds, WindowOptions, point, px, size,
 };
 
 use crate::state::{FloretAppGlobal, WindowSlot};
@@ -98,6 +101,25 @@ pub(crate) fn focus_window(handle: AnyWindowHandle, cx: &mut App) {
         .ok();
 }
 
+/// Runs `update` on what `window` shows, if that is a `V`.
+pub(crate) fn update_view_in<V: Render + 'static>(
+    window: AnyWindowHandle,
+    cx: &mut App,
+    update: impl FnOnce(&mut V, &mut Window, &mut Context<V>),
+) {
+    window
+        .update(cx, |root, window, cx| {
+            let view = root
+                .downcast::<Root>()
+                .ok()
+                .and_then(|root| root.read(cx).view().clone().downcast::<V>().ok());
+            if let Some(view) = view {
+                view.update(cx, |view, cx| update(view, window, cx));
+            }
+        })
+        .ok();
+}
+
 /// Options for a window with Floret's custom title bar, centered on the
 /// primary display.
 ///
@@ -120,6 +142,45 @@ pub(crate) fn centered_window_options(
         window_min_size: Some(min_size),
         ..title_bar_window_options(scale)
     }
+}
+
+/// [`centered_window_options`] for a window of a fixed size that belongs to
+/// `opener`: it opens beside that one, on the same display.
+pub(crate) fn window_options_beside(
+    opener: &Window,
+    desired: Size<f32>,
+    cx: &App,
+) -> WindowOptions {
+    let mut options = centered_window_options(desired.width, desired.height, desired, cx);
+    if let Some(display) = opener.display(cx) {
+        let bounds = beside(
+            opener.window_bounds().get_bounds(),
+            rescaled_window_size(desired, current_ui_scale(cx), opener, cx),
+            display.visible_bounds(),
+        );
+        options.window_bounds = Some(WindowBounds::Windowed(bounds));
+        options.window_min_size = Some(bounds.size);
+        options.display_id = Some(display.id());
+    }
+    options
+}
+
+/// Where something of `size` stands next to `anchor`: on its right, on its left
+/// if the screen ends there, or over the middle of it if there is no room on
+/// either side. All of it is on the `screen`.
+fn beside(anchor: Bounds<Pixels>, size: Size<Pixels>, screen: Bounds<Pixels>) -> Bounds<Pixels> {
+    let gap = px(8.);
+    let right = anchor.right() + gap;
+    let left = anchor.left() - gap - size.width;
+    let place = if right + size.width <= screen.right() {
+        point(right, anchor.top())
+    } else if left >= screen.left() {
+        point(left, anchor.top())
+    } else {
+        Bounds::centered_at(anchor.center(), size).origin
+    };
+    let last = screen.bottom_right() - point(size.width, size.height);
+    Bounds::new(place.min(&last).max(&screen.origin), size)
 }
 
 /// The size of a window designed as `desired` at 100 % UI scale, at
@@ -222,6 +283,25 @@ mod tests {
         let (window, min) = fit_window(size(440., 380.), size(300., 220.), 1.25, Some(display));
         assert_eq!(window, size(px(550.), px(475.)));
         assert_eq!(min, size(px(375.), px(275.)));
+    }
+
+    #[test]
+    fn a_window_beside_another_stays_on_the_screen() {
+        let bounds =
+            |x, y, width, height| Bounds::new(point(px(x), px(y)), size(px(width), px(height)));
+        // The second one, right of the first and below a menu bar.
+        let screen = bounds(1000., 24., 1000., 776.);
+        let place = |anchor| {
+            let placed = beside(anchor, size(px(300.), px(400.)), screen);
+            assert_eq!(placed.size, size(px(300.), px(400.)));
+            (f32::from(placed.left()), f32::from(placed.top()))
+        };
+        assert_eq!(place(bounds(1100., 100., 200., 200.)), (1308., 100.));
+        assert_eq!(place(bounds(1700., 100., 200., 200.)), (1392., 100.));
+        assert_eq!(place(bounds(1100., 700., 200., 200.)), (1308., 400.), "low");
+        assert_eq!(place(bounds(1100., -50., 200., 200.)), (1308., 24.), "high");
+        let maximized = bounds(1000., 24., 1000., 776.);
+        assert_eq!(place(maximized), (1350., 212.), "over it");
     }
 
     #[test]

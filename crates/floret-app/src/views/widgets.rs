@@ -1,22 +1,18 @@
 //! Small building blocks shared by several windows.
 
-use std::rc::Rc;
-
 use chrono::{DateTime, Local, Utc};
-use floret_core::i18n::TextKey;
 use floret_core::markdown::TaskProgress;
 use floret_core::model::NoteColor;
 use floret_core::storage::IMAGE_EXTENSIONS;
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, TitleBar, WindowExt as _, h_flex};
 use gpui_kit::{
     App, Div, InteractiveElement as _, IntoElement, ParentElement as _, Rems, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, img, px,
+    Styled as _, Window, div, img, px,
 };
 
 use crate::assets::Lucide;
-use crate::text::{AppText, tr, tr_app, tr_app_fmt};
+use crate::text::{AppText, tr_app, tr_app_fmt};
 use crate::theme::{NotePalette, brand_mark_path, note_palette_for, ui_rems};
 use crate::views::TITLE_BAR_HEIGHT_AT_100;
 
@@ -100,46 +96,6 @@ pub(crate) fn title_bar_separator(palette: &NotePalette) -> Div {
         .h(ui_rems(14.))
         .mx_0p5()
         .bg(palette.border)
-}
-
-/// One clickable dot per note color, the `current` one ringed. Usable in a
-/// title bar when placed inside [`title_bar_controls`]. `tooltip` makes one
-/// from a color's index and name, such as [`crate::actions::color_hint`].
-pub(crate) fn color_swatches(
-    current: NoteColor,
-    diameter: Rems,
-    tooltip: impl Fn(usize, &str, &App) -> SharedString,
-    cx: &App,
-    on_pick: impl Fn(NoteColor, &mut Window, &mut App) + 'static,
-) -> Div {
-    let on_pick = Rc::new(on_pick);
-    h_flex().flex_none().gap_0p5().items_center().children(
-        NoteColor::ALL
-            .into_iter()
-            .enumerate()
-            .map(|(index, color)| {
-                let palette = note_palette_for(color, cx);
-                let hint = tooltip(index, tr(cx, TextKey::from(color)), cx);
-                let on_pick = on_pick.clone();
-                div()
-                    .id(("note-color", color as usize))
-                    .debug_selector(|| format!("swatch-{color:?}"))
-                    .flex_none()
-                    .p(ui_rems(2.))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(if color == current {
-                        palette.accent
-                    } else {
-                        gpui_kit::transparent_black()
-                    })
-                    .cursor_pointer()
-                    .hover(|this| this.border_color(palette.border))
-                    .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
-                    .child(color_dot(color, diameter, cx))
-                    .on_click(move |_, window, cx| on_pick(color, window, cx))
-            }),
-    )
 }
 
 /// Shows an app toast in `window` (the main window has its own status-bar

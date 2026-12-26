@@ -80,10 +80,15 @@ and see [Install](#install) for what to do with it.
 - **Desktop tiles**: any note can open in its own small window with a compact
   drag header. It shows the live title, the note's color, layer toggles, *open
   in main window* and *close*.
-- **Floral stationery palette**: six paper colors (Buttercup, Sage leaf,
-  Forget-me-not, Cherry blossom, Lavender and Pebble linen), each with light
-  and dark variants. Tiles and quick notes show the color as a single dot: rest
-  the pointer on it, or click it, to pick another one.
+- **Floral stationery palette**: twelve paper colors, from Buttercup and Sage
+  leaf to Poppy and Lily of the valley, each with light and dark variants. Tiles
+  and quick notes show the color as a single dot: rest the pointer on it, or
+  click it, to pick another one.
+- **Your own colors**: the + in every palette opens a window with sliders for
+  hue, saturation and lightness, and a field for the color code. Text stays
+  readable on any color, in light and in dark windows, and the colors you make
+  stay in the palette. *Settings → Appearance → Paper Tint* makes all papers
+  paler or stronger.
 - **Translucency**: tile opacity is adjustable from 40 % to 100 %.
 - **Window layers**: keep a tile *always on top*, or *pin it to the desktop*
   beneath your other windows (Windows and macOS, see [Platform support](#platform-support)).
@@ -154,7 +159,9 @@ and see [Install](#install) for what to do with it.
   (`zh-CN`). The language follows the OS by default and can be overridden in
   Settings. Every UI string is checked at compile time to exist in all three
   languages.
-- **Light, dark or follow-the-system** theme.
+- **Two themes**, each light, dark or following the system: *Floret*, and
+  *Kohaku Gems* with warm stone colors, gem accents, papers of its own, and the
+  fonts Inter and JetBrains Mono.
 - **Interface scaling (75 %–200 %)** and **custom interface / editor fonts** in
   *Settings → Appearance*, with live `Ctrl/Cmd+=`, `-` and `0` zoom shortcuts
   for high-DPI and 4K displays.
@@ -506,7 +513,7 @@ of them. Matching ignores case. The same syntax works in
 | `"buy milk"` | contain the exact phrase |
 | `-draft`, `-"old plan"`, `-#tag` | do not match the clause after the `-` |
 | `#rust`, `tag:rust`, `tag:"my tag"` | have this tag (whole name) |
-| `color:blue` | have this paper color: `yellow`, `green`, `blue`, `pink`, `purple` or `gray` |
+| `color:blue` | have this paper color: `yellow`, `green`, `blue`, `pink`, `purple`, `gray`, `orange`, `teal`, `indigo`, `red`, `brown`, `white`, or the code of your own, such as `color:#7c3aed` |
 | `is:pinned` | are pinned |
 | `is:tile` | are open as a desktop tile |
 | `has:todo` | have any task item |
@@ -586,7 +593,7 @@ view the full in-app shortcut reference in *Settings → Shortcuts*.
 | `Ctrl/Cmd+P` | Pin or unpin note | Main window |
 | `Ctrl/Cmd+Shift+T` | Open or close note as a desktop tile | Main window |
 | `Ctrl/Cmd+Shift+C` | Copy Markdown | Main window, tile, quick note |
-| `Ctrl/Cmd+Alt+1`–`6` | Change note paper color | Main window, tile, quick note |
+| `Ctrl/Cmd+Alt+1`–`9`, `0` | Change note paper color (the first ten in the palette) | Main window, tile, quick note |
 | `Ctrl/Cmd+O` / `Ctrl/Cmd+E` | Import / export Markdown | Main window |
 | `Ctrl/Cmd+Shift+Backspace` | Move note to the trash | Main window, tile |
 | `Ctrl/Cmd+W` | Close window | Main window, tile, quick note |

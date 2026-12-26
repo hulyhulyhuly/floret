@@ -85,6 +85,7 @@ pub enum WindowSlot {
     Main,
     Settings,
     About,
+    ColorEditor,
     Tile(NoteId),
     QuickNote,
 }
@@ -114,6 +115,7 @@ pub struct WindowRegistry<H = AnyWindowHandle> {
     pub quick_note_windows: Vec<H>,
     pub settings_window: Option<H>,
     pub about_window: Option<H>,
+    pub color_editor_window: Option<H>,
     opening: HashSet<WindowSlot>,
 }
 
@@ -125,6 +127,7 @@ impl<H> Default for WindowRegistry<H> {
             quick_note_windows: Vec::new(),
             settings_window: None,
             about_window: None,
+            color_editor_window: None,
             opening: HashSet::new(),
         }
     }
@@ -138,6 +141,7 @@ impl<H: RegisteredWindow> WindowRegistry<H> {
             WindowSlot::Main => self.main_window,
             WindowSlot::Settings => self.settings_window,
             WindowSlot::About => self.about_window,
+            WindowSlot::ColorEditor => self.color_editor_window,
             WindowSlot::Tile(id) => self.tile_windows.get(&id).copied(),
             WindowSlot::QuickNote => None,
         }
@@ -159,6 +163,7 @@ impl<H: RegisteredWindow> WindowRegistry<H> {
             WindowSlot::Main => self.main_window = Some(handle),
             WindowSlot::Settings => self.settings_window = Some(handle),
             WindowSlot::About => self.about_window = Some(handle),
+            WindowSlot::ColorEditor => self.color_editor_window = Some(handle),
             WindowSlot::Tile(id) => {
                 self.tile_windows.insert(id, handle);
             }
@@ -186,6 +191,9 @@ impl<H: RegisteredWindow> WindowRegistry<H> {
         }
         if take_if(&mut self.about_window, id) {
             return Some(WindowSlot::About);
+        }
+        if take_if(&mut self.color_editor_window, id) {
+            return Some(WindowSlot::ColorEditor);
         }
         if let Some(note_id) = self
             .tile_windows
@@ -219,6 +227,7 @@ impl<H: RegisteredWindow> WindowRegistry<H> {
         self.main_window.is_none()
             && self.settings_window.is_none()
             && self.about_window.is_none()
+            && self.color_editor_window.is_none()
             && self.tile_windows.is_empty()
             && self.quick_note_windows.is_empty()
             && self.opening.is_empty()
@@ -813,6 +822,17 @@ impl AppState {
 
     // ----- Configuration -------------------------------------------------
 
+    /// [`Self::save_config`] for one change to the settings in use.
+    pub fn change_config(
+        &mut self,
+        change: impl FnOnce(&mut AppConfig),
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut config = self.config.clone();
+        change(&mut config);
+        self.save_config(&config, cx)
+    }
+
     /// Persists `config` and applies every side effect of the change: UI
     /// locale, theme, launch at login, global shortcuts and the data folder.
     ///
@@ -883,13 +903,8 @@ impl AppState {
             crate::commands::install_app_menu(locale, cx);
         }
 
-        if old.theme != self.config.theme
-            || old.ui_scale != self.config.ui_scale
-            || old.ui_font_family != self.config.ui_font_family
-            || old.editor_font_family != self.config.editor_font_family
-        {
-            crate::theme::sync_theme(&self.config, Some(cx.window_appearance()), cx);
-        }
+        // Only touches what differs.
+        crate::theme::sync_theme(&self.config, Some(cx.window_appearance()), cx);
 
         if old.hotkeys != self.config.hotkeys {
             for failure in crate::platform_runtime::apply_hotkeys(&self.config.hotkeys, cx) {
@@ -1379,8 +1394,10 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
+    use floret_core::config::ThemePreference;
     use floret_core::storage::NoteStore as _;
-    use gpui_kit::{AppContext as _, TestAppContext};
+    use gpui_kit::component::ActiveTheme as _;
+    use gpui_kit::{AppContext as _, TestAppContext, px};
 
     use super::*;
     use crate::test_app::{TestApp, close};
@@ -1415,6 +1432,24 @@ mod tests {
         );
         registry.finish_open(WindowSlot::Settings, None);
         assert!(registry.is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn what_the_settings_say_about_looks_shows_at_once(cx: &mut TestAppContext) {
+        let app = TestApp::start(&[], cx);
+        let change = |change: fn(&mut AppConfig), cx: &mut TestAppContext| {
+            let state = app.state.clone();
+            assert!(state.update(cx, |state, cx| state.change_config(change, cx)));
+        };
+        change(|config| config.theme = ThemePreference::Dark, cx);
+        assert!(cx.read(|cx| cx.theme().is_dark()));
+        change(|config| config.theme = ThemePreference::Light, cx);
+        assert!(!cx.read(|cx| cx.theme().is_dark()));
+        change(|config| config.ui_scale = 1.5, cx);
+        assert_eq!(cx.read(|cx| cx.theme().font_size), px(24.));
+        change(|config| config.paper_tint = 2., cx);
+        let tint = cx.read(|cx| crate::theme::stationery(cx).tint);
+        assert!((tint - 2.).abs() < f32::EPSILON);
     }
 
     #[gpui_kit::test]

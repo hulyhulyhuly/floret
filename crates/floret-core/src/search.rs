@@ -79,7 +79,7 @@ pub fn collect_tags<'a>(notes: impl IntoIterator<Item = &'a Note>) -> Vec<(Strin
 ///   `-is:pinned`, `-has:open`, `-cat:work`
 /// - Tags: `#rust`, `tag:rust`, `tag:"my tag"` (case-insensitive exact match
 ///   against [`extract_tags`])
-/// - Colors: `color:yellow|green|blue|pink|purple|gray`
+/// - Colors: `color:` and a [`NoteColor`], such as `color:teal` or `color:#7c3aed`
 /// - Flags: `is:pinned`, `is:tile` (matches open desktop tiles, i.e.
 ///   `note.tile_open`)
 /// - Tasks: `has:todo` (any GFM task item), `has:open` (unchecked `- [ ]`),
@@ -1095,16 +1095,12 @@ fn parse_key_value_predicate(key: &str, val_raw: &str) -> Option<Predicate> {
     }
 }
 
+/// The name of a color or its code. Here the code needs its `#`: `color:bed`
+/// is far more likely to be meant as text.
 fn parse_note_color(raw: &str) -> Option<NoteColor> {
-    match raw.to_ascii_lowercase().as_str() {
-        "yellow" => Some(NoteColor::Yellow),
-        "green" => Some(NoteColor::Green),
-        "blue" => Some(NoteColor::Blue),
-        "pink" => Some(NoteColor::Pink),
-        "purple" => Some(NoteColor::Purple),
-        "gray" => Some(NoteColor::Gray),
-        _ => None,
-    }
+    raw.parse()
+        .ok()
+        .filter(|color: &NoteColor| color.name().is_some() || raw.starts_with('#'))
 }
 
 /// Strips unescaped quote delimiters inside a fallback token (e.g.
@@ -1359,15 +1355,10 @@ mod tests {
     }
 
     #[test]
-    fn color_filter_matches_all_variants_and_negation() {
-        for (name, color) in [
-            ("yellow", NoteColor::Yellow),
-            ("green", NoteColor::Green),
-            ("blue", NoteColor::Blue),
-            ("pink", NoteColor::Pink),
-            ("purple", NoteColor::Purple),
-            ("gray", NoteColor::Gray),
-        ] {
+    fn color_filter_matches_every_color_and_negation() {
+        let own = "#7c3aed".parse().expect("a color");
+        for color in NoteColor::PRESETS.into_iter().chain([own]) {
+            let name = color.to_string();
             let mut note = sample_note("body");
             note.color = color;
             assert!(SearchQuery::parse(&format!("color:{name}")).matches(&note));
@@ -1379,6 +1370,10 @@ mod tests {
         yellow.color = NoteColor::Yellow;
         assert!(SearchQuery::parse("-color:gray").matches(&yellow));
         assert!(!SearchQuery::parse("color:gray").matches(&yellow));
+
+        // A word that happens to be made of hex digits is still text.
+        let garden = sample_note("choose a color:bed or border");
+        assert!(SearchQuery::parse("color:bed").matches(&garden));
     }
 
     #[test]
@@ -1445,13 +1440,13 @@ mod tests {
     #[test]
     fn graceful_fallback_for_unknown_colon_tokens() {
         let note = sample_note(
-            "Meeting at 12:30, see std::io and http://example.com/a:b plus foo:bar and color:orange",
+            "Meeting at 12:30, see std::io and http://example.com/a:b plus foo:bar and color:plaid",
         );
         assert!(SearchQuery::parse("12:30").matches(&note));
         assert!(SearchQuery::parse("std::io").matches(&note));
         assert!(SearchQuery::parse("http://example.com/a:b").matches(&note));
         assert!(SearchQuery::parse("foo:bar").matches(&note));
-        assert!(SearchQuery::parse("color:orange").matches(&note));
+        assert!(SearchQuery::parse("color:plaid").matches(&note));
         assert!(!SearchQuery::parse("-12:30").matches(&note));
         assert!(!SearchQuery::parse("99:99").matches(&note));
     }
