@@ -14,6 +14,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use floret_core::config::{AppConfig, ZoomStep, ui_scale_percent};
 use floret_core::i18n::{Locale, TextKey};
+use floret_core::links::{FoundNote, LinkDirection, LinkTarget, LinkedNote};
 use floret_core::model::{CategoryName, Note, NoteColor, NoteGeometry, NoteId, NoteKind, ViewMode};
 use floret_core::storage::{AppDirs, DeleteMode, FsNoteStore, WriterHold};
 use floret_core::{CoreError, Result};
@@ -54,10 +55,21 @@ pub enum AppEvent {
     /// open, which [`crate::commands`] does.
     LibraryReplaced,
     RequestOpenTile(NoteId),
+    /// Let the user choose what to link this note to, in the main window.
+    RequestLinkPicker(NoteId),
     RequestOpenQuickNote,
     RequestOpenSettings,
     RequestOpenAbout,
     RequestOpenMain,
+}
+
+/// What has become of a link that the user wanted to make or to take back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkChange {
+    Made,
+    Removed,
+    /// It is still there: it is in the text of the note, where only an edit removes it.
+    InText,
 }
 
 /// The global holding the app state entity.
@@ -85,6 +97,7 @@ pub enum WindowSlot {
     Main,
     Settings,
     About,
+    ColorEditor,
     Tile(NoteId),
     QuickNote,
 }
@@ -114,6 +127,7 @@ pub struct WindowRegistry<H = AnyWindowHandle> {
     pub quick_note_windows: Vec<H>,
     pub settings_window: Option<H>,
     pub about_window: Option<H>,
+    pub color_editor_window: Option<H>,
     opening: HashSet<WindowSlot>,
 }
 
@@ -125,6 +139,7 @@ impl<H> Default for WindowRegistry<H> {
             quick_note_windows: Vec::new(),
             settings_window: None,
             about_window: None,
+            color_editor_window: None,
             opening: HashSet::new(),
         }
     }
@@ -138,6 +153,7 @@ impl<H: RegisteredWindow> WindowRegistry<H> {
             WindowSlot::Main => self.main_window,
             WindowSlot::Settings => self.settings_window,
             WindowSlot::About => self.about_window,
+            WindowSlot::ColorEditor => self.color_editor_window,
             WindowSlot::Tile(id) => self.tile_windows.get(&id).copied(),
             WindowSlot::QuickNote => None,
         }
@@ -159,6 +175,7 @@ impl<H: RegisteredWindow> WindowRegistry<H> {
             WindowSlot::Main => self.main_window = Some(handle),
             WindowSlot::Settings => self.settings_window = Some(handle),
             WindowSlot::About => self.about_window = Some(handle),
+            WindowSlot::ColorEditor => self.color_editor_window = Some(handle),
             WindowSlot::Tile(id) => {
                 self.tile_windows.insert(id, handle);
             }
@@ -186,6 +203,9 @@ impl<H: RegisteredWindow> WindowRegistry<H> {
         }
         if take_if(&mut self.about_window, id) {
             return Some(WindowSlot::About);
+        }
+        if take_if(&mut self.color_editor_window, id) {
+            return Some(WindowSlot::ColorEditor);
         }
         if let Some(note_id) = self
             .tile_windows
@@ -219,6 +239,7 @@ impl<H: RegisteredWindow> WindowRegistry<H> {
         self.main_window.is_none()
             && self.settings_window.is_none()
             && self.about_window.is_none()
+            && self.color_editor_window.is_none()
             && self.tile_windows.is_empty()
             && self.quick_note_windows.is_empty()
             && self.opening.is_empty()
@@ -387,6 +408,21 @@ impl AppState {
 
     pub fn note(&self, id: NoteId) -> Option<&Note> {
         self.library.note(id)
+    }
+
+    /// Every note that is linked with `id`, as seen from there.
+    pub fn linked_with(&self, id: NoteId) -> &[LinkedNote] {
+        self.library.linked_with(id)
+    }
+
+    /// The note that a link in the text of `source` leads to.
+    pub fn find_linked(&self, target: &LinkTarget, source: NoteId) -> FoundNote {
+        self.library.find_linked(target, source)
+    }
+
+    /// Changes whenever [`Self::find_linked`] may answer something else than before.
+    pub fn links_version(&self) -> u64 {
+        self.library.links_version()
     }
 
     pub fn active_note_id(&self) -> Option<NoteId> {
@@ -624,6 +660,53 @@ impl AppState {
         self.apply(result, cx);
     }
 
+    /// Links `source` to `target`, or takes that link back.
+    ///
+    /// Returns what has become of it, or `None` if nothing has.
+    pub fn toggle_note_link(
+        &mut self,
+        source: NoteId,
+        target: NoteId,
+        cx: &mut Context<Self>,
+    ) -> Option<LinkChange> {
+        let change = self.next_link_change(source, target);
+        let result = match change {
+            LinkChange::Made => self.library.link_notes(source, target),
+            LinkChange::Removed => self.library.unlink_notes(source, target),
+            LinkChange::InText => return Some(change),
+        };
+        if !self.report(result, cx)? {
+            return None;
+        }
+        self.notes_changed(cx);
+        let is_still_there = change == LinkChange::Removed && self.links_to(source, target);
+        Some(if is_still_there {
+            LinkChange::InText
+        } else {
+            change
+        })
+    }
+
+    /// What [`Self::toggle_note_link`] would do.
+    pub fn next_link_change(&self, source: NoteId, target: NoteId) -> LinkChange {
+        let is_stored = self
+            .note(source)
+            .is_some_and(|note| note.is_linked_to(target));
+        if is_stored {
+            LinkChange::Removed
+        } else if self.links_to(source, target) {
+            LinkChange::InText
+        } else {
+            LinkChange::Made
+        }
+    }
+
+    /// Whether `source` links to `target`, in its text or not.
+    pub fn links_to(&self, source: NoteId, target: NoteId) -> bool {
+        let mut linked = self.linked_with(source).iter();
+        linked.any(|linked| linked.id == target && linked.direction != LinkDirection::Incoming)
+    }
+
     /// Stores a tile's window bounds. Geometry is not shown anywhere, so
     /// observers are not woken for it. While the data folder moves it is
     /// skipped without a toast: the next move or close of the tile saves it.
@@ -813,6 +896,17 @@ impl AppState {
 
     // ----- Configuration -------------------------------------------------
 
+    /// [`Self::save_config`] for one change to the settings in use.
+    pub fn change_config(
+        &mut self,
+        change: impl FnOnce(&mut AppConfig),
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut config = self.config.clone();
+        change(&mut config);
+        self.save_config(&config, cx)
+    }
+
     /// Persists `config` and applies every side effect of the change: UI
     /// locale, theme, launch at login, global shortcuts and the data folder.
     ///
@@ -883,13 +977,8 @@ impl AppState {
             crate::commands::install_app_menu(locale, cx);
         }
 
-        if old.theme != self.config.theme
-            || old.ui_scale != self.config.ui_scale
-            || old.ui_font_family != self.config.ui_font_family
-            || old.editor_font_family != self.config.editor_font_family
-        {
-            crate::theme::sync_theme(&self.config, Some(cx.window_appearance()), cx);
-        }
+        // Only touches what differs.
+        crate::theme::sync_theme(&self.config, Some(cx.window_appearance()), cx);
 
         if old.hotkeys != self.config.hotkeys {
             for failure in crate::platform_runtime::apply_hotkeys(&self.config.hotkeys, cx) {
@@ -1275,7 +1364,7 @@ impl AppState {
         key.get(self.locale)
     }
 
-    fn text_fmt(&self, key: AppText, args: &[(&str, &dyn fmt::Display)]) -> String {
+    pub fn text_fmt(&self, key: AppText, args: &[(&str, &dyn fmt::Display)]) -> String {
         format_template(self.text(key), args)
     }
 }
@@ -1379,8 +1468,10 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
+    use floret_core::config::ThemePreference;
     use floret_core::storage::NoteStore as _;
-    use gpui_kit::{AppContext as _, TestAppContext};
+    use gpui_kit::component::ActiveTheme as _;
+    use gpui_kit::{AppContext as _, TestAppContext, px};
 
     use super::*;
     use crate::test_app::{TestApp, close};
@@ -1415,6 +1506,24 @@ mod tests {
         );
         registry.finish_open(WindowSlot::Settings, None);
         assert!(registry.is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn what_the_settings_say_about_looks_shows_at_once(cx: &mut TestAppContext) {
+        let app = TestApp::start(&[], cx);
+        let change = |change: fn(&mut AppConfig), cx: &mut TestAppContext| {
+            let state = app.state.clone();
+            assert!(state.update(cx, |state, cx| state.change_config(change, cx)));
+        };
+        change(|config| config.theme = ThemePreference::Dark, cx);
+        assert!(cx.read(|cx| cx.theme().is_dark()));
+        change(|config| config.theme = ThemePreference::Light, cx);
+        assert!(!cx.read(|cx| cx.theme().is_dark()));
+        change(|config| config.ui_scale = 1.5, cx);
+        assert_eq!(cx.read(|cx| cx.theme().font_size), px(24.));
+        change(|config| config.paper_tint = 2., cx);
+        let tint = cx.read(|cx| crate::theme::stationery(cx).tint);
+        assert!((tint - 2.).abs() < f32::EPSILON);
     }
 
     #[gpui_kit::test]
@@ -1724,12 +1833,16 @@ mod tests {
             desktop_layer: false,
             skip_taskbar: false,
             click_through: false,
+            window_at: false,
+            placement: false,
         };
         let all = WindowCapabilities {
             always_on_top: true,
             desktop_layer: true,
             skip_taskbar: true,
             click_through: true,
+            window_at: true,
+            placement: true,
         };
         for layer in [
             TileLayer::Normal,

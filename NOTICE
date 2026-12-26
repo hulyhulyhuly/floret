@@ -45,6 +45,14 @@ The colors in code blocks come from the syntax definitions in the two-face
 crate. They are under the MIT, BSD and Apache-2.0 licenses and similar ones;
 THIRD-PARTY-LICENSES.txt has their notices.
 
+Fonts
+-----
+
+Floret embeds the fonts Inter (Copyright (c) 2016 The Inter Project Authors) and
+JetBrains Mono (Copyright 2020 The JetBrains Mono Project Authors), unmodified.
+Both are under the SIL Open Font License 1.1, whose text is in
+THIRD-PARTY-LICENSES.txt.
+
 Lucide icons
 ------------
 

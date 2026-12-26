@@ -4,10 +4,11 @@ use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use floret_core::model::{NoteColor, NoteKind};
+use floret_core::model::{NoteColor, NoteKind, PRESET_NAMES};
 use floret_platform::ai_clients::AiClient;
 
 const ID_HELP: &str = "Note id: the full UUID or a unique prefix of at least 4 hex digits";
+const TARGET_HELP: &str = "Id of the note the link leads to, given like <ID>";
 const IF_UNMODIFIED_HELP: &str = "Fail with exit code 4, changing nothing, if the note's content \
      was edited after this RFC 3339 time (its `updated_at` from an earlier read)";
 
@@ -15,8 +16,13 @@ const VERSION_HELP: &str = "Version to use: its `saved_at` time as `note history
 
 const SEARCH_HELP: &str = "Search query; every clause must match (case-insensitive): words, \
      \"quoted phrases\", #tag or tag:x, color:gray, is:pinned, is:tile, has:todo|open|done, \
-     cat:x or category:x. A leading - negates (-v excludes notes containing v); quote to search \
-     literally (the quotes must reach floret-cli, e.g. '\"-v\"')";
+     has:links, links:<id>, cat:x or category:x. A leading - negates (-v excludes notes \
+     containing v); quote to search literally (the quotes must reach floret-cli, e.g. '\"-v\"')";
+
+/// `what` and the colors there are.
+fn color_help(what: &str) -> String {
+    format!("{what}: {PRESET_NAMES}, or a code such as '#7c3aed'")
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -75,6 +81,13 @@ pub enum Command {
     /// Show or close notes as desktop tiles
     #[command(subcommand)]
     Tile(TileCommand),
+    /// List, add and remove links between notes
+    ///
+    /// A link starts at one note and leads to another. It is kept next to the
+    /// text of the note, or is a part of that: [[Title]] or
+    /// [words](floret://note/ID). Only an edit of the text changes the latter.
+    #[command(subcommand)]
+    Link(LinkCommand),
     /// Run the Model Context Protocol (MCP) stdio server for AI agents
     ///
     /// Stdout carries only protocol messages. Logs go to stderr; RUST_LOG
@@ -253,9 +266,8 @@ pub struct ListArgs {
     /// Only pinned notes
     #[arg(long)]
     pub pinned: bool,
-    /// Only notes of this color
-    #[arg(long, value_enum)]
-    pub color: Option<ColorArg>,
+    #[arg(long, help = color_help("Only notes of this color"))]
+    pub color: Option<NoteColor>,
     /// Only notes shown as desktop tiles
     #[arg(long)]
     pub tile_open: bool,
@@ -291,9 +303,8 @@ pub struct CreateArgs {
     /// File under this category, creating it if needed
     #[arg(long, value_name = "NAME")]
     pub category: Option<String>,
-    /// Note color [default: the app's default color]
-    #[arg(long, value_enum)]
-    pub color: Option<ColorArg>,
+    #[arg(long, help = color_help("Note color [default: the app's default color]"))]
+    pub color: Option<NoteColor>,
     /// Pin the note to the top of the list
     #[arg(long)]
     pub pinned: bool,
@@ -317,9 +328,8 @@ pub struct UpdateArgs {
     /// Move to this category, creating it if needed ("" for none)
     #[arg(long, value_name = "NAME")]
     pub category: Option<String>,
-    /// New color
-    #[arg(long, value_enum)]
-    pub color: Option<ColorArg>,
+    #[arg(long, help = color_help("New color"))]
+    pub color: Option<NoteColor>,
     /// Pin the note to the top of the list
     #[arg(long, conflicts_with = "unpin")]
     pub pin: bool,
@@ -406,28 +416,32 @@ pub enum TileCommand {
     },
 }
 
-/// [`NoteColor`] as a command-line value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum ColorArg {
-    Yellow,
-    Green,
-    Blue,
-    Pink,
-    Purple,
-    Gray,
-}
-
-impl From<ColorArg> for NoteColor {
-    fn from(color: ColorArg) -> Self {
-        match color {
-            ColorArg::Yellow => Self::Yellow,
-            ColorArg::Green => Self::Green,
-            ColorArg::Blue => Self::Blue,
-            ColorArg::Pink => Self::Pink,
-            ColorArg::Purple => Self::Purple,
-            ColorArg::Gray => Self::Gray,
-        }
-    }
+#[derive(Debug, Subcommand)]
+pub enum LinkCommand {
+    /// List the notes linked with this one, in either direction and also in
+    /// the text
+    List {
+        #[arg(help = ID_HELP)]
+        id: String,
+    },
+    /// Link the note to TARGET, or change the label of that link
+    Add {
+        #[arg(help = ID_HELP)]
+        id: String,
+        #[arg(help = TARGET_HELP)]
+        target: String,
+        /// What the link means, such as "next": one line of at most 32
+        /// characters ("" removes the label)
+        #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
+        label: Option<String>,
+    },
+    /// Remove the link from the note to TARGET, but not one from TARGET to it
+    Remove {
+        #[arg(help = ID_HELP)]
+        id: String,
+        #[arg(help = TARGET_HELP)]
+        target: String,
+    },
 }
 
 /// Where a tile sits in the window stack, as the app's tile toolbar sets
@@ -491,12 +505,23 @@ mod tests {
     }
 
     #[test]
-    fn colors_cover_the_palette() {
-        let mapped: Vec<NoteColor> = ColorArg::value_variants()
-            .iter()
-            .map(|color| NoteColor::from(*color))
-            .collect();
-        assert_eq!(mapped, NoteColor::ALL);
+    fn colors_are_names_or_codes() {
+        let color = |text: &str| {
+            Cli::try_parse_from(["floret-cli", "note", "list", "--color", text])
+                .map(|cli| match cli.command {
+                    Command::Note(NoteCommand::List(args)) => args.color,
+                    other => panic!("{other:?}"),
+                })
+                .map_err(|error| error.to_string())
+        };
+        for preset in NoteColor::PRESETS {
+            assert_eq!(color(&preset.to_string()), Ok(Some(preset)));
+        }
+        let own = "#7c3aed".parse().expect("a color");
+        assert_eq!(color("#7c3aed"), Ok(Some(own)));
+        assert_eq!(color("7C3AED"), Ok(Some(own)));
+        let error = color("plaid").expect_err("not a color");
+        assert!(error.contains("teal"), "{error}");
     }
 
     #[test]

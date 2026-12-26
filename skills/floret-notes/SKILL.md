@@ -43,14 +43,15 @@ Follow these rules on every mutating operation:
    - Never create test notes in the user's real library. Set `FLORET_HOME=/path/to/sandbox` (or pass `--home <PATH>` / `--data-dir <PATH>`).
    - With `FLORET_HOME` set only for the agent, change notifications still reach the app serving the default library: add `--no-notify`.
 7. **Remember timestamp semantics.**
-   - Only `title` and `body` edits advance `updated_at`. Changing `category`, `color`, `pinned`, or `tile_open` preserves `updated_at`.
+   - Only `title` and `body` edits advance `updated_at`. Changing `category`, `color`, `pinned`, `tile_open`, or links preserves `updated_at`.
 
 ## 3. Note IDs, Colors, Categories, and Layers
 
 - **IDs**: Full UUIDv7 (e.g. `0193a4b2-c3d4-7e5f-8a6b-1c2d3e4f5a6b`) or any unique hex prefix of at least 4 hex digits (hyphenated or hyphen-free). On `ambiguous`, inspect `error.candidates` and use a longer prefix or full UUID.
-- **Colors**: `yellow`, `green`, `blue`, `pink`, `purple`, `gray`.
+- **Colors**: `yellow`, `green`, `blue`, `pink`, `purple`, `gray`, `orange`, `teal`, `indigo`, `red`, `brown`, `white`, or any other as a code such as `#7c3aed` (quote it in a shell). Users can make colors of their own, so expect codes in results.
 - **Categories**: Pass `""` (empty string) to clear a note's category or filter for uncategorized notes (`--uncategorized` in `floret-cli note list`). Category names are at most 64 characters and cannot contain path separators, `..`, or control characters.
 - **Tile layers**: `normal`, `always-on-top`, `desktop`.
+- **Links**: A link starts at one note and leads to another. Its `direction` is seen from the note you ask about: `outgoing`, `incoming`, or `both`. Its `origin` is `stored` (made with `link_notes` / `link add`, next to the text) or `text` (written in the Markdown as `[[Title]]`, `[[Title|other words]]` or `[words](floret://note/<ID>)`). A label is one line of at most 32 characters, for stored links only; adding a link again without a label keeps the label, and `""` removes it. Removing a link leaves one that goes the other way, and one in the text: then `linked_in_text` is `true`, and only an edit of the body removes it. In a body, prefer `floret://note/<ID>`: a title can change, and several notes can have the same one.
 - **Size limit**: Note bodies, titles, and appended text are capped at 16 MiB (`16,777,216` bytes); so is the body that results from an append.
 
 ### Search syntax
@@ -62,9 +63,10 @@ Follow these rules on every mutating operation:
 | `word`, `"quoted phrase"` | Text in the title, body or category |
 | `-clause` | Notes that do **not** match it (`-draft`, `-"old plan"`, `-#tag`, `-is:pinned`) |
 | `#tag`, `tag:x` | A tag in the Markdown (`#x` in prose or front matter `tags:`) |
-| `color:gray` | Note color |
+| `color:gray`, `color:#7c3aed` | Note color |
 | `is:pinned`, `is:tile` | Pinned notes, open desktop tiles |
 | `has:todo`, `has:open`, `has:done` | Any task item, an unchecked one, a checked one |
+| `has:links`, `links:<ID>` | Linked with any other note; linked with this one (either direction) |
 | `cat:x`, `category:"my x"` | Exact category (`cat:""` is uncategorized) |
 
 To search for text that looks like an operator, quote it: `-v` returns every note **without** `v`, while `"-v"` finds the text `-v`. In a shell, the quotes must reach the program: `floret-cli --json note search '"-v"'` (PowerShell 7.3+ and POSIX shells).
@@ -82,6 +84,7 @@ Launch the stdio MCP server with `floret-cli [--home <PATH>] [--data-dir <PATH>]
 | `search_notes` | Structured search (see Search syntax above) | `query` (required), `category?`, `limit?` |
 | `get_note` | Read full note including Markdown `body` and `updated_at` | `id` (required) |
 | `list_categories` | List all categories with note counts + `uncategorized_count` | *(none)* |
+| `list_links` | List the notes linked with a note, with `direction`, `origin` and `label` | `id` (required) |
 
 ### Mutating & Desktop Tools (omitted when started with `--read-only`)
 
@@ -93,6 +96,8 @@ Launch the stdio MCP server with `floret-cli [--home <PATH>] [--data-dir <PATH>]
 | `delete_note` | Move note to OS trash (recoverable) | `id` (required), `if_unmodified_since?` |
 | `open_tile` | Open note as desktop tile, optionally setting window layer | `id` (required), `layer?` |
 | `close_tile` | Close note's desktop tile | `id` (required) |
+| `link_notes` | Link a note to another one, or change the label of that link | `id` (required), `target_id` (required), `label?` |
+| `unlink_notes` | Remove the stored link from a note to another one | `id` (required), `target_id` (required) |
 | `open_note` | Select note in running Floret app (`app_not_running` if unreachable) | `id` (required) |
 
 ### MCP Resources
@@ -147,6 +152,11 @@ floret-cli --json category delete <NAME>
 floret-cli --json tile list
 floret-cli --json tile open <ID> [--layer normal|always-on-top|desktop]
 floret-cli --json tile close <ID>
+
+# Links between notes
+floret-cli --json link list <ID>
+floret-cli --json link add <ID> <TARGET> [--label <TEXT>]
+floret-cli --json link remove <ID> <TARGET>
 
 # MCP stdio server
 floret-cli mcp

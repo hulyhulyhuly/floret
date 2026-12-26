@@ -27,6 +27,10 @@ windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     # `GetUserPreferredUILanguages` / `GetUserDefaultLocaleName` (locale.rs).
     "Win32_Globalization",
+    # `DWMWA_EXTENDED_FRAME_BOUNDS` (placement.rs).
+    "Win32_Graphics_Dwm",
+    # `ClientToScreen` (window_ext.rs) and `GetMonitorInfoW` (placement.rs).
+    "Win32_Graphics_Gdi",
     # Gates the `SECURITY_ATTRIBUTES` parameter of the Create* functions below.
     "Win32_Security",
     "Win32_Storage_FileSystem",
@@ -40,6 +44,10 @@ windows-sys = { version = "0.59", features = [
     # carry the session id that `Local\` mutex names get implicitly.
     "Win32_System_RemoteDesktop",
     "Win32_System_Threading",
+    # `GetDpiForWindow` (placement.rs).
+    "Win32_UI_HiDpi",
+    # `GetAsyncKeyState` (placement.rs).
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
@@ -48,8 +56,10 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std",
     "NSApplication",
+    "NSEvent",
     "NSImage",
     "NSResponder",
+    "NSScreen",
     "NSView",
     "NSWindow",
 ] }

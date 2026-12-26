@@ -4,22 +4,25 @@ use std::io::Read;
 
 use chrono::{DateTime, Utc};
 use floret_core::CoreError;
+use floret_core::links::LinkGraph;
 use floret_core::markdown::{list_tasks, toggle_task_checkbox};
-use floret_core::model::{CategoryName, Note, NoteColor, NoteId, display_order};
+use floret_core::model::{CategoryName, Note, NoteId, display_order};
+use floret_core::search::SearchQuery;
 use floret_core::storage::{DeleteMode, MAX_IMPORT_BYTES, NoteStore as _};
 use floret_platform::single_instance::InstanceMessage;
 use serde::Serialize;
 use serde_json::json;
 
 use crate::args::{
-    AppendArgs, CategoryCommand, Command, CreateArgs, ListArgs, NoteCommand, TaskCommand,
-    TileCommand, UpdateArgs,
+    AppendArgs, CategoryCommand, Command, CreateArgs, LinkCommand, ListArgs, NoteCommand,
+    TaskCommand, TileCommand, UpdateArgs,
 };
-use crate::context::{Context, NotifyMode, read_body_source, read_stdin_bounded};
+use crate::context::{Context, LinkEnds, NotifyMode, read_body_source, read_stdin_bounded};
 use crate::error::{CliError, CliResult, ErrorKind};
 use crate::output::{
-    NoteDetail, NoteSummary, Report, ShortIds, TaskView, VersionSummary, layer_name, note_line,
-    note_table, note_text, notified_suffix, task_table, time_text, version_table,
+    LinkView, NoteDetail, NoteSummary, Report, ShortIds, TaskView, VersionSummary, layer_name,
+    link_line, link_table, note_line, note_table, note_text, notified_suffix, task_table,
+    time_text, version_table,
 };
 
 /// Result of running one command: either a dual JSON/text report or verbatim
@@ -36,6 +39,7 @@ pub fn run(command: Command, ctx: &Context, stdin: &mut impl Read) -> CliResult<
         Command::Task(cmd) => cmd_task(cmd, ctx).map(CommandOutput::Report),
         Command::Category(cmd) => cmd_category(cmd, ctx).map(CommandOutput::Report),
         Command::Tile(cmd) => cmd_tile(cmd, ctx).map(CommandOutput::Report),
+        Command::Link(cmd) => cmd_link(cmd, ctx).map(CommandOutput::Report),
         Command::Mcp { .. } | Command::Setup(_) => {
             unreachable!("handled directly in main, without this context")
         }
@@ -132,15 +136,15 @@ fn cmd_note_list(args: &ListArgs, ctx: &Context) -> CliResult<Report> {
     } else {
         args.category.as_deref().map(str::trim)
     };
-    let color_filter = args.color.map(NoteColor::from);
-    let search = args.search.as_deref().unwrap_or("");
+    let search = SearchQuery::parse(args.search.as_deref().unwrap_or(""));
+    let links = search.links_among(&notes);
 
     notes.retain(|note| {
         note.in_category(category_filter)
             && (!args.pinned || note.pinned)
-            && color_filter.is_none_or(|color| note.color == color)
+            && args.color.is_none_or(|color| note.color == color)
             && (!args.tile_open || note.tile_open)
-            && note.matches_query(search)
+            && search.matches(note, &links)
     });
     notes.sort_by(display_order);
 
@@ -180,7 +184,7 @@ fn cmd_note_create(args: &CreateArgs, ctx: &Context, stdin: &mut impl Read) -> C
         Some(raw) => normalize_optional_category(raw)?,
         None => String::new(),
     };
-    let color = args.color.map_or(ctx.default_note_color, NoteColor::from);
+    let color = args.color.unwrap_or(ctx.default_note_color);
 
     let mut note = Note::new(body);
     note.title_override = normalize_title(args.title.as_deref());
@@ -228,7 +232,6 @@ fn cmd_note_update(args: &UpdateArgs, ctx: &Context, stdin: &mut impl Read) -> C
         Some(raw) => Some(normalize_optional_category(raw)?),
         None => None,
     };
-    let new_color = args.color.map(NoteColor::from);
     let new_title = if args.clear_title {
         Some(None)
     } else {
@@ -271,7 +274,7 @@ fn cmd_note_update(args: &UpdateArgs, ctx: &Context, stdin: &mut impl Read) -> C
             note.category = category;
             changed = true;
         }
-        if let Some(color) = new_color
+        if let Some(color) = args.color
             && note.color != color
         {
             note.color = color;
@@ -725,7 +728,111 @@ fn cmd_tile(cmd: TileCommand, ctx: &Context) -> CliResult<Report> {
     }
 }
 
+// ----- link ------------------------------------------------------------
+
+fn cmd_link(cmd: LinkCommand, ctx: &Context) -> CliResult<Report> {
+    match cmd {
+        LinkCommand::List { id } => cmd_link_list(&id, ctx),
+        LinkCommand::Add { id, target, label } => cmd_link_add(&id, &target, label.as_deref(), ctx),
+        LinkCommand::Remove { id, target } => cmd_link_remove(&id, &target, ctx),
+    }
+}
+
+fn cmd_link_list(query: &str, ctx: &Context) -> CliResult<Report> {
+    let (id, notes) = ctx.resolve_note(query)?;
+    let short_ids = ShortIds::for_notes(&notes);
+    let links = LinkGraph::of(&notes)
+        .linked_with(id)
+        .iter()
+        .map(|linked| {
+            Ok(LinkView::new(
+                linked,
+                resolved(&notes, linked.id)?,
+                &short_ids,
+            ))
+        })
+        .collect::<CliResult<Vec<_>>>()?;
+    let text = link_table(&links);
+    let json = json!({
+        "note": NoteSummary::new(resolved(&notes, id)?, &short_ids),
+        "total": links.len(),
+        "links": links,
+    });
+    Ok(Report::new(json, text))
+}
+
+fn cmd_link_add(
+    query: &str,
+    target_query: &str,
+    label: Option<&str>,
+    ctx: &Context,
+) -> CliResult<Report> {
+    let ends = ctx.resolve_link(query, target_query)?;
+    let (stored, changed) = ctx.store.update_note::<CliError>(ends.id, |note| {
+        note.forget_links(|id| !ends.existing.contains(&id));
+        Ok(note.link_to(ends.target, label)?)
+    })?;
+    let verb = if changed { "linked" } else { "already linked" };
+    link_report(verb, &stored, &ends, changed, ctx)
+}
+
+fn cmd_link_remove(query: &str, target_query: &str, ctx: &Context) -> CliResult<Report> {
+    let ends = ctx.resolve_link(query, target_query)?;
+    let (stored, changed) = ctx.store.update_note::<CliError>(ends.id, |note| {
+        note.forget_links(|id| !ends.existing.contains(&id));
+        Ok(note.unlink_from(ends.target))
+    })?;
+    let verb = if changed { "unlinked" } else { "not linked" };
+    let mut report = link_report(verb, &stored, &ends, changed, ctx)?;
+    let short_ids = ShortIds::for_notes(&ends.notes);
+    let (id, target) = (short_ids.of(ends.id), short_ids.of(ends.target));
+    if report.json["linked_in_text"] == true {
+        report.text.push_str(&format!(
+            "the text of {id} links to {target}; only an edit takes that link back\n"
+        ));
+    }
+    if resolved(&ends.notes, ends.target)?.is_linked_to(ends.id) {
+        report.text.push_str(&format!(
+            "{target} links to {id}; `link remove {target} {id}` takes that link back\n"
+        ));
+    }
+    Ok(report)
+}
+
+/// Tells the app about a link, unless nothing changed, and describes the notes at
+/// both ends, the first one as it is `stored` now. `verb` says what happened.
+fn link_report(
+    verb: &str,
+    stored: &Note,
+    ends: &LinkEnds,
+    changed: bool,
+    ctx: &Context,
+) -> CliResult<Report> {
+    let gui_notified = changed && ctx.notify_best_effort(&InstanceMessage::Reload);
+    let short_ids = ShortIds::for_notes(&ends.notes);
+    let note = NoteSummary::new(stored, &short_ids);
+    let target = NoteSummary::new(resolved(&ends.notes, ends.target)?, &short_ids);
+    let linked_in_text = LinkGraph::of(&ends.notes).is_in_text(ends.id, ends.target, &ends.notes);
+    let text = link_line(verb, &note, &target, gui_notified);
+    let json = json!({
+        "note": note,
+        "target": target,
+        "changed": changed,
+        "linked_in_text": linked_in_text,
+        "gui_notified": gui_notified,
+    });
+    Ok(Report::new(json, text))
+}
+
 // ----- helpers ---------------------------------------------------------
+
+/// The note among `notes` that a query was resolved to.
+fn resolved(notes: &[Note], id: NoteId) -> CliResult<&Note> {
+    notes
+        .iter()
+        .find(|note| note.id == id)
+        .ok_or_else(|| CoreError::NoteNotFound(id).into())
+}
 
 fn check_unmodified(note: &Note, expected: Option<DateTime<Utc>>) -> CliResult<()> {
     if let Some(expected) = expected

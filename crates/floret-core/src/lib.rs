@@ -4,14 +4,17 @@
 //! Markdown helpers. It must never depend on GPUI or any OS-integration crate,
 //! so that everything here stays unit-testable on a headless CI runner.
 
+mod color;
 pub mod config;
 pub mod error;
 pub mod fuzzy;
 pub mod i18n;
+pub mod links;
 pub mod markdown;
 pub mod model;
 pub mod search;
 pub mod storage;
+pub mod url;
 
 pub use error::{CoreError, Result};
 pub use fuzzy::fuzzy_score;

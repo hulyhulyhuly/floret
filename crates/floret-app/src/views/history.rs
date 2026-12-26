@@ -15,10 +15,11 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 
-use crate::markdown_plugins::PreparedMarkdown;
 use crate::state::{AppState, FloretAppGlobal};
 use crate::text::{AppText, tr, tr_app, tr_app_fmt};
 use crate::theme::{note_text_size, ui_rems};
+use crate::views::note_links::LinkPlace;
+use crate::views::note_text::NoteText;
 use crate::views::widgets::{empty_state, row_excerpt};
 
 /// The dialog's size at 100 % UI scale; a small window shrinks it.
@@ -98,7 +99,7 @@ pub struct HistoryView {
     versions: Versions,
     selected: usize,
     /// The selected version's text.
-    preview: PreparedMarkdown,
+    preview: NoteText,
     focus: FocusHandle,
     list_scroll: ScrollHandle,
 }
@@ -126,7 +127,7 @@ impl HistoryView {
         })
         .detach();
         Self {
-            preview: PreparedMarkdown::new("", app.read(cx).store().data_dir()),
+            preview: NoteText::new(app.read(cx)),
             app,
             note_id,
             versions: Versions::Loading,
@@ -157,7 +158,8 @@ impl HistoryView {
             && let Some(text) = texts.get(index)
         {
             self.selected = index;
-            self.preview = PreparedMarkdown::new(text, self.app.read(cx).store().data_dir());
+            self.preview
+                .set(Some(self.note_id), text, self.app.read(cx));
             self.list_scroll.scroll_to_item(index);
         }
         cx.notify();
@@ -283,9 +285,10 @@ impl Render for HistoryView {
             .preview
             .view(
                 ("version-text", self.selected),
-                config.render_raw_html,
+                LinkPlace::MainWindow,
                 None,
                 window,
+                cx,
             )
             .scrollable(true)
             .size_full()

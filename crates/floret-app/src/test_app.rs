@@ -147,7 +147,8 @@ impl TestApp {
         self.reload(cx);
     }
 
-    fn reload(&self, cx: &mut TestAppContext) {
+    /// Lets the app notice what another process has done.
+    pub fn reload(&self, cx: &mut TestAppContext) {
         self.state
             .update(cx, |state, cx| state.reload_from_disk(cx));
         cx.run_until_parked();

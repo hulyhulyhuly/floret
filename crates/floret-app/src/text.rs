@@ -107,6 +107,39 @@ app_text_catalog! {
     RollUpTile => "Roll Up", "收起磁貼", "收起磁贴";
     ExpandTile => "Expand", "展開磁貼", "展开磁贴";
 
+    // Links between notes.
+    LinkToNote => "Link to a Note…", "連結到筆記…", "链接到笔记…";
+    LinkPickerPlaceholder => "Which note to link to?", "要連結到哪一則筆記？", "要链接到哪条笔记？";
+    PaletteHintLink => "Link / Unlink", "連結／取消連結", "链接/取消链接";
+    LinkedToNote => "Linked to “{title}”", "已連結到「{title}」", "已链接到“{title}”";
+    LinkRemoved => "No longer linked to “{title}”", "已取消到「{title}」的連結", "已取消到“{title}”的链接";
+    LinkIsInText => "The link to “{title}” is in the text of the note. Edit that to remove it.", "到「{title}」的連結寫在筆記的文字裡，請編輯文字來移除。", "到“{title}”的链接写在笔记的文字里，请编辑文字来移除。";
+    CopyLink => "Copy Link", "複製連結", "复制链接";
+    LinkedNotes => "Linked Notes", "相連的筆記", "相连的笔记";
+    LinksTo => "Links to", "連結到", "链接到";
+    LinkedFrom => "Linked from", "連結自", "链接自";
+    LinkGoesTo => "Links to “{title}”", "連結到「{title}」", "链接到“{title}”";
+    LinkComesFrom => "Linked from “{title}”", "連結自「{title}」", "链接自“{title}”";
+    LinkGoesBothWays => "“{title}” and this note link to each other", "與「{title}」互相連結", "与“{title}”互相链接";
+    LinkIsAmbiguous => "Several notes are called “{title}”. Copy a link from the menu of the one you mean.", "有多則筆記叫作「{title}」。請從目標筆記的選單複製連結。", "有多条笔记叫作“{title}”。请从目标笔记的菜单复制链接。";
+    LinkLeadsNowhere => "The linked note no longer exists.", "連結的筆記已不存在。", "链接的笔记已不存在。";
+
+    // Links between tiles, an experiment.
+    Experiments => "Experiments", "實驗功能", "实验功能";
+    TileLinks => "Links Between Tiles", "磁貼連結", "磁贴链接";
+    TileLinksHint => "Drag the link icon at the bottom of a tile onto another tile. Linked tiles light up together, and each opens the other.", "將磁貼底部的連結圖示拖到另一張磁貼上。相連的磁貼會一起亮起，也能互相開啟。", "将磁贴底部的链接图标拖到另一张磁贴上。相连的磁贴会一起亮起，也能互相打开。";
+    TileLinkResonance => "Light Up Linked Tiles", "點亮相連的磁貼", "点亮相连的磁贴";
+    TileLinkResonanceHint => "Tiles linked with the one in front get a frame. So do those linked with a tile while the pointer rests on its title or its links.", "與最前面的磁貼相連的磁貼會顯示外框；游標停在某張磁貼的標題或連結列上時也是如此。", "与最前面的磁贴相连的磁贴会显示外框；鼠标停在某张磁贴的标题或链接栏上时也是如此。";
+    TileSnapping => "Snapping Tiles", "磁貼靠齊", "磁贴靠齐";
+    TileSnappingHint => "A tile that you let go near another one or the edge of the screen lines up with it. Hold Alt (Shift on a Mac) to place it freely.", "在其他磁貼或螢幕邊緣附近放開磁貼時，它會自動靠齊。按住 Alt（Mac 為 Shift）即可自由擺放。", "在其他磁贴或屏幕边缘附近松开磁贴时，它会自动靠齐。按住 Alt（Mac 为 Shift）即可自由摆放。";
+    LinkTiles => "Link", "連結", "链接";
+    RemoveLink => "Remove Link", "取消連結", "取消链接";
+    LinkedInText => "Linked in the Text", "已在文字中連結", "已在文字中链接";
+    LinkStripHint => "Drag onto another tile to link", "拖到另一張磁貼即可連結", "拖到另一张磁贴即可链接";
+    LinkHandleHint => "Drag onto another tile to link it, or click to choose", "拖到另一張磁貼即可連結，或點擊選擇", "拖到另一张磁贴即可链接，或点击选择";
+    LinkHandleClickHint => "Choose the tiles to link", "選擇要連結的磁貼", "选择要链接的磁贴";
+    GatherTiles => "Gather Linked Tiles", "收攏相連的磁貼", "收拢相连的磁贴";
+
     // In-app keyboard shortcuts (cheat sheet rows and groups).
     CommandPalette => "Command Palette", "命令面板", "命令面板";
     CommandPalettePlaceholder => "Search notes or type > for commands…", "搜尋筆記，或輸入 > 執行命令…", "搜索笔记，或输入 > 执行命令…";
@@ -115,9 +148,11 @@ app_text_catalog! {
     PaletteModeEdit => "View: Edit", "檢視：編輯", "视图：编辑";
     PaletteModeSplit => "View: Split", "檢視：分割", "视图：分栏";
     PaletteModePreview => "View: Preview", "檢視：預覽", "视图：预览";
-    PaletteThemeSystem => "Theme: System", "主題：跟隨系統", "主题：跟随系统";
-    PaletteThemeLight => "Theme: Light", "主題：淺色", "主题：浅色";
-    PaletteThemeDark => "Theme: Dark", "主題：深色", "主题：深色";
+    PaletteThemeFloret => "Theme: Floret", "主題：Floret", "主题：Floret";
+    PaletteThemeKohakuGems => "Theme: Kohaku Gems", "主題：Kohaku Gems", "主题：Kohaku Gems";
+    PaletteColorModeSystem => "Color Mode: System", "深淺模式：跟隨系統", "深浅模式：跟随系统";
+    PaletteColorModeLight => "Color Mode: Light", "深淺模式：淺色", "深浅模式：浅色";
+    PaletteColorModeDark => "Color Mode: Dark", "深淺模式：深色", "深浅模式：深色";
     PaletteKindCommand => "Command", "命令", "命令";
     PaletteHintNavigate => "Navigate", "移動", "移动";
     PaletteHintSelect => "Select", "選擇", "选择";
@@ -133,7 +168,7 @@ app_text_catalog! {
     ToggleSidebar => "Show / Hide Sidebar", "顯示／隱藏側邊欄", "显示/隐藏侧边栏";
     TogglePinNote => "Pin to Top / Unpin", "置頂／取消置頂", "置顶/取消置顶";
     CloseWindow => "Close Window", "關閉視窗", "关闭窗口";
-    NoteColorSeries => "Note Color (Yellow, Green, Blue, Pink, Purple, Gray)", "筆記顏色（黃、綠、藍、粉紅、紫、灰）", "笔记颜色（黄、绿、蓝、粉、紫、灰）";
+    NoteColorSeries => "Note Color, in Palette Order", "筆記顏色（依色盤順序）", "笔记颜色（按色板顺序）";
     ToggleEditing => "Start or Finish Editing", "開始或完成編輯", "开始或完成编辑";
     ToggleTileShade => "Roll Up / Expand", "收起／展開磁貼", "收起/展开磁贴";
     IncreaseOpacity => "Increase Opacity", "提高不透明度", "提高不透明度";
@@ -199,7 +234,9 @@ app_text_catalog! {
     CheckAutomatically => "Check Automatically", "自動檢查", "自动检查";
     CheckAutomaticallyHint => "Asks GitHub once a day whether there is a new version. Floret downloads nothing until you choose to update.", "每天向 GitHub 詢問一次是否有新版本。在您選擇更新之前，Floret 不會下載任何東西。", "每天向 GitHub 询问一次是否有新版本。在您选择更新之前，Floret 不会下载任何内容。";
 
-    // Appearance: UI scale and fonts.
+    // Appearance: theme, UI scale and fonts.
+    ThemeHint => "Colors, corners and fonts of all windows, and the papers of notes.", "所有視窗的顏色、圓角與字型，以及筆記的紙張。", "所有窗口的颜色、圆角和字体，以及笔记的纸张。";
+    ColorMode => "Color Mode", "深淺模式", "深浅模式";
     UiScale => "Interface Scale", "介面縮放", "界面缩放";
     UiScaleHint => "Sizes text, controls and windows together. Ctrl/Cmd with =, - or 0 also works in any window.", "一併調整文字、控制項與視窗的大小。在任何視窗按 Ctrl/Cmd 搭配 =、- 或 0 也可調整。", "同时调整文字、控件和窗口的大小。在任何窗口按 Ctrl/Cmd 加 =、- 或 0 也可调整。";
     UiScaleChanged => "Interface scale: {percent}%", "介面縮放：{percent}%", "界面缩放：{percent}%";
@@ -208,11 +245,28 @@ app_text_catalog! {
     EditorFont => "Editor Font", "編輯器字型", "编辑器字体";
     EditorFontHint => "The note editor and code in rendered notes.", "筆記編輯器與筆記預覽中的程式碼。", "笔记编辑器和笔记预览中的代码。";
     FontSystemDefault => "System Default", "系統預設", "系统默认";
+    FontThemeDefault => "{font} (Theme)", "{font}（主題）", "{font}（主题）";
     FontNotInstalled => "{font} (not installed)", "{font}（未安裝）", "{font}（未安装）";
     FontsLoading => "Loading fonts…", "正在載入字型…", "正在加载字体…";
     SearchFonts => "Search fonts…", "搜尋字型…", "搜索字体…";
     NoMatchingFonts => "No matching fonts", "找不到符合的字型", "没有匹配的字体";
-    UseSystemFont => "Use the system default", "改用系統預設", "改用系统默认";
+    UseDefaultFont => "Use the default", "改用預設字型", "改用默认字体";
+
+    // Note colors.
+    PaperTint => "Paper Tint", "紙張濃淡", "纸张浓淡";
+    PaperTintHint => "How strongly the paper of notes shows their color.", "筆記紙張顏色的深淺。", "笔记纸张颜色的深浅。";
+    CustomColor => "Custom Color", "自訂顏色", "自定义颜色";
+    // The entry in the palettes and the "Color" menu that opens the former.
+    CustomColorMenu => "Custom Color…", "自訂顏色…", "自定义颜色…";
+    ColorHue => "Hue", "色相", "色相";
+    ColorSaturation => "Saturation", "飽和度", "饱和度";
+    ColorLightness => "Lightness", "明度", "明度";
+    ColorCode => "Code", "色碼", "色码";
+    PaperSample => "Notes read like this.", "筆記看起來像這樣。", "笔记看起来像这样。";
+    OwnColors => "My Colors", "我的顏色", "我的颜色";
+    NoOwnColors => "The colors you make stay here.", "調出的顏色會留在這裡。", "调出的颜色会留在这里。";
+    ForgetOwnColor => "Remove This Color", "移除這個顏色", "移除这个颜色";
+    Done => "Done", "完成", "完成";
 
     // About.
     AboutTagline => "Lightweight local-first Markdown notes & desktop tiles", "輕巧、本機優先的 Markdown 筆記與桌面磁貼", "轻巧、本地优先的 Markdown 笔记与桌面磁贴";

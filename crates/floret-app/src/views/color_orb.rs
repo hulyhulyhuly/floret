@@ -13,14 +13,14 @@
 //! the title. If that is too short, the palette opens over the buttons on the
 //! other side of the dot, and only if the dot is clicked.
 
-use std::rc::Rc;
 use std::time::Duration;
 
+use floret_core::config::MAX_OWN_COLORS;
 use floret_core::i18n::TextKey;
 use floret_core::model::NoteColor;
 use gpui_kit::base::Popup;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ElementExt as _, Selectable as _, Sizable as _, h_flex};
+use gpui_kit::component::{ElementExt as _, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Anchor, App, Bounds, ClickEvent, Context, HoverListenerMode, InteractiveElement as _,
@@ -28,10 +28,12 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, point, px,
 };
 
-use crate::actions::color_hint;
 use crate::text::tr;
 use crate::theme::{note_palette_for, ui_rems};
-use crate::views::widgets::{color_dot, color_swatches};
+use crate::views::color_palette::{
+    Choice, ColorTarget, PRESET_COLUMNS, SWATCH_PADDING, Swatches, own_colors,
+};
+use crate::views::widgets::color_dot;
 use crate::views::{TITLE_BAR_HEIGHT_AT_100, TITLE_BAR_START_PADDING};
 
 /// How long the pointer stays on the dot before the palette opens. Passing
@@ -45,27 +47,36 @@ const CLOSE_DELAY: Duration = Duration::from_millis(250);
 /// the icon buttons beside it, with this much of the header above and below.
 const HEADER_MARGIN: f32 = (TITLE_BAR_HEIGHT_AT_100 - 20.) / 2.;
 const DOT_DIAMETER: f32 = 12.;
+const DOT_IN_PALETTE_DIAMETER: f32 = 14.;
 /// Swatches in a header are smaller, so that the palette fits over the title
-/// of a rolled-up tile of default width even beside macOS' traffic lights.
-const HEADER_SWATCH_DIAMETER: f32 = 10.;
+/// of a rolled-up tile of default width even beside macOS' traffic lights, and
+/// both of its rows into the header.
+const DOT_IN_HEADER_DIAMETER: f32 = 10.;
 
 /// How wide the palette in a header is: per color a swatch with its padding,
 /// and its ring, which does not scale.
 fn header_palette_width(rem: Pixels) -> Pixels {
-    let colors = NoteColor::ALL.len() as f32;
-    ui_rems(colors * (HEADER_SWATCH_DIAMETER + 4.)).to_pixels(rem) + px(colors * 2.)
+    let columns = PRESET_COLUMNS as f32;
+    let swatch = DOT_IN_HEADER_DIAMETER + SWATCH_PADDING;
+    ui_rems(columns * swatch).to_pixels(rem) + px(columns * 2.)
 }
 
-/// The color an arrow key goes to from `current`, around the ends.
-fn color_beside(current: NoteColor, key: &str) -> Option<NoteColor> {
-    let colors = NoteColor::ALL;
-    let index = colors.iter().position(|color| *color == current)?;
-    let step = match key {
-        "right" => 1,
-        "left" => colors.len() - 1,
+/// The color that an arrow key goes to from `current`: to the side it goes on
+/// around the ends, up and down it stops there.
+fn color_beside(current: NoteColor, key: &str, colors: &[NoteColor]) -> Option<NoteColor> {
+    // The palette in a header leaves out what the user made.
+    let index = colors.iter().position(|color| *color == current);
+    let from = index.unwrap_or_default();
+    let last = colors.len() - 1;
+    let to = match key {
+        "right" if from == last => 0,
+        "right" => from + 1,
+        "left" => from.checked_sub(1).unwrap_or(last),
+        "down" => from + PRESET_COLUMNS,
+        "up" => from.checked_sub(PRESET_COLUMNS).unwrap_or(from),
         _ => return None,
     };
-    Some(colors[(index + step) % colors.len()])
+    Some(colors[if to <= last { to } else { from }])
 }
 
 /// Where the palette opens, seen from the dot.
@@ -75,6 +86,18 @@ pub(crate) enum PaletteSide {
     Below,
     /// Over the title, for a window that ends with its header.
     OverTitle,
+}
+
+impl PaletteSide {
+    /// The colors in the palette, row by row.
+    fn colors(self, current: NoteColor, cx: &App) -> Vec<NoteColor> {
+        let mut colors = NoteColor::PRESETS.to_vec();
+        if self == Self::Below {
+            let own = own_colors(current, MAX_OWN_COLORS, cx);
+            colors.extend(own.into_iter().map(NoteColor::Custom));
+        }
+        colors
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -234,8 +257,8 @@ impl ColorOrb {
         self.show(Palette::Closed, cx);
     }
 
-    fn on_picked(&mut self, cx: &mut Context<Self>) {
-        if self.palette == Palette::Pinned {
+    fn on_chosen(&mut self, choice: Choice, cx: &mut Context<Self>) {
+        if self.palette == Palette::Pinned || choice == Choice::Custom {
             self.show(Palette::Closed, cx);
         }
     }
@@ -253,14 +276,14 @@ impl ColorOrb {
     }
 }
 
-/// The note's color as a dot that opens into a palette on `side`; belongs
-/// inside [`title_bar_controls`](super::widgets::title_bar_controls).
+/// The `current` color of `target` as a dot that opens into a palette on `side`;
+/// belongs inside [`title_bar_controls`](super::widgets::title_bar_controls).
 pub(crate) fn color_orb(
+    target: ColorTarget,
     current: NoteColor,
     side: PaletteSide,
     window: &mut Window,
     cx: &mut App,
-    on_pick: impl Fn(NoteColor, &mut Window, &mut App) + 'static,
 ) -> Popup {
     let orb = window.use_keyed_state("color-orb", cx, ColorOrb::new);
     let in_window = window.is_window_hovered();
@@ -269,7 +292,6 @@ pub(crate) fn color_orb(
     let open = orb.read(cx).palette != Palette::Closed;
     let has_room = orb.read(cx).has_room(side, rem);
     let paper = note_palette_for(current, cx);
-    let on_pick = Rc::new(on_pick);
     let label = tr(cx, TextKey::ColorLabel);
 
     let dot = div()
@@ -295,15 +317,15 @@ pub(crate) fn color_orb(
             }),
         )
         .when(open, |this| {
-            let on_pick = on_pick.clone();
-            this.on_key_down(move |event: &KeyDownEvent, window, cx| {
+            let colors = side.colors(current, cx);
+            this.on_key_down(move |event: &KeyDownEvent, _, cx| {
                 let key = &event.keystroke;
                 if key.modifiers.modified() {
                     return;
                 }
-                if let Some(color) = color_beside(current, &key.key) {
+                if let Some(color) = color_beside(current, &key.key, &colors) {
                     cx.stop_propagation();
-                    on_pick(color, window, cx);
+                    target.set_color(color, cx);
                 }
             })
         })
@@ -342,29 +364,27 @@ pub(crate) fn color_orb(
         return popup;
     }
 
-    let swatches = |diameter: f32, cx: &App| {
+    let swatches = |diameter: f32| {
         let orb = orb.downgrade();
-        let on_pick = on_pick.clone();
-        let diameter = ui_rems(diameter);
-        color_swatches(
-            current,
-            diameter,
-            color_hint,
-            cx,
-            move |color, window, cx| {
-                on_pick(color, window, cx);
-                orb.update(cx, |orb, cx| orb.on_picked(cx)).ok();
-            },
-        )
+        Swatches::new(target, current, diameter, move |choice, window, cx| {
+            target.choose(choice, window, cx);
+            orb.update(cx, |orb, cx| orb.on_chosen(choice, cx)).ok();
+        })
     };
     let palette = match side {
-        PaletteSide::Below => h_flex()
-            .p(ui_rems(3.))
-            .rounded(ui_rems(8.))
-            .border_1()
-            .border_color(paper.border)
-            .shadow_md()
-            .child(swatches(14., cx)),
+        PaletteSide::Below => {
+            let swatches = swatches(DOT_IN_PALETTE_DIAMETER);
+            v_flex()
+                .p(ui_rems(3.))
+                .gap(ui_rems(3.))
+                .rounded(ui_rems(8.))
+                .border_1()
+                .border_color(paper.border)
+                .shadow_md()
+                .child(swatches.presets(cx))
+                .child(div().mx(ui_rems(3.)).h(px(1.)).bg(paper.border))
+                .child(swatches.own(PRESET_COLUMNS, MAX_OWN_COLORS, cx))
+        }
         PaletteSide::OverTitle => {
             // What it covers is as high as the header, and at the far end a
             // sliver of the title or of a button would show.
@@ -381,7 +401,7 @@ pub(crate) fn color_orb(
             h_flex()
                 .w(header_palette_width(rem))
                 .child(cover)
-                .child(swatches(HEADER_SWATCH_DIAMETER, cx).w_full().gap_0())
+                .child(swatches(DOT_IN_HEADER_DIAMETER).presets(cx))
         }
     };
     popup.content(
@@ -573,7 +593,7 @@ mod tests {
         app.wait(CLOSE_DELAY, cx);
         assert!(palette(window, cx).is_some());
 
-        pick(window, "swatch-Blue", cx);
+        pick(window, "swatch-blue", cx);
         assert_eq!(color(&app, cx), NoteColor::Blue);
         assert_eq!(palette(window, cx), None);
     }
@@ -585,9 +605,9 @@ mod tests {
 
         point_at(window, dot(window, cx).center(), cx);
         app.wait(OPEN_DELAY, cx);
-        pick(window, "swatch-Blue", cx);
+        pick(window, "swatch-blue", cx);
         app.wait(CLOSE_DELAY, cx);
-        pick(window, "swatch-Pink", cx);
+        pick(window, "swatch-pink", cx);
         assert_eq!(color(&app, cx), NoteColor::Pink);
 
         point_at(window, ELSEWHERE, cx);
@@ -696,14 +716,16 @@ mod tests {
 
         cx.simulate_keystrokes(window, "right right");
         assert_eq!(color(&app, cx), NoteColor::Blue);
-        cx.simulate_keystrokes(window, "left left left");
-        assert_eq!(color(&app, cx), NoteColor::Gray, "around the end");
+        cx.simulate_keystrokes(window, "down");
+        assert_eq!(color(&app, cx), NoteColor::Indigo, "right below it");
+        cx.simulate_keystrokes(window, "up left left left");
+        assert_eq!(color(&app, cx), NoteColor::White, "around the end");
         assert!(palette(window, cx).is_some());
 
         press_space(cx);
         assert_eq!(palette(window, cx), None);
         cx.simulate_keystrokes(window, "right");
-        assert_eq!(color(&app, cx), NoteColor::Gray, "closed");
+        assert_eq!(color(&app, cx), NoteColor::White, "closed");
     }
 
     #[gpui_kit::test]
@@ -724,12 +746,13 @@ mod tests {
         assert!(palette.right() <= dot.left(), "{palette:?} {dot:?}");
         assert!(palette.left() >= px(TITLE_BAR_START_PADDING), "{palette:?}");
         assert!(palette.top() >= px(0.) && palette.bottom() <= height);
-        for swatch in ["swatch-Yellow", "swatch-Gray"] {
+        for swatch in ["swatch-yellow", "swatch-white"] {
             let swatch = bounds(window, swatch, cx).expect("drawn");
             assert!(
                 palette.left() <= swatch.left() && swatch.right() <= palette.right(),
                 "{swatch:?} in {palette:?}"
             );
+            assert!(swatch.top() >= px(0.) && swatch.bottom() <= height);
         }
     }
 

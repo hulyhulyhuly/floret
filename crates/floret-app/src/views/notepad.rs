@@ -35,6 +35,7 @@ use crate::state::{AppEvent, AppState, FloretAppGlobal, WindowSlot};
 use crate::text::{AppText, tr, tr_app};
 use crate::theme::{note_palette_for, ui_rems};
 use crate::views::color_orb::{PaletteSide, color_orb};
+use crate::views::color_palette::ColorTarget;
 use crate::views::editor::NoteEditorPane;
 use crate::views::note_actions;
 use crate::views::widgets::{
@@ -265,7 +266,6 @@ impl Render for QuickNoteView {
         let Some(note) = self.app.read(cx).note(self.note_id).cloned() else {
             return div().size_full().into_any_element();
         };
-        let note_id = self.note_id;
         let palette = note_palette_for(note.color, cx);
 
         let tool = |id: &'static str, icon: Lucide, tooltip: SharedString| {
@@ -273,16 +273,8 @@ impl Render for QuickNoteView {
         };
         let show_save_label =
             has_room_for_save_label(window.viewport_size().width, window.rem_size());
-        let color = color_orb(
-            note.color,
-            PaletteSide::Below,
-            window,
-            cx,
-            move |color, _, cx| {
-                let state = FloretAppGlobal::state(cx);
-                state.update(cx, |state, cx| state.set_note_color(note_id, color, cx));
-            },
-        );
+        let target = ColorTarget::Note(self.note_id);
+        let color = color_orb(target, note.color, PaletteSide::Below, window, cx);
 
         let header = title_bar()
             .window_controls(false)

@@ -102,6 +102,8 @@ gpui_kit::actions!(
         FocusTitle,
         /// Open (or close) the command palette / quick switcher.
         OpenCommandPalette,
+        /// Choose a note to link the window's note to, or to take the link back.
+        LinkToNote,
     ]
 );
 
@@ -264,19 +266,23 @@ fn unit<A: Action + Default>(_: usize) -> Box<dyn Action> {
     Box::new(A::default())
 }
 
-/// One key per [`NoteColor::ALL`] entry, in palette order. The length is
-/// tied to the palette, so a new color does not build without a key.
-const COLOR_KEYS: &[&str; NoteColor::ALL.len()] = &[
+/// One key for each of the first [`NoteColor::PRESETS`], in palette order. There
+/// are more of these than digits.
+const COLOR_KEYS: &[&str; 10] = &[
     "secondary-alt-1",
     "secondary-alt-2",
     "secondary-alt-3",
     "secondary-alt-4",
     "secondary-alt-5",
     "secondary-alt-6",
+    "secondary-alt-7",
+    "secondary-alt-8",
+    "secondary-alt-9",
+    "secondary-alt-0",
 ];
 
 fn set_color(index: usize) -> Box<dyn Action> {
-    Box::new(SetNoteColor(NoteColor::ALL[index]))
+    Box::new(SetNoteColor(NoteColor::PRESETS[index]))
 }
 
 /// Declares [`ShortcutId`] and [`SHORTCUTS`] from one list, so every id
@@ -340,6 +346,7 @@ shortcut_table! {
     MainPin => Shortcut::new(Scope::Main, Local(AppText::TogglePinNote), &["secondary-p"], unit::<TogglePinNote>),
     MainTile => Shortcut::new(Scope::Main, Core(TextKey::PinAsTile), &["secondary-shift-t"], unit::<OpenAsTile>),
     MainCopy => Shortcut::new(Scope::Main, Core(TextKey::CopyMarkdown), &["secondary-shift-c"], unit::<CopyMarkdown>),
+    MainLink => Shortcut::new(Scope::Main, Local(AppText::LinkToNote), &["secondary-l"], unit::<LinkToNote>),
     MainColor => Shortcut::new(Scope::Main, Local(AppText::NoteColorSeries), COLOR_KEYS, set_color).series(),
     MainImport => Shortcut::new(Scope::Main, Core(TextKey::ImportMarkdown), &["secondary-o"], unit::<ImportMarkdown>),
     MainExport => Shortcut::new(Scope::Main, Core(TextKey::ExportMarkdown), &["secondary-e"], unit::<ExportMarkdown>),
@@ -358,6 +365,7 @@ shortcut_table! {
     TileLessOpaque => Shortcut::new(Scope::Tile, Local(AppText::DecreaseOpacity), &["secondary-alt--"], unit::<DecreaseTileOpacity>),
     TileMarkdown => Shortcut::new(Scope::Tile, Core(TextKey::TileRenderMarkdown), &["secondary-shift-m"], unit::<ToggleTileMarkdown>),
     TileCopy => Shortcut::new(Scope::Tile, Core(TextKey::CopyMarkdown), &["secondary-shift-c"], unit::<CopyMarkdown>),
+    TileLink => Shortcut::new(Scope::Tile, Local(AppText::LinkToNote), &["secondary-l"], unit::<LinkToNote>),
     TileColor => Shortcut::new(Scope::Tile, Local(AppText::NoteColorSeries), COLOR_KEYS, set_color).series(),
     TileDelete => Shortcut::new(Scope::Tile, Core(TextKey::DeleteNote), &["secondary-shift-backspace"], unit::<DeleteActiveNote>),
     TileClose => Shortcut::new(Scope::Tile, Core(TextKey::CloseTile), &["secondary-w"], unit::<CloseWindow>),
@@ -398,10 +406,13 @@ impl ShortcutId {
 }
 
 /// `label (key)` for the color at `index` of the palette, like
-/// [`ShortcutId::hint`]. The keys are the same in every window that shows a
-/// note, and color that note.
+/// [`ShortcutId::hint`], or just the label if it has no key. The keys are the
+/// same in every window that shows a note, and color that note.
 pub fn color_hint(index: usize, label: &str, cx: &App) -> SharedString {
-    keycaps::with_shortcut(label, COLOR_KEYS[index], keycaps::host_os(cx)).into()
+    match COLOR_KEYS.get(index) {
+        Some(keys) => keycaps::with_shortcut(label, keys, keycaps::host_os(cx)).into(),
+        None => label.to_owned().into(),
+    }
 }
 
 /// Registers every row of [`SHORTCUTS`] with the application.
@@ -715,7 +726,7 @@ mod tests {
             }
         }
         assert!(
-            set_color(0).partial_eq(&SetNoteColor(NoteColor::ALL[0])),
+            set_color(0).partial_eq(&SetNoteColor(NoteColor::PRESETS[0])),
             "colors follow the palette order"
         );
     }

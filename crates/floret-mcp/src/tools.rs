@@ -10,7 +10,8 @@
 //! `-32602` (`Invalid params`).
 
 use chrono::{DateTime, Utc};
-use floret_core::model::NoteColor;
+use floret_core::links::MAX_LABEL_CHARS;
+use floret_core::model::{NoteColor, PRESET_NAMES};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -50,7 +51,6 @@ const DESTRUCTIVE_ANNOTATIONS: ToolAnnotations = ToolAnnotations {
     open_world_hint: false,
 };
 
-const COLOR_ENUM: [&str; 6] = ["yellow", "green", "blue", "pink", "purple", "gray"];
 const LAYER_ENUM: [&str; 3] = ["normal", "always-on-top", "desktop"];
 
 /// The query language of [`floret_core::search`], as agents need to know it:
@@ -58,9 +58,19 @@ const LAYER_ENUM: [&str; 3] = ["normal", "always-on-top", "desktop"];
 const SEARCH_SYNTAX: &str = "Structured query; every clause must match (case-insensitive). \
     Words and \"quoted phrases\" match text in the title, body or category. A leading - negates \
     any clause (-draft, -#tag). Filters: #tag or tag:x, color:gray, is:pinned, is:tile, \
-    has:todo (any task), has:open, has:done, cat:x or category:\"my x\" (cat:\"\" is \
-    uncategorized). Quote to search literally: \"-v\" finds the text -v, while -v excludes \
-    every note containing v.";
+    has:todo (any task), has:open, has:done, has:links, links:<id> (linked with that note), \
+    cat:x or category:\"my x\" (cat:\"\" is uncategorized). Quote to search literally: \"-v\" \
+    finds the text -v, while -v excludes every note containing v.";
+
+/// The schema of a [`NoteColor`]. The choices are in the description, not in
+/// `enum` and `pattern`: together they would need `anyOf`, which several
+/// clients do not pass on to their model.
+fn color_schema(what: &str) -> Value {
+    json!({
+        "type": "string",
+        "description": format!("{what} One of {PRESET_NAMES}, or a code such as #7c3aed.")
+    })
+}
 
 /// Returns the tool catalog for `tools/list`.
 ///
@@ -118,12 +128,15 @@ fn dispatch(
         "search_notes" => Ok(run_search_notes(service, arguments)),
         "get_note" => Ok(run_get_note(service, arguments)),
         "list_categories" => Ok(run_list_categories(service, arguments)),
+        "list_links" => Ok(run_list_links(service, arguments)),
         "create_note" => Ok(run_create_note(service, arguments)),
         "update_note" => Ok(run_update_note(service, arguments)),
         "append_note" => Ok(run_append_note(service, arguments)),
         "delete_note" => Ok(run_delete_note(service, arguments)),
         "open_tile" => Ok(run_open_tile(service, arguments)),
         "close_tile" => Ok(run_close_tile(service, arguments)),
+        "link_notes" => Ok(run_link_notes(service, arguments)),
+        "unlink_notes" => Ok(run_unlink_notes(service, arguments)),
         "open_note" => Ok(run_open_note(service, arguments)),
         _ => Err(JsonRpcError::invalid_params(format!(
             "unknown tool: {name}"
@@ -210,6 +223,21 @@ struct OpenTileArgs {
     layer: Option<Layer>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LinkNotesArgs {
+    id: String,
+    target_id: String,
+    label: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnlinkNotesArgs {
+    id: String,
+    target_id: String,
+}
+
 fn run_get_info(service: &McpService, arguments: Value) -> ServiceResult<Value> {
     let _args: EmptyArgs = parse_args(arguments)?;
     to_json_value(service.info()?)
@@ -250,6 +278,11 @@ fn run_get_note(service: &McpService, arguments: Value) -> ServiceResult<Value> 
 fn run_list_categories(service: &McpService, arguments: Value) -> ServiceResult<Value> {
     let _args: EmptyArgs = parse_args(arguments)?;
     to_json_value(service.list_categories()?)
+}
+
+fn run_list_links(service: &McpService, arguments: Value) -> ServiceResult<Value> {
+    let args: IdArgs = parse_args(arguments)?;
+    to_json_value(service.list_links(&args.id)?)
 }
 
 fn run_create_note(service: &McpService, arguments: Value) -> ServiceResult<Value> {
@@ -313,6 +346,16 @@ fn run_close_tile(service: &McpService, arguments: Value) -> ServiceResult<Value
     to_json_value(service.close_tile(&args.id)?)
 }
 
+fn run_link_notes(service: &McpService, arguments: Value) -> ServiceResult<Value> {
+    let args: LinkNotesArgs = parse_args(arguments)?;
+    to_json_value(service.link_notes(&args.id, &args.target_id, args.label.as_deref())?)
+}
+
+fn run_unlink_notes(service: &McpService, arguments: Value) -> ServiceResult<Value> {
+    let args: UnlinkNotesArgs = parse_args(arguments)?;
+    to_json_value(service.unlink_notes(&args.id, &args.target_id)?)
+}
+
 fn run_open_note(service: &McpService, arguments: Value) -> ServiceResult<Value> {
     let args: IdArgs = parse_args(arguments)?;
     to_json_value(service.focus_note(&args.id)?)
@@ -353,6 +396,13 @@ fn id_property_schema() -> Value {
     })
 }
 
+fn target_id_property_schema() -> Value {
+    json!({
+        "type": "string",
+        "description": "Id of the note the link leads to, given like `id`."
+    })
+}
+
 fn if_unmodified_since_schema() -> Value {
     json!({
         "type": "string",
@@ -383,11 +433,7 @@ fn read_only_tools() -> Vec<ToolDefinition> {
                         "type": "string",
                         "description": "Filter by category name. Pass \"\" (empty string) for uncategorized notes only."
                     },
-                    "color": {
-                        "type": "string",
-                        "enum": COLOR_ENUM,
-                        "description": "Filter by stationery color."
-                    },
+                    "color": color_schema("Filter by stationery color."),
                     "pinned": {
                         "type": "boolean",
                         "description": "Filter by pin state."
@@ -459,6 +505,19 @@ fn read_only_tools() -> Vec<ToolDefinition> {
             }),
             annotations: READ_ONLY_ANNOTATIONS,
         },
+        ToolDefinition {
+            name: "list_links",
+            description: "List the notes linked with a note, each with the `direction` of the link as seen from it (outgoing, incoming or both) and the `label`. `origin` is \"stored\" for links made with `link_notes`, and \"text\" for those in the Markdown of a note: `[[Title]]` or `[words](floret://note/<id>)`.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "id": id_property_schema()
+                },
+                "required": ["id"],
+                "additionalProperties": false
+            }),
+            annotations: READ_ONLY_ANNOTATIONS,
+        },
     ]
 }
 
@@ -482,11 +541,7 @@ fn write_tools() -> Vec<ToolDefinition> {
                         "type": "string",
                         "description": "Optional category name (created if new; omit or leave blank for uncategorized)."
                     },
-                    "color": {
-                        "type": "string",
-                        "enum": COLOR_ENUM,
-                        "description": "Stationery color (defaults to the app's configured default)."
-                    },
+                    "color": color_schema("Stationery color (defaults to the app's configured default)."),
                     "pinned": {
                         "type": "boolean",
                         "description": "Pin the note to the top of the sidebar (default: false)."
@@ -520,11 +575,7 @@ fn write_tools() -> Vec<ToolDefinition> {
                         "type": "string",
                         "description": "Move to this category (created if new). Pass \"\" (blank) to make uncategorized."
                     },
-                    "color": {
-                        "type": "string",
-                        "enum": COLOR_ENUM,
-                        "description": "New stationery color."
-                    },
+                    "color": color_schema("New stationery color."),
                     "pinned": {
                         "type": "boolean",
                         "description": "Set pin state."
@@ -604,6 +655,41 @@ fn write_tools() -> Vec<ToolDefinition> {
             annotations: IDEMPOTENT_WRITE_ANNOTATIONS,
         },
         ToolDefinition {
+            name: "link_notes",
+            description: "Link a note to another one, or change the label of that link. Does not change the text or advance `updated_at`.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "id": id_property_schema(),
+                    "target_id": target_id_property_schema(),
+                    "label": {
+                        "type": "string",
+                        "maxLength": MAX_LABEL_CHARS,
+                        "description": format!(
+                            "What the link means, such as \"next\": one line of at most {MAX_LABEL_CHARS} characters. Omit to keep the label of an existing link; pass \"\" (blank) to remove it."
+                        )
+                    }
+                },
+                "required": ["id", "target_id"],
+                "additionalProperties": false
+            }),
+            annotations: IDEMPOTENT_WRITE_ANNOTATIONS,
+        },
+        ToolDefinition {
+            name: "unlink_notes",
+            description: "Remove the link from a note to another one. A link that leads the other way stays; swap the ids to remove it. So does one in the text (`linked_in_text`), which only an edit removes.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "id": id_property_schema(),
+                    "target_id": target_id_property_schema()
+                },
+                "required": ["id", "target_id"],
+                "additionalProperties": false
+            }),
+            annotations: IDEMPOTENT_WRITE_ANNOTATIONS,
+        },
+        ToolDefinition {
             name: "open_note",
             description: "Select a note in the running Floret app and raise its main window. Returns code \"app_not_running\" when no running app is reachable.",
             input_schema: json!({
@@ -653,7 +739,7 @@ mod tests {
         let rw_names: Vec<&str> = list(&rw).tools.into_iter().map(|t| t.name).collect();
         let ro_names: Vec<&str> = list(&ro).tools.into_iter().map(|t| t.name).collect();
 
-        assert_eq!(rw_names.len(), 12);
+        assert_eq!(rw_names.len(), 15);
         assert_eq!(
             ro_names,
             vec![
@@ -661,18 +747,23 @@ mod tests {
                 "list_notes",
                 "search_notes",
                 "get_note",
-                "list_categories"
+                "list_categories",
+                "list_links"
             ]
         );
 
-        let refused = call(
-            &ro,
-            json!({"name": "create_note", "arguments": {"body": "nope"}}),
-        )
-        .expect("domain error, not protocol error");
-        assert_eq!(refused["isError"], true);
-        let payload = decode_tool_payload(&refused);
-        assert_eq!(payload["error"]["code"], "read_only");
+        let link = json!({"id": "0193abcd", "target_id": "0193abce"});
+        for (name, arguments) in [
+            ("create_note", json!({"body": "nope"})),
+            ("link_notes", link.clone()),
+            ("unlink_notes", link),
+        ] {
+            let refused = call(&ro, json!({"name": name, "arguments": arguments}))
+                .expect("domain error, not protocol error");
+            assert_eq!(refused["isError"], true);
+            let payload = decode_tool_payload(&refused);
+            assert_eq!(payload["error"]["code"], "read_only");
+        }
     }
 
     #[test]

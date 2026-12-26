@@ -4,6 +4,7 @@
 //! through MCP and one read through the CLI look identical to an agent.
 
 use chrono::{DateTime, Utc};
+use floret_core::links::{LinkDirection, LinkOrigin, LinkedNote};
 use floret_core::model::{Note, NoteColor, NoteId, NoteKind};
 use serde::{Deserialize, Serialize};
 
@@ -167,6 +168,47 @@ pub struct Deleted {
 pub struct TileChanged {
     pub note: NoteSummary,
     pub changed: bool,
+    pub gui_notified: bool,
+}
+
+/// A note at the other end of a link.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LinkRow {
+    pub direction: LinkDirection,
+    pub origin: LinkOrigin,
+    pub label: Option<String>,
+    pub note: NoteSummary,
+}
+
+impl LinkRow {
+    /// `note` is the one that `linked` names.
+    pub fn new(linked: &LinkedNote, note: &Note, short_ids: ShortIds) -> Self {
+        Self {
+            direction: linked.direction,
+            origin: linked.origin,
+            label: linked.label.clone(),
+            note: NoteSummary::new(note, short_ids),
+        }
+    }
+}
+
+/// Result of `list_links`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LinkList {
+    pub note: NoteSummary,
+    pub links: Vec<LinkRow>,
+    pub total: usize,
+}
+
+/// Result of `link_notes` and `unlink_notes`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LinkChanged {
+    /// The note the link starts at.
+    pub note: NoteSummary,
+    pub target: NoteSummary,
+    pub changed: bool,
+    /// Whether the text of the note links to the target, which only an edit changes.
+    pub linked_in_text: bool,
     pub gui_notified: bool,
 }
 

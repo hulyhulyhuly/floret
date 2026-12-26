@@ -1,16 +1,18 @@
 //! Note and category commands that need a window (file dialogs, confirmation
 //! dialogs, menus). Shared by the main window, tiles and quick notes.
 
+use floret_core::config::MAX_OWN_COLORS;
 use floret_core::i18n::TextKey;
+use floret_core::links::markdown_link;
 use floret_core::model::{Note, NoteColor, NoteId};
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
-use gpui_kit::component::{Icon, Sizable as _, Size, WindowExt as _};
+use gpui_kit::component::{Icon, Sizable as _, Size, WindowExt as _, h_flex};
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Div, InteractiveElement as _, ParentElement as _,
-    SharedString, Styled as _, Window, div, px,
+    Pixels, SharedString, Styled as _, Window, div, px,
 };
 
 use floret_platform::window_ext::WindowCapabilities;
@@ -19,8 +21,12 @@ use crate::assets::Lucide;
 use crate::state::{AppEvent, FloretAppGlobal, TileLayer};
 use crate::text::{AppText, tr, tr_app, tr_fmt};
 use crate::theme::ui_rems;
+use crate::views::color_editor::open_color_editor;
+use crate::views::color_palette::{ColorTarget, own_colors};
 use crate::views::history::open_version_history;
-use crate::views::widgets::{export_file_name, markdown_open_dialog, markdown_save_dialog};
+use crate::views::widgets::{
+    color_dot, export_file_name, markdown_open_dialog, markdown_save_dialog,
+};
 
 /// Asks for confirmation, then moves the note to the trash.
 pub fn confirm_delete_note(id: NoteId, window: &mut Window, cx: &mut App) {
@@ -114,7 +120,28 @@ pub fn copy_text(text: &str, cx: &mut App) {
     state.update(cx, |state, cx| state.toast(message, false, cx));
 }
 
-/// The note context menu: pin, tile, color, category, history, export, delete.
+/// Puts a link to the note on the clipboard, to be pasted into another one.
+pub fn copy_link(id: NoteId, cx: &mut App) {
+    let state = FloretAppGlobal::state(cx).read(cx);
+    if let Some(note) = state.note(id) {
+        let title = note.display_title(tr(cx, TextKey::Untitled));
+        copy_text(&markdown_link(id, &title), cx);
+    }
+}
+
+/// Lets the user choose what to link the note to, in the main window.
+pub fn request_link_picker(id: NoteId, cx: &mut App) {
+    let state = FloretAppGlobal::state(cx);
+    // The menu that this is chosen from gives the focus back first, which the list of
+    // notes needs.
+    cx.defer(move |cx| {
+        state.update(cx, |state, cx| {
+            state.request(AppEvent::RequestLinkPicker(id), cx);
+        });
+    });
+}
+
+/// The note context menu: pin, tile, color, category, links, history, export, delete.
 pub fn note_menu(
     menu: PopupMenu,
     id: NoteId,
@@ -179,24 +206,23 @@ pub fn note_menu(
             tr(cx, TextKey::ColorLabel),
             window,
             cx,
-            move |menu, _, cx| {
-                NoteColor::ALL.into_iter().fold(menu, |menu, color| {
-                    menu.item(
-                        PopupMenuItem::new(tr(cx, TextKey::from(color)))
-                            .checked(color == current_color)
-                            .on_click(move |_, _, cx| {
-                                let state = FloretAppGlobal::state(cx);
-                                state.update(cx, |state, cx| state.set_note_color(id, color, cx));
-                            }),
-                    )
-                })
-            },
+            move |menu, window, cx| color_items(menu, id, current_color, window, cx),
         )
         .submenu(
             tr(cx, TextKey::MoveToCategory),
             window,
             cx,
             move |menu, window, cx| category_items(menu, id, &current_category, window, cx),
+        )
+        .separator()
+        .item(
+            PopupMenuItem::new(tr_app(cx, AppText::LinkToNote))
+                .icon(Icon::new(Lucide::Link))
+                .on_click(move |_, _, cx| request_link_picker(id, cx)),
+        )
+        .item(
+            PopupMenuItem::new(tr_app(cx, AppText::CopyLink))
+                .on_click(move |_, _, cx| copy_link(id, cx)),
         )
         .separator()
         .item(
@@ -248,8 +274,54 @@ pub fn category_button(note: &Note, size: Size, cx: &App) -> Div {
         )
 }
 
+/// How high the menu can get in `window`, for one that scrolls if that is not
+/// enough: menus keep 8 px off the window's edges and have a border.
+fn max_menu_height(window: &Window) -> Pixels {
+    window.viewport_size().height - px(18.)
+}
+
+/// The ready-made colors, those the user made and a way to make another one.
+fn color_items(
+    menu: PopupMenu,
+    id: NoteId,
+    current: NoteColor,
+    window: &Window,
+    cx: &App,
+) -> PopupMenu {
+    let target = ColorTarget::Note(id);
+    let item = |color: NoteColor| {
+        let name: SharedString = match color {
+            NoteColor::Custom(code) => code.to_string().into(),
+            preset => tr(cx, preset.into()).into(),
+        };
+        let label = name.clone();
+        PopupMenuItem::element(move |_, cx| {
+            h_flex()
+                .gap_2()
+                .child(color_dot(color, ui_rems(10.), cx))
+                .child(label.clone())
+        })
+        .accessibility_label(name)
+        .checked(color == current)
+        .on_click(move |_, _, cx| target.set_color(color, cx))
+    };
+    let menu = menu.scrollable(true).max_h(max_menu_height(window));
+    let menu = NoteColor::PRESETS
+        .into_iter()
+        .fold(menu, |menu, color| menu.item(item(color)))
+        .separator();
+    own_colors(current, MAX_OWN_COLORS, cx)
+        .into_iter()
+        .fold(menu, |menu, own| menu.item(item(NoteColor::Custom(own))))
+        .item(
+            PopupMenuItem::new(tr_app(cx, AppText::CustomColorMenu))
+                .icon(Icon::new(Lucide::Palette))
+                .on_click(move |_, window, cx| open_color_editor(target, window, cx)),
+        )
+}
+
 /// "Uncategorized" and every category, the note's current one checked, then
-/// a way to add one. Scrolls once the window is too low for them all.
+/// a way to add one.
 fn category_items(
     menu: PopupMenu,
     id: NoteId,
@@ -266,8 +338,7 @@ fn category_items(
         .collect();
     let menu = menu
         .scrollable(true)
-        // Menus keep 8 px off the window's edges and have a border.
-        .max_h(window.viewport_size().height - px(18.))
+        .max_h(max_menu_height(window))
         .item(
             PopupMenuItem::new(tr(cx, TextKey::Uncategorized))
                 .checked(current.is_empty())

@@ -59,6 +59,10 @@ and see [Install](#install) for what to do with it.
 - **GitHub Alerts**: `> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`,
   `> [!WARNING]` and `> [!CAUTION]` render as tinted callouts with an icon and
   a localized title.
+- **Links between notes**: write `[[Title of a note]]`, or `[[Title|other words]]`,
+  or paste what *Copy Link* in the menu of a note gives you, which keeps leading there
+  when the title changes. `Ctrl/Cmd+L` links a note to any other one without a change
+  to its text. The status bar shows the linked notes, in both directions.
 - **Command palette / quick switcher** (`Ctrl/Cmd+J`): fuzzy search over notes
   and built-in commands. Start with `>` to list commands only.
 - **Task progress badges**: notes with checklists show how many tasks are done,
@@ -80,10 +84,15 @@ and see [Install](#install) for what to do with it.
 - **Desktop tiles**: any note can open in its own small window with a compact
   drag header. It shows the live title, the note's color, layer toggles, *open
   in main window* and *close*.
-- **Floral stationery palette**: six paper colors (Buttercup, Sage leaf,
-  Forget-me-not, Cherry blossom, Lavender and Pebble linen), each with light
-  and dark variants. Tiles and quick notes show the color as a single dot: rest
-  the pointer on it, or click it, to pick another one.
+- **Floral stationery palette**: twelve paper colors, from Buttercup and Sage
+  leaf to Poppy and Lily of the valley, each with light and dark variants. Tiles
+  and quick notes show the color as a single dot: rest the pointer on it, or
+  click it, to pick another one.
+- **Your own colors**: the + in every palette opens a window with sliders for
+  hue, saturation and lightness, and a field for the color code. Text stays
+  readable on any color, in light and in dark windows, and the colors you make
+  stay in the palette. *Settings → Appearance → Paper Tint* makes all papers
+  paler or stronger.
 - **Translucency**: tile opacity is adjustable from 40 % to 100 %.
 - **Window layers**: keep a tile *always on top*, or *pin it to the desktop*
   beneath your other windows (Windows and macOS, see [Platform support](#platform-support)).
@@ -97,6 +106,13 @@ and see [Install](#install) for what to do with it.
 - **Quick notes**: a small capture window, opened from the tray, a global
   shortcut or `Ctrl/Cmd+Shift+N`, with the note's color and category in its
   header. A quick note you leave empty is discarded when its window closes.
+- **Experiments** (off until you switch them on under *Settings → Desktop Tiles*):
+  - *Links between tiles*: drag the link icon at the bottom of a tile onto another
+    one. Linked tiles light up together and open each other, and the menu of the
+    icon gathers them side by side. A rolled-up tile has a badge with the number of
+    its links instead.
+  - *Snapping tiles*: a tile that you let go near another one, or near the edge of
+    the screen, lines up with it.
 
 ### Local-first, plain-file storage
 
@@ -154,7 +170,9 @@ and see [Install](#install) for what to do with it.
   (`zh-CN`). The language follows the OS by default and can be overridden in
   Settings. Every UI string is checked at compile time to exist in all three
   languages.
-- **Light, dark or follow-the-system** theme.
+- **Two themes**, each light, dark or following the system: *Floret*, and
+  *Kohaku Gems* with warm stone colors, gem accents, papers of its own, and the
+  fonts Inter and JetBrains Mono.
 - **Interface scaling (75 %–200 %)** and **custom interface / editor fonts** in
   *Settings → Appearance*, with live `Ctrl/Cmd+=`, `-` and `0` zoom shortcuts
   for high-DPI and 4K displays.
@@ -188,6 +206,8 @@ These are deliberate choices, not oversights:
 | Tile *always on top* | ✅ | ✅ | ❌ | ❌ |
 | Tile *pinned to desktop* | ✅ | ✅ | ❌ | ❌ |
 | Tiles hidden from taskbar | ✅ | ✅ ¹ | ❌ | ❌ |
+| Linking tiles (experimental) | ✅ | ✅ | ✅ in the menu | ✅ in the menu |
+| Gathering and snapping tiles (experimental) | ✅ | ✅ | ❌ | ❌ |
 | System tray | ✅ | ✅ menu bar | ✅ SNI ² | ✅ SNI ² |
 | Global shortcuts | ✅ | ✅ | ✅ | ⚠️ XWayland focus only ³ |
 | Launch at login | ✅ `HKCU\…\Run` | ✅ LaunchAgent | ✅ XDG autostart | ✅ XDG autostart |
@@ -506,11 +526,13 @@ of them. Matching ignores case. The same syntax works in
 | `"buy milk"` | contain the exact phrase |
 | `-draft`, `-"old plan"`, `-#tag` | do not match the clause after the `-` |
 | `#rust`, `tag:rust`, `tag:"my tag"` | have this tag (whole name) |
-| `color:blue` | have this paper color: `yellow`, `green`, `blue`, `pink`, `purple` or `gray` |
+| `color:blue` | have this paper color: `yellow`, `green`, `blue`, `pink`, `purple`, `gray`, `orange`, `teal`, `indigo`, `red`, `brown`, `white`, or the code of your own, such as `color:#7c3aed` |
 | `is:pinned` | are pinned |
 | `is:tile` | are open as a desktop tile |
 | `has:todo` | have any task item |
 | `has:open` / `has:done` | have an unchecked / a checked task item |
+| `has:links` | are linked with another note, in either direction |
+| `links:01a2b31f` | are linked with the note of this id (or a unique prefix of at least 4 digits) |
 | `cat:work`, `category:"my work"` | are in this category (whole name) |
 | `cat:""` | have no category |
 
@@ -543,6 +565,7 @@ EOF
 floret-cli task list <id-or-prefix> --json
 floret-cli task toggle <id-or-prefix> 0 --if-unmodified-since <updated_at> --json
 floret-cli tile open <id-or-prefix> --layer always-on-top --json
+floret-cli link add <id-or-prefix> <target-id-or-prefix> --label next --json
 
 # Run as a stdio MCP server; AI tools do this themselves
 floret-cli mcp [--read-only]
@@ -557,6 +580,8 @@ floret-cli mcp [--read-only]
   note that was edited since you read it. An editor in the app with unsaved text
   still wins over a change made elsewhere (see
   [Cross-process concurrency](docs/ARCHITECTURE.md#cross-process-concurrency)).
+- **Links between notes**: `link list` shows those in both directions, and also those
+  in the text of notes. `link add` and `link remove` leave the text alone.
 
 **[docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md)** describes the setup of each AI tool
 and compares the CLI with the MCP server.
@@ -586,7 +611,9 @@ view the full in-app shortcut reference in *Settings → Shortcuts*.
 | `Ctrl/Cmd+P` | Pin or unpin note | Main window |
 | `Ctrl/Cmd+Shift+T` | Open or close note as a desktop tile | Main window |
 | `Ctrl/Cmd+Shift+C` | Copy Markdown | Main window, tile, quick note |
-| `Ctrl/Cmd+Alt+1`–`6` | Change note paper color | Main window, tile, quick note |
+| `Ctrl/Cmd+L` | Link to a note, or take the link back | Main window, tile |
+| `Ctrl/Cmd`+click | Follow a link to a note in the other kind of window | Main window, tile |
+| `Ctrl/Cmd+Alt+1`–`9`, `0` | Change note paper color (the first ten in the palette) | Main window, tile, quick note |
 | `Ctrl/Cmd+O` / `Ctrl/Cmd+E` | Import / export Markdown | Main window |
 | `Ctrl/Cmd+Shift+Backspace` | Move note to the trash | Main window, tile |
 | `Ctrl/Cmd+W` | Close window | Main window, tile, quick note |

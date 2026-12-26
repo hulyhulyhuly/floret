@@ -21,12 +21,12 @@
 //!   that `floret_core::markdown::toggle_task_checkbox` expects.
 
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use floret_core::storage::{IMAGES_DIR_NAME, MAX_IMAGE_BYTES, is_safe_image_file_name};
+use floret_core::url::{percent_decode, percent_encode};
 use gpui_kit::component::text::{MarkdownExtensions, TaskToggleEvent, TextView, TextViewStyle};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
@@ -38,6 +38,7 @@ use markdown::mdast::Node;
 
 use crate::assets::Lucide;
 use crate::text::{AppText, tr_app};
+use crate::theme::quote_line;
 
 /// Called with the index of the clicked task checkbox, in document order.
 pub type TaskToggleHandler = Arc<dyn Fn(usize, &mut Window, &mut App) + Send + Sync>;
@@ -225,6 +226,7 @@ impl PreparedMarkdown {
         raw_html: bool,
         on_toggle_task: Option<TaskToggleHandler>,
         window: &Window,
+        cx: &App,
     ) -> TextView {
         // Installed for every note, not only ones with local images: the
         // resolver is what keeps any other `file:` URL from being loaded.
@@ -232,6 +234,10 @@ impl PreparedMarkdown {
         let mut view = TextView::markdown(id, rendered.text.clone())
             .markdown_extensions(floret_markdown_extensions(raw_html))
             .style(text_view_style(window))
+            .blockquote_style(StyleRefinement {
+                border_color: quote_line(cx),
+                ..StyleRefinement::default()
+            })
             .selectable(true)
             .image_source(image_resolver(
                 self.local_images.clone(),
@@ -513,46 +519,20 @@ fn task_offsets(text: &str) -> (Vec<usize>, Vec<usize>) {
 /// never ends a Markdown destination or an HTML attribute early.
 pub fn path_to_file_url(path: &str) -> String {
     let normalized = path.replace('\\', "/");
-    let mut url = String::with_capacity(normalized.len() + 8);
-    if normalized.starts_with("//") {
-        url.push_str("file:"); // UNC: //server/share → file://server/share
+    let start = if normalized.starts_with("//") {
+        "file:" // UNC: //server/share → file://server/share
     } else if normalized.starts_with('/') {
-        url.push_str("file://");
+        "file://"
     } else {
-        url.push_str("file:///"); // Drive path: C:/… → file:///C:/…
-    }
-    for byte in normalized.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-._~/:".contains(&byte) {
-            url.push(char::from(byte));
-        } else {
-            // Writing into a String cannot fail.
-            let _ = write!(url, "%{byte:02X}");
-        }
-    }
-    url
+        "file:///" // Drive path: C:/… → file:///C:/…
+    };
+    format!("{start}{}", percent_encode(&normalized, "/:"))
 }
 
 /// Whether `url` uses the `file:` scheme (in any letter case).
 fn is_file_url(url: &str) -> bool {
     url.get(..5)
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"))
-}
-
-fn percent_decode(text: &str) -> Option<String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let hex = text.get(i + 1..i + 3)?;
-            out.push(u8::from_str_radix(hex, 16).ok()?);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok()
 }
 
 // ----- Image loading -----------------------------------------------------------
@@ -747,7 +727,7 @@ mod tests {
             let text_size = note_text_size(state.read(cx).config());
             let markdown = self
                 .0
-                .view("page-markdown", false, None, window)
+                .view("page-markdown", false, None, window, cx)
                 .text_size(text_size);
             div().child(div().debug_selector(|| "page".into()).child(markdown))
         }

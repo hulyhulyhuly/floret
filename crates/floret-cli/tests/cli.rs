@@ -584,6 +584,179 @@ fn notifies_running_primary_over_ipc_and_reports_absent_app_for_open() {
 }
 
 #[test]
+fn links_can_be_added_listed_and_removed() {
+    let data = tempfile::tempdir().expect("data");
+    let key = format!(
+        "floret-cli-link-{}",
+        &uuid::Uuid::now_v7().simple().to_string()[..12]
+    );
+    let base = [
+        "--data-dir",
+        data.path().to_str().expect("utf8 path"),
+        "--instance-key",
+        &key,
+    ];
+    let run = |args: &[&str]| run_cli(&[&base[..], args].concat(), None);
+    let run_json = |args: &[&str]| json_stdout(&run(&[&["--json"], args].concat()));
+    let link = |args: &[&str]| run_json(&[&["link"], args].concat());
+    let refused = |args: &[&str]| -> (Option<i32>, Value) {
+        let out = run(&[&["--json", "link"], args].concat());
+        let error: Value = serde_json::from_slice(&out.stderr).expect("json stderr");
+        (out.status.code(), error["error"]["code"].clone())
+    };
+
+    let [idea, plan] = ["Idea", "Plan"].map(|body| {
+        let created = run_json(&["note", "create", "--body", body]);
+        created["note"]["id"].as_str().expect("id").to_owned()
+    });
+    let summary = |id: &str| {
+        let mut note = run_json(&["note", "get", id]);
+        note.as_object_mut().expect("object").remove("body");
+        note
+    };
+    let (idea_note, plan_note) = (summary(&idea), summary(&plan));
+    let short = |note: &Value| note["short_id"].as_str().expect("short_id").to_owned();
+    let (idea_short, plan_short) = (short(&idea_note), short(&plan_note));
+    let result = |changed: bool, gui_notified: bool| {
+        json!({
+            "note": idea_note,
+            "target": plan_note,
+            "changed": changed,
+            "linked_in_text": false,
+            "gui_notified": gui_notified,
+        })
+    };
+
+    assert_eq!(stdout_str(&run(&["link", "list", &idea])), "No links.\n");
+    assert_eq!(
+        link(&["add", &idea_short, &plan_short]),
+        result(true, false)
+    );
+
+    // A running app is told only if something changed.
+    let (guard, rx) = NativeInstanceGuard::acquire_with_key(&key).expect("acquire primary");
+    let rx = rx.expect("primary receiver");
+    assert_eq!(link(&["add", &idea, &plan]), result(false, false));
+    assert_eq!(
+        link(&["add", &idea, &plan, "--label", "-next"]),
+        result(true, true)
+    );
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(2)).expect("reload"),
+        InstanceMessage::Reload
+    );
+    assert!(rx.try_recv().is_err(), "nothing else was sent");
+    drop((guard, rx));
+
+    assert_eq!(
+        link(&["list", &idea]),
+        json!({
+            "note": idea_note,
+            "links": [{
+                "direction": "outgoing",
+                "origin": "stored",
+                "label": "-next",
+                "note": plan_note,
+            }],
+            "total": 1,
+        }),
+        "the notes themselves, with their `updated_at`, are as before"
+    );
+    let table = stdout_str(&run(&["link", "list", &plan]));
+    let row = table.lines().nth(1).expect("row");
+    assert_eq!(
+        row.split_whitespace().collect::<Vec<_>>(),
+        [idea_short.as_str(), "incoming", "-next", "Idea"]
+    );
+
+    // The link starts at the idea, so the plan has none to remove.
+    let reversed = run(&["link", "remove", &plan, &idea]);
+    assert!(reversed.status.success());
+    let text = stdout_str(&reversed);
+    assert!(text.starts_with("not linked"), "{text}");
+    assert!(
+        text.contains(&format!("`link remove {idea_short} {plan_short}`")),
+        "{text}"
+    );
+    assert_eq!(link(&["remove", &idea, &plan]), result(true, false));
+    assert_eq!(link(&["remove", &idea, &plan]), result(false, false));
+
+    let invalid = (Some(2), json!("invalid_input"));
+    assert_eq!(refused(&["add", &idea, &idea]), invalid);
+    let long = "x".repeat(33);
+    assert_eq!(refused(&["add", &idea, &plan, "--label", &long]), invalid);
+    let unknown = uuid::Uuid::now_v7().to_string();
+    let not_found = (Some(3), json!("not_found"));
+    assert_eq!(refused(&["add", &idea, &unknown]), not_found);
+    assert_eq!(refused(&["list", &unknown]), not_found);
+    // Ids start with the time, so those of new notes begin alike.
+    let ambiguous = (Some(3), json!("ambiguous"));
+    assert_eq!(refused(&["remove", &idea, &plan[..4]]), ambiguous);
+
+    // What the text says, only the text can take back.
+    run_json(&["note", "update", &idea, "--body", "Idea for [[plan]]"]);
+    let table = stdout_str(&run(&["link", "list", &idea]));
+    assert!(table.contains("(in the text)"), "{table}");
+    let listed = link(&["list", &plan])["links"][0].clone();
+    assert_eq!(
+        [&listed["direction"], &listed["origin"], &listed["label"]],
+        [&json!("incoming"), &json!("text"), &Value::Null]
+    );
+    let not_removed = link(&["remove", &idea, &plan]);
+    assert_eq!(
+        (&not_removed["changed"], &not_removed["linked_in_text"]),
+        (&json!(false), &json!(true))
+    );
+    let text = stdout_str(&run(&["link", "remove", &idea, &plan]));
+    let hint = format!("the text of {idea_short} links to {plan_short}");
+    assert!(text.contains(&hint), "{text}");
+    let found = |query: &str| -> Vec<Value> {
+        let found = run_json(&["note", "search", query]);
+        let notes = found["notes"].as_array().expect("notes");
+        notes.iter().map(|note| note["id"].clone()).collect()
+    };
+    assert_eq!(found("has:links").len(), 2);
+    assert_eq!(found(&format!("links:{idea}")), [json!(plan)]);
+    assert_eq!(found("-has:links"), [] as [Value; 0]);
+
+    link(&["add", &idea, &plan]);
+    run_json(&["note", "delete", &plan, "--permanent"]);
+    assert_eq!(link(&["list", &idea])["links"], json!([]));
+}
+
+/// A link to a deleted note stays, as the note may come back from the trash, until
+/// somebody changes the links of the note.
+#[test]
+fn changing_links_drops_those_to_deleted_notes() {
+    let data = tempfile::tempdir().expect("data");
+    let base = [
+        "--data-dir",
+        data.path().to_str().expect("utf8 path"),
+        "--no-notify",
+        "--json",
+    ];
+    let run = |args: &[&str]| json_stdout(&run_cli(&[&base[..], args].concat(), None));
+    let [idea, plan, log] = ["Idea", "Plan", "Log"].map(|body| {
+        let created = run(&["note", "create", "--body", body]);
+        created["note"]["id"].as_str().expect("id").to_owned()
+    });
+    let metadata = data.path().join("meta").join(format!("{idea}.json"));
+    let stored = || -> usize {
+        let text = std::fs::read_to_string(&metadata).expect("metadata");
+        let metadata: Value = serde_json::from_str(&text).expect("json");
+        metadata["links"].as_array().map_or(0, Vec::len)
+    };
+
+    run(&["link", "add", &idea, &plan]);
+    run(&["note", "delete", &plan, "--permanent"]);
+    assert_eq!(stored(), 1);
+    run(&["link", "add", &idea, &log]);
+    assert_eq!(stored(), 1);
+    run(&["link", "remove", &idea, &log]);
+    assert_eq!(stored(), 0);
+}
+
+#[test]
 fn clap_usage_error_respects_json_flag() {
     let out = run_cli(&["--json", "note", "--no-such-flag"], None);
     assert_eq!(out.status.code(), Some(2));
@@ -655,7 +828,7 @@ fn mcp_subcommand_speaks_stdio_jsonrpc_and_persists_notes() {
     assert_eq!(lines[0]["result"]["protocolVersion"], "2025-06-18");
 
     let tools = lines[1]["result"]["tools"].as_array().expect("tools");
-    assert_eq!(tools.len(), 12);
+    assert_eq!(tools.len(), 15);
 
     assert!(lines[2]["result"].get("isError").is_none());
     let created: Value = serde_json::from_str(
@@ -672,7 +845,7 @@ fn mcp_subcommand_speaks_stdio_jsonrpc_and_persists_notes() {
         "# From CLI MCP\n\n- [ ] verify disk persistence\n"
     );
 
-    // Read-only mode exposes only the 5 read-only tools.
+    // Read-only mode exposes only the 6 read-only tools.
     let ro_req = format!(
         "{}\n",
         json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
@@ -688,7 +861,7 @@ fn mcp_subcommand_speaks_stdio_jsonrpc_and_persists_notes() {
             .as_array()
             .expect("ro tools")
             .len(),
-        5
+        6
     );
 }
 

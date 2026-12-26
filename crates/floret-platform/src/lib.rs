@@ -20,6 +20,7 @@ pub mod console;
 pub mod environment;
 pub mod hotkey;
 pub mod locale;
+pub mod placement;
 pub mod reopen;
 pub mod single_instance;
 pub mod tray;

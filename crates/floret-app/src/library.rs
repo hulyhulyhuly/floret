@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
+use floret_core::links::{FoundNote, LinkGraph, LinkTarget, LinkedNote};
 use floret_core::model::{
     CategoryName, Note, NoteColor, NoteGeometry, NoteId, NoteKind, display_order,
 };
@@ -60,6 +61,8 @@ pub struct NoteLibrary {
     /// Cached `(tag, count)` pairs across every note, sorted by count
     /// descending and then tag name ascending.
     tags: Vec<(String, usize)>,
+    /// The links between `notes`, also those in their texts.
+    links: LinkGraph,
     /// Set while the data folder is copied elsewhere: a write now would land
     /// in the folder being left behind, so every mutation fails with
     /// [`CoreError::DataDirBusy`] instead (editors keep such text unsaved and
@@ -77,6 +80,7 @@ impl NoteLibrary {
             notes: Vec::new(),
             categories: Vec::new(),
             tags: Vec::new(),
+            links: LinkGraph::default(),
             read_only: false,
             pending: PendingChanges::default(),
         };
@@ -112,6 +116,7 @@ impl NoteLibrary {
         self.categories = categories;
         if changed {
             self.refresh_tags();
+            self.refresh_links();
         }
         Ok(changed)
     }
@@ -145,9 +150,24 @@ impl NoteLibrary {
         let parsed = SearchQuery::parse(query);
         self.notes
             .iter()
-            .filter(|note| filter.matches(note) && parsed.matches(note))
+            .filter(|note| filter.matches(note) && parsed.matches(note, &self.links))
             .map(|note| note.id)
             .collect()
+    }
+
+    /// Every note that is linked with `id`, as seen from there.
+    pub fn linked_with(&self, id: NoteId) -> &[LinkedNote] {
+        self.links.linked_with(id)
+    }
+
+    /// The note that a link in the text of `source` leads to.
+    pub fn find_linked(&self, target: &LinkTarget, source: NoteId) -> FoundNote {
+        self.links.find(target, source, &self.notes)
+    }
+
+    /// Changes whenever [`Self::find_linked`] may answer something else than before.
+    pub fn links_version(&self) -> u64 {
+        self.links.version()
     }
 
     /// How many notes `filter` shows when nothing is searched.
@@ -172,6 +192,7 @@ impl NoteLibrary {
         }
         self.insert_sorted(note.clone());
         self.refresh_tags();
+        self.refresh_links();
         Ok(note)
     }
 
@@ -238,6 +259,41 @@ impl NoteLibrary {
     pub fn toggle_pinned(&mut self, id: NoteId) -> Result<bool> {
         let pinned = self.require(id)?.pinned;
         self.set_pinned(id, !pinned)
+    }
+
+    /// Links `source` to `target`. Links are not part of the text, so
+    /// `updated_at` is kept.
+    pub fn link_notes(&mut self, source: NoteId, target: NoteId) -> Result<bool> {
+        self.require(target)?;
+        let gone = self.deleted_targets(source)?;
+        // Says what is wrong before the store is asked: `modify` cannot.
+        let mut preview = self.require(source)?.clone();
+        preview.forget_links(|id| gone.contains(&id));
+        preview.link_to(target, None)?;
+        self.modify(source, |note| {
+            note.forget_links(|id| gone.contains(&id));
+            note.link_to(target, None).unwrap_or(false)
+        })
+    }
+
+    pub fn unlink_notes(&mut self, source: NoteId, target: NoteId) -> Result<bool> {
+        let gone = self.deleted_targets(source)?;
+        self.modify(source, |note| {
+            note.forget_links(|id| gone.contains(&id));
+            note.unlink_from(target)
+        })
+    }
+
+    /// The notes that `source` links to and that no longer exist. One that merely
+    /// cannot be read, or has not been seen here yet, does exist.
+    fn deleted_targets(&self, source: NoteId) -> Result<Vec<NoteId>> {
+        let links = &self.require(source)?.links;
+        let is_deleted = |id: &NoteId| {
+            self.note(*id).is_none()
+                && matches!(self.store.load(*id), Err(CoreError::NoteNotFound(_)))
+        };
+        let targets = links.iter().map(|link| link.target);
+        Ok(targets.filter(is_deleted).collect())
     }
 
     /// While the store is busy the flag is kept and written by
@@ -436,6 +492,7 @@ impl NoteLibrary {
         }
         self.insert_sorted(note.clone());
         self.refresh_tags();
+        self.refresh_links();
         Ok(note)
     }
 
@@ -467,6 +524,7 @@ impl NoteLibrary {
         self.notes.retain(|note| note.id != id);
         self.pending.drop_note(id);
         self.refresh_tags();
+        self.refresh_links();
     }
 
     /// Applies `change` to the note *as stored on disk*, under the store's
@@ -513,6 +571,9 @@ impl NoteLibrary {
         if body_changed {
             self.refresh_tags();
         }
+        if changed {
+            self.refresh_links();
+        }
         changed
     }
 
@@ -529,6 +590,8 @@ impl NoteLibrary {
                 to.clone_into(&mut note.category);
             }
         }
+        // Of several notes with the same title, one in the same category is meant.
+        self.refresh_links();
     }
 
     fn refresh_categories(&mut self) -> Result<()> {
@@ -538,6 +601,10 @@ impl NoteLibrary {
 
     fn refresh_tags(&mut self) {
         self.tags = collect_tags(&self.notes);
+    }
+
+    fn refresh_links(&mut self) {
+        self.links.update(&self.notes);
     }
 }
 

@@ -15,7 +15,7 @@ use floret_core::model::{Note, NoteId, ViewMode};
 use floret_core::search::{SearchQuery, toggle_tag_in_query};
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
@@ -24,7 +24,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable,
+    Anchor, AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, ScrollHandle,
     SharedString, Size, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
     div, px, relative,
@@ -32,23 +32,27 @@ use gpui_kit::{
 
 use crate::actions::{
     CloseWindow, CopyMarkdown, DeleteActiveNote, ExportMarkdown, FocusSearch, FocusTitle,
-    ImportMarkdown, MAIN_CONTEXT, NewNote, OpenAsTile, OpenCommandPalette, OpenShortcutsReference,
-    SaveNote, SelectNextNote, SelectPreviousNote, SetEditMode, SetNoteColor, SetPreviewMode,
-    SetSplitMode, ShortcutId, TogglePinNote, ToggleSidebar, color_hint,
+    ImportMarkdown, LinkToNote, MAIN_CONTEXT, NewNote, OpenAsTile, OpenCommandPalette,
+    OpenShortcutsReference, SaveNote, SelectNextNote, SelectPreviousNote, SetEditMode,
+    SetNoteColor, SetPreviewMode, SetSplitMode, ShortcutId, TogglePinNote, ToggleSidebar,
 };
 use crate::assets::Lucide;
 use crate::library::CategoryFilter;
 use crate::state::{AppEvent, AppState, FloretAppGlobal, WindowSlot};
 use crate::text::{AppText, tr, tr_app, tr_app_fmt, tr_fmt};
-use crate::theme::{note_palette_for, ui_rems};
-use crate::views::command_palette::{CommandPalette, CommandPaletteEvent, PaletteCommand};
+use crate::theme::{note_palette_for, sidebar_muted, ui_rems};
+use crate::views::color_palette::{ColorTarget, Swatches};
+use crate::views::command_palette::{
+    CommandPaletteEvent, PaletteCommand, PaletteContent, PaletteOverlay,
+};
 use crate::views::editor::{NoteEditorEvent, NoteEditorPane, SaveStatus};
 use crate::views::history::open_version_history;
 use crate::views::note_actions;
+use crate::views::note_links::{LinkPlace, linked_note_items, toggle_link};
 use crate::views::preview::{MarkdownPreviewPane, PreviewEvent};
 use crate::views::widgets::{
-    blossom_badge, color_dot, color_swatches, empty_state, relative_time, row_excerpt,
-    task_progress_badge, title_bar, title_bar_controls, title_bar_row,
+    blossom_badge, color_dot, empty_state, relative_time, row_excerpt, task_progress_badge,
+    title_bar, title_bar_controls, title_bar_row,
 };
 use crate::views::{centered_window_options, open_in_slot};
 
@@ -163,12 +167,8 @@ pub struct MainWindow {
     sidebar_visible: bool,
     /// Scrolls the note list to a row selected from the keyboard.
     note_list_scroll: ScrollHandle,
-    /// Floating command palette overlay, while open.
-    palette: Option<Entity<CommandPalette>>,
-    /// Focus restored when the command palette closes.
-    palette_return_focus: Option<FocusHandle>,
-    /// Subscription to the active command palette's events.
-    palette_subscription: Option<Subscription>,
+    /// The command palette, or the list of notes to link to, while it is open.
+    palette: Option<PaletteOverlay>,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -301,8 +301,6 @@ impl MainWindow {
             sidebar_visible: true,
             note_list_scroll: ScrollHandle::new(),
             palette: None,
-            palette_return_focus: None,
-            palette_subscription: None,
             focus_handle,
             _subscriptions: subscriptions,
         };
@@ -353,6 +351,9 @@ impl MainWindow {
             }
             AppEvent::Toast { message, is_error } => {
                 self.show_toast(message.clone(), *is_error, cx);
+            }
+            AppEvent::RequestLinkPicker(id) => {
+                self.open_palette(PaletteContent::LinksOf(*id), window, cx);
             }
             AppEvent::FlushEditors
             | AppEvent::LibraryReplaced
@@ -573,44 +574,65 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.palette.is_some() {
-            self.close_palette(true, window, cx);
+        self.open_palette(PaletteContent::NotesAndCommands, window, cx);
+    }
+
+    fn on_link_to_note(&mut self, _: &LinkToNote, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.active_id(cx) {
+            self.open_palette(PaletteContent::LinksOf(id), window, cx);
+        }
+    }
+
+    /// Opens a palette, or closes it if it is the one that is open.
+    fn open_palette(
+        &mut self,
+        content: PaletteContent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let was_open = self.palette.as_ref().map(|palette| palette.content(cx));
+        self.close_palette(true, window, cx);
+        if was_open == Some(content) {
             return;
         }
         // Flush pending edits so the palette searches the latest note text.
         self.commit_title(cx);
         self.editor.update(cx, |editor, cx| editor.flush(cx));
-        self.palette_return_focus = window.focused(cx);
-        let palette = cx.new(|cx| CommandPalette::new(window, cx));
-        let subscription = cx.subscribe_in(&palette, window, Self::on_palette_event);
-        self.palette = Some(palette);
-        self.palette_subscription = Some(subscription);
+        self.palette = Some(PaletteOverlay::open(
+            content,
+            window,
+            cx,
+            Self::on_palette_event,
+        ));
         cx.notify();
     }
 
     fn close_palette(&mut self, restore_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.palette = None;
-        self.palette_subscription = None;
-        let return_focus = self.palette_return_focus.take();
-        if restore_focus {
-            let target = return_focus.unwrap_or_else(|| self.focus_handle.clone());
-            window.focus(&target, cx);
+        if let Some(palette) = self.palette.take() {
+            if restore_focus {
+                palette.return_focus(&self.focus_handle, window, cx);
+            }
+            cx.notify();
         }
-        cx.notify();
     }
 
     fn on_palette_event(
         &mut self,
-        _: &Entity<CommandPalette>,
         event: &CommandPaletteEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let content = self.palette.as_ref().map(|palette| palette.content(cx));
         match *event {
             CommandPaletteEvent::Dismiss => {
                 self.close_palette(true, window, cx);
             }
             CommandPaletteEvent::SelectNote(id) => {
+                if let Some(PaletteContent::LinksOf(source)) = content {
+                    self.close_palette(true, window, cx);
+                    toggle_link(source, id, true, cx);
+                    return;
+                }
                 self.close_palette(false, window, cx);
                 self.app
                     .update(cx, |state, cx| state.set_active_note(Some(id), cx));
@@ -663,6 +685,14 @@ impl MainWindow {
             PaletteCommand::CopyMarkdown => {
                 self.on_copy(&CopyMarkdown, window, cx);
             }
+            PaletteCommand::LinkToNote => {
+                self.on_link_to_note(&LinkToNote, window, cx);
+            }
+            PaletteCommand::CopyLink => {
+                if let Some(id) = self.active_id(cx) {
+                    note_actions::copy_link(id, cx);
+                }
+            }
             PaletteCommand::ImportMarkdown => {
                 self.on_import(&ImportMarkdown, window, cx);
             }
@@ -697,6 +727,11 @@ impl MainWindow {
             }
             PaletteCommand::Zoom(step) => {
                 self.app.update(cx, |state, cx| state.zoom(step, cx));
+            }
+            PaletteCommand::SetColorTheme(color_theme) => {
+                self.app.update(cx, |state, cx| {
+                    state.change_config(|config| config.color_theme = color_theme, cx)
+                });
             }
             PaletteCommand::SetTheme(preference) => {
                 let mut config = self.app.read(cx).config().clone();
@@ -956,6 +991,7 @@ impl MainWindow {
             .map(|(filter, ..)| state.count_in(filter))
             .collect();
         let theme = cx.theme().clone();
+        let muted = sidebar_muted(&theme);
 
         let header = h_flex()
             .px_3()
@@ -967,7 +1003,7 @@ impl MainWindow {
                 div()
                     .text_xs()
                     .font_semibold()
-                    .text_color(theme.muted_foreground)
+                    .text_color(muted)
                     .child(tr(cx, TextKey::Categories)),
             )
             .child(
@@ -1004,14 +1040,9 @@ impl MainWindow {
                                 .text_color(theme.sidebar_accent_foreground)
                         })
                         .hover(|this| this.bg(theme.list_hover))
-                        .child(Icon::new(icon).small().text_color(theme.muted_foreground))
+                        .child(Icon::new(icon).small().text_color(muted))
                         .child(div().flex_1().min_w_0().truncate().child(label))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(count.to_string()),
-                        )
+                        .child(div().text_xs().text_color(muted).child(count.to_string()))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let filter = filter.clone();
                             this.app
@@ -1074,12 +1105,13 @@ impl MainWindow {
             (state.tags(), parsed)
         };
         let theme = cx.theme().clone();
+        let muted = sidebar_muted(&theme);
 
         let header = h_flex().px_3().pt_2().pb_1().items_center().child(
             div()
                 .text_xs()
                 .font_semibold()
-                .text_color(theme.muted_foreground)
+                .text_color(muted)
                 .child(tr_app(cx, AppText::Tags)),
         );
 
@@ -1148,7 +1180,7 @@ impl MainWindow {
                 .px_3()
                 .pb_2()
                 .text_xs()
-                .text_color(theme.muted_foreground)
+                .text_color(muted)
                 .child(tr_app(cx, AppText::TagsHint))
                 .into_any_element()
         } else {
@@ -1182,6 +1214,7 @@ impl MainWindow {
         let searching = !state.search_query().trim().is_empty();
         let tiles: Vec<NoteId> = state.windows.tile_windows.keys().copied().collect();
         let theme = cx.theme().clone();
+        let muted = sidebar_muted(&theme);
 
         if notes.is_empty() {
             let message = if searching {
@@ -1270,9 +1303,7 @@ impl MainWindow {
                                     })
                                     .when(note.pinned, |this| {
                                         this.child(
-                                            Icon::new(Lucide::Pin)
-                                                .xsmall()
-                                                .text_color(theme.muted_foreground),
+                                            Icon::new(Lucide::Pin).xsmall().text_color(muted),
                                         )
                                     })
                                     .when(tiles.contains(&id) || note.tile_open, |this| {
@@ -1293,14 +1324,14 @@ impl MainWindow {
                                     div()
                                         .truncate()
                                         .text_xs()
-                                        .text_color(theme.muted_foreground)
+                                        .text_color(muted)
                                         .child(text.excerpt.clone()),
                                 )
                             })
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(theme.muted_foreground)
+                                    .text_color(muted)
                                     .child(relative_time(note.updated_at, cx)),
                             ),
                     )
@@ -1397,16 +1428,17 @@ impl MainWindow {
         let id = note.id;
         let theme = cx.theme().clone();
         let tile_open = self.app.read(cx).windows.tile_windows.contains_key(&id);
-        let colors = color_swatches(
-            note.color,
-            ui_rems(12.),
-            color_hint,
-            cx,
-            move |color, _, cx| {
-                let state = FloretAppGlobal::state(cx);
-                state.update(cx, |state, cx| state.set_note_color(id, color, cx));
-            },
-        );
+        let target = ColorTarget::Note(id);
+        let swatches = Swatches::new(target, note.color, 10., move |choice, window, cx| {
+            target.choose(choice, window, cx);
+        });
+        // Two rows of dots, no higher than the title beside them. The latest of the
+        // user's own colors and the button for another one go at their end.
+        let colors = h_flex()
+            .flex_none()
+            .gap_1()
+            .child(swatches.presets(cx))
+            .child(swatches.own(2, 3, cx));
 
         h_flex()
             .flex_none()
@@ -1499,6 +1531,10 @@ impl MainWindow {
         let theme = cx.theme().clone();
         let state = self.app.read(cx);
         let has_note = state.active_note_id().is_some();
+        let links = state
+            .active_note_id()
+            .map(|id| (id, state.linked_with(id).len()))
+            .filter(|(_, count)| *count > 0 || state.config().tile_links);
         let mode = state.view_mode();
         let status = self.editor.read(cx).status().clone();
         let (status_text, status_color): (SharedString, _) = match &status {
@@ -1538,6 +1574,9 @@ impl MainWindow {
                     )
                 })
             })
+            .when_some(links, |this, (id, count)| {
+                this.child(linked_notes_button(id, count, cx))
+            })
             .child(div().flex_1())
             .when_some(self.toast.as_ref(), |this, toast| {
                 let color = if toast.is_error {
@@ -1573,6 +1612,27 @@ impl MainWindow {
             .children(crate::views::updates::status_bar_hint(cx))
             .child(tr(cx, TextKey::from(mode)))
     }
+}
+
+/// How many notes `id` is linked with, and a menu that leads to them.
+fn linked_notes_button(id: NoteId, count: usize, cx: &App) -> impl IntoElement + use<> {
+    let button = Button::new("status-links")
+        .icon(Lucide::Link)
+        .label(count.to_string())
+        .ghost()
+        .xsmall()
+        .tooltip(tr_app(cx, AppText::LinkedNotes))
+        .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, cx| {
+            let menu = linked_note_items(menu, id, LinkPlace::MainWindow, cx);
+            let link = PopupMenuItem::new(tr_app(cx, AppText::LinkToNote))
+                .icon(Icon::new(Lucide::Link))
+                .on_click(move |_, _, cx| note_actions::request_link_picker(id, cx));
+            menu.when(count > 0, PopupMenu::separator).item(link)
+        });
+    div()
+        .debug_selector(|| "status-links".into())
+        .flex_none()
+        .child(button)
 }
 
 impl MainWindow {
@@ -1641,6 +1701,7 @@ impl Render for MainWindow {
             .on_action(cx.listener(Self::on_focus_title))
             .on_action(cx.listener(Self::on_set_color))
             .on_action(cx.listener(Self::on_open_palette))
+            .on_action(cx.listener(Self::on_link_to_note))
             .child(title_bar)
             .child(
                 div().flex_1().min_h_0().child(
@@ -1665,9 +1726,7 @@ impl Render for MainWindow {
                 ),
             )
             .child(status_bar)
-            .when_some(self.palette.clone(), |this, palette| {
-                this.child(div().absolute().inset_0().child(palette))
-            })
+            .children(self.palette.as_ref().map(PaletteOverlay::element))
     }
 }
 
