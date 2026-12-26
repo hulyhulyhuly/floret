@@ -903,13 +903,8 @@ impl AppState {
             crate::commands::install_app_menu(locale, cx);
         }
 
-        if old.theme != self.config.theme
-            || old.ui_scale != self.config.ui_scale
-            || old.ui_font_family != self.config.ui_font_family
-            || old.editor_font_family != self.config.editor_font_family
-        {
-            crate::theme::sync_theme(&self.config, Some(cx.window_appearance()), cx);
-        }
+        // Only touches what differs.
+        crate::theme::sync_theme(&self.config, Some(cx.window_appearance()), cx);
 
         if old.hotkeys != self.config.hotkeys {
             for failure in crate::platform_runtime::apply_hotkeys(&self.config.hotkeys, cx) {
@@ -1399,8 +1394,10 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
+    use floret_core::config::ThemePreference;
     use floret_core::storage::NoteStore as _;
-    use gpui_kit::{AppContext as _, TestAppContext};
+    use gpui_kit::component::ActiveTheme as _;
+    use gpui_kit::{AppContext as _, TestAppContext, px};
 
     use super::*;
     use crate::test_app::{TestApp, close};
@@ -1435,6 +1432,24 @@ mod tests {
         );
         registry.finish_open(WindowSlot::Settings, None);
         assert!(registry.is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn what_the_settings_say_about_looks_shows_at_once(cx: &mut TestAppContext) {
+        let app = TestApp::start(&[], cx);
+        let change = |change: fn(&mut AppConfig), cx: &mut TestAppContext| {
+            let state = app.state.clone();
+            assert!(state.update(cx, |state, cx| state.change_config(change, cx)));
+        };
+        change(|config| config.theme = ThemePreference::Dark, cx);
+        assert!(cx.read(|cx| cx.theme().is_dark()));
+        change(|config| config.theme = ThemePreference::Light, cx);
+        assert!(!cx.read(|cx| cx.theme().is_dark()));
+        change(|config| config.ui_scale = 1.5, cx);
+        assert_eq!(cx.read(|cx| cx.theme().font_size), px(24.));
+        change(|config| config.paper_tint = 2., cx);
+        let tint = cx.read(|cx| crate::theme::stationery(cx).tint);
+        assert!((tint - 2.).abs() < f32::EPSILON);
     }
 
     #[gpui_kit::test]
