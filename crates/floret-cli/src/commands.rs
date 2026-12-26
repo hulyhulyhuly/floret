@@ -4,9 +4,10 @@ use std::io::Read;
 
 use chrono::{DateTime, Utc};
 use floret_core::CoreError;
-use floret_core::links::linked_notes;
+use floret_core::links::LinkGraph;
 use floret_core::markdown::{list_tasks, toggle_task_checkbox};
 use floret_core::model::{CategoryName, Note, NoteId, display_order};
+use floret_core::search::SearchQuery;
 use floret_core::storage::{DeleteMode, MAX_IMPORT_BYTES, NoteStore as _};
 use floret_platform::single_instance::InstanceMessage;
 use serde::Serialize;
@@ -16,7 +17,7 @@ use crate::args::{
     AppendArgs, CategoryCommand, Command, CreateArgs, LinkCommand, ListArgs, NoteCommand,
     TaskCommand, TileCommand, UpdateArgs,
 };
-use crate::context::{Context, NotifyMode, read_body_source, read_stdin_bounded};
+use crate::context::{Context, LinkEnds, NotifyMode, read_body_source, read_stdin_bounded};
 use crate::error::{CliError, CliResult, ErrorKind};
 use crate::output::{
     LinkView, NoteDetail, NoteSummary, Report, ShortIds, TaskView, VersionSummary, layer_name,
@@ -135,14 +136,15 @@ fn cmd_note_list(args: &ListArgs, ctx: &Context) -> CliResult<Report> {
     } else {
         args.category.as_deref().map(str::trim)
     };
-    let search = args.search.as_deref().unwrap_or("");
+    let search = SearchQuery::parse(args.search.as_deref().unwrap_or(""));
+    let links = search.links_among(&notes);
 
     notes.retain(|note| {
         note.in_category(category_filter)
             && (!args.pinned || note.pinned)
             && args.color.is_none_or(|color| note.color == color)
             && (!args.tile_open || note.tile_open)
-            && note.matches_query(search)
+            && search.matches(note, &links)
     });
     notes.sort_by(display_order);
 
@@ -739,10 +741,17 @@ fn cmd_link(cmd: LinkCommand, ctx: &Context) -> CliResult<Report> {
 fn cmd_link_list(query: &str, ctx: &Context) -> CliResult<Report> {
     let (id, notes) = ctx.resolve_note(query)?;
     let short_ids = ShortIds::for_notes(&notes);
-    let links: Vec<LinkView> = linked_notes(&notes, id)
+    let links = LinkGraph::of(&notes)
+        .linked_with(id)
         .iter()
-        .map(|linked| LinkView::new(linked, &short_ids))
-        .collect();
+        .map(|linked| {
+            Ok(LinkView::new(
+                linked,
+                resolved(&notes, linked.id)?,
+                &short_ids,
+            ))
+        })
+        .collect::<CliResult<Vec<_>>>()?;
     let text = link_table(&links);
     let json = json!({
         "note": NoteSummary::new(resolved(&notes, id)?, &short_ids),
@@ -758,55 +767,61 @@ fn cmd_link_add(
     label: Option<&str>,
     ctx: &Context,
 ) -> CliResult<Report> {
-    let (id, target_id, notes) = ctx.resolve_link(query, target_query)?;
-    let short_ids = ShortIds::for_notes(&notes);
-    let target = resolved(&notes, target_id)?;
-    let (stored, changed) = ctx
-        .store
-        .update_note::<CliError>(id, |note| Ok(note.link_to(target_id, label)?))?;
+    let ends = ctx.resolve_link(query, target_query)?;
+    let (stored, changed) = ctx.store.update_note::<CliError>(ends.id, |note| {
+        note.forget_links(|id| !ends.existing.contains(&id));
+        Ok(note.link_to(ends.target, label)?)
+    })?;
     let verb = if changed { "linked" } else { "already linked" };
-    Ok(link_report(verb, &stored, target, changed, &short_ids, ctx))
+    link_report(verb, &stored, &ends, changed, ctx)
 }
 
 fn cmd_link_remove(query: &str, target_query: &str, ctx: &Context) -> CliResult<Report> {
-    let (id, target_id, notes) = ctx.resolve_link(query, target_query)?;
-    let short_ids = ShortIds::for_notes(&notes);
-    let target = resolved(&notes, target_id)?;
-    let (stored, changed) = ctx
-        .store
-        .update_note::<CliError>(id, |note| Ok(note.unlink_from(target_id)))?;
+    let ends = ctx.resolve_link(query, target_query)?;
+    let (stored, changed) = ctx.store.update_note::<CliError>(ends.id, |note| {
+        note.forget_links(|id| !ends.existing.contains(&id));
+        Ok(note.unlink_from(ends.target))
+    })?;
     let verb = if changed { "unlinked" } else { "not linked" };
-    let mut report = link_report(verb, &stored, target, changed, &short_ids, ctx);
-    if target.is_linked_to(id) {
-        let (from, to) = (short_ids.of(target_id), short_ids.of(id));
+    let mut report = link_report(verb, &stored, &ends, changed, ctx)?;
+    let short_ids = ShortIds::for_notes(&ends.notes);
+    let (id, target) = (short_ids.of(ends.id), short_ids.of(ends.target));
+    if report.json["linked_in_text"] == true {
         report.text.push_str(&format!(
-            "{from} links to {to}; `link remove {from} {to}` takes that link back\n"
+            "the text of {id} links to {target}; only an edit takes that link back\n"
+        ));
+    }
+    if resolved(&ends.notes, ends.target)?.is_linked_to(ends.id) {
+        report.text.push_str(&format!(
+            "{target} links to {id}; `link remove {target} {id}` takes that link back\n"
         ));
     }
     Ok(report)
 }
 
 /// Tells the app about a link, unless nothing changed, and describes the notes at
-/// both ends. `verb` says what happened.
+/// both ends, the first one as it is `stored` now. `verb` says what happened.
 fn link_report(
     verb: &str,
     stored: &Note,
-    target: &Note,
+    ends: &LinkEnds,
     changed: bool,
-    short_ids: &ShortIds,
     ctx: &Context,
-) -> Report {
+) -> CliResult<Report> {
     let gui_notified = changed && ctx.notify_best_effort(&InstanceMessage::Reload);
-    let note = NoteSummary::new(stored, short_ids);
-    let target = NoteSummary::new(target, short_ids);
+    let short_ids = ShortIds::for_notes(&ends.notes);
+    let note = NoteSummary::new(stored, &short_ids);
+    let target = NoteSummary::new(resolved(&ends.notes, ends.target)?, &short_ids);
+    let linked_in_text = LinkGraph::of(&ends.notes).is_in_text(ends.id, ends.target, &ends.notes);
     let text = link_line(verb, &note, &target, gui_notified);
     let json = json!({
         "note": note,
         "target": target,
         "changed": changed,
+        "linked_in_text": linked_in_text,
         "gui_notified": gui_notified,
     });
-    Report::new(json, text)
+    Ok(Report::new(json, text))
 }
 
 // ----- helpers ---------------------------------------------------------

@@ -8,7 +8,7 @@
 use std::io::{self, Write};
 
 use chrono::{DateTime, Utc};
-use floret_core::links::{LinkDirection, LinkedNote};
+use floret_core::links::{LinkDirection, LinkOrigin, LinkedNote};
 use floret_core::markdown::TaskItem;
 use floret_core::model::{Note, NoteColor, NoteId};
 use floret_core::storage::NoteVersion;
@@ -189,16 +189,27 @@ impl From<TaskItem> for TaskView {
 #[derive(Debug, Serialize)]
 pub struct LinkView {
     pub direction: LinkDirection,
+    pub origin: LinkOrigin,
     pub label: Option<String>,
     pub note: NoteSummary,
 }
 
 impl LinkView {
-    pub fn new(linked: &LinkedNote<'_>, short_ids: &ShortIds) -> Self {
+    /// `note` is the one that `linked` names.
+    pub fn new(linked: &LinkedNote, note: &Note, short_ids: &ShortIds) -> Self {
         Self {
             direction: linked.direction,
-            label: linked.label.map(str::to_owned),
-            note: NoteSummary::new(linked.note, short_ids),
+            origin: linked.origin,
+            label: linked.label.clone(),
+            note: NoteSummary::new(note, short_ids),
+        }
+    }
+
+    fn label_text(&self) -> &str {
+        match (&self.label, self.origin) {
+            (Some(label), _) => label,
+            (None, LinkOrigin::Stored) => "-",
+            (None, LinkOrigin::Text) => "(in the text)",
         }
     }
 }
@@ -333,12 +344,7 @@ pub fn link_table(links: &[LinkView]) -> String {
         return "No links.\n".to_owned();
     }
     let id_width = column_width("ID", links.iter().map(|link| link.note.short_id.as_str()));
-    let label_width = column_width(
-        "LABEL",
-        links
-            .iter()
-            .map(|link| link.label.as_deref().unwrap_or("-")),
-    );
+    let label_width = column_width("LABEL", links.iter().map(LinkView::label_text));
     let mut text = format!(
         "{:id_width$}  {:9}  {:label_width$}  TITLE\n",
         "ID", "DIRECTION", "LABEL"
@@ -348,7 +354,7 @@ pub fn link_table(links: &[LinkView]) -> String {
             "{:id_width$}  {:9}  {:label_width$}  {}\n",
             link.note.short_id,
             direction_name(link.direction),
-            link.label.as_deref().unwrap_or("-"),
+            link.label_text(),
             link.note.display_title(),
         ));
     }

@@ -14,7 +14,7 @@
 //! for that tile is marked, which also tells the direction.
 
 use floret_core::i18n::TextKey;
-use floret_core::links::{LinkDirection, linked_notes};
+use floret_core::links::LinkDirection;
 use floret_core::model::{Note, NoteId};
 use floret_platform::window_ext::{self, WindowCapabilities};
 use gpui_kit::base::Popup;
@@ -373,18 +373,20 @@ impl LinkStrip {
     fn render_chips(&self, cx: &App) -> Vec<AnyElement> {
         let untitled = tr(cx, TextKey::Untitled);
         let shown = self.links.read(cx).shown();
-        linked_notes(self.app.read(cx).notes(), self.note_id)
-            .into_iter()
+        let state = self.app.read(cx);
+        let linked = state.linked_with(self.note_id).iter();
+        linked
+            .filter_map(|linked| Some((linked, state.note(linked.id)?)))
             .enumerate()
-            .map(|(index, linked)| {
-                let id = linked.note.id;
+            .map(|(index, (linked, note))| {
+                let id = linked.id;
                 let arrow = match linked.direction {
                     LinkDirection::Outgoing => "→",
                     LinkDirection::Incoming => "←",
                     LinkDirection::Both => "↔",
                 };
-                let title = linked.note.display_title(untitled);
-                let hint = match linked.label {
+                let title = note.display_title(untitled);
+                let hint = match &linked.label {
                     Some(label) => format!("{arrow} {label}: {title}"),
                     None => format!("{arrow} {title}"),
                 };
@@ -574,7 +576,7 @@ fn link_items(menu: PopupMenu, source: NoteId, window: &Window, cx: &App) -> Pop
         // Menus keep 8 px off the window's edges and have a border.
         .max_h(window.viewport_size().height - px(18.));
     let can_gather =
-        WindowCapabilities::current().placement && !linked_notes(state.notes(), source).is_empty();
+        WindowCapabilities::current().placement && !state.linked_with(source).is_empty();
     let menu = linked.chain(others).fold(empty, |menu, (note, is_linked)| {
         let target = note.id;
         menu.item(

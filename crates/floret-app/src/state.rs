@@ -14,6 +14,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use floret_core::config::{AppConfig, ZoomStep, ui_scale_percent};
 use floret_core::i18n::{Locale, TextKey};
+use floret_core::links::{FoundNote, LinkTarget, LinkedNote};
 use floret_core::model::{CategoryName, Note, NoteColor, NoteGeometry, NoteId, NoteKind, ViewMode};
 use floret_core::storage::{AppDirs, DeleteMode, FsNoteStore, WriterHold};
 use floret_core::{CoreError, Result};
@@ -396,6 +397,21 @@ impl AppState {
 
     pub fn note(&self, id: NoteId) -> Option<&Note> {
         self.library.note(id)
+    }
+
+    /// Every note that is linked with `id`, as seen from there.
+    pub fn linked_with(&self, id: NoteId) -> &[LinkedNote] {
+        self.library.linked_with(id)
+    }
+
+    /// The note that a link in the text of `source` leads to.
+    pub fn find_linked(&self, target: &LinkTarget, source: NoteId) -> FoundNote {
+        self.library.find_linked(target, source)
+    }
+
+    /// Changes whenever [`Self::find_linked`] may answer something else than before.
+    pub fn links_version(&self) -> u64 {
+        self.library.links_version()
     }
 
     pub fn active_note_id(&self) -> Option<NoteId> {

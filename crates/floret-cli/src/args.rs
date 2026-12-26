@@ -16,8 +16,8 @@ const VERSION_HELP: &str = "Version to use: its `saved_at` time as `note history
 
 const SEARCH_HELP: &str = "Search query; every clause must match (case-insensitive): words, \
      \"quoted phrases\", #tag or tag:x, color:gray, is:pinned, is:tile, has:todo|open|done, \
-     cat:x or category:x. A leading - negates (-v excludes notes containing v); quote to search \
-     literally (the quotes must reach floret-cli, e.g. '\"-v\"')";
+     has:links, links:<id>, cat:x or category:x. A leading - negates (-v excludes notes \
+     containing v); quote to search literally (the quotes must reach floret-cli, e.g. '\"-v\"')";
 
 /// `what` and the colors there are.
 fn color_help(what: &str) -> String {

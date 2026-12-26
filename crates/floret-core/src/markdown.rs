@@ -11,6 +11,8 @@ use markdown::mdast::{ListItem, Node};
 
 pub use format::{FormatAction, apply_format};
 
+use crate::links;
+
 /// Maximum characters of a derived note title, excluding the ellipsis.
 pub const TITLE_MAX_CHARS: usize = 80;
 
@@ -219,6 +221,16 @@ pub fn extract_local_images(source: &str) -> Vec<String> {
     out
 }
 
+/// The source of the text node spanning `start..end`.
+///
+/// markdown-rs starts a node that opens with a backslash escape *after* the
+/// backslash. An odd run of backslashes before `start` means one was left out.
+pub(crate) fn text_source(source: &str, start: usize, end: usize) -> &str {
+    let before = source.get(..start).unwrap_or_default();
+    let backslashes = before.len() - before.trim_end_matches('\\').len();
+    source.get(start - backslashes % 2..end).unwrap_or_default()
+}
+
 /// Collects the text of leaf blocks in document order, descending through
 /// containers (lists, quotes, tables) so their items stay separate.
 fn leaf_block_texts(root: &Node) -> Vec<String> {
@@ -266,7 +278,7 @@ fn leaf_block_texts(root: &Node) -> Vec<String> {
 /// hard breaks become newlines instead of gluing words together.
 fn push_inline_text(node: &Node, out: &mut String) {
     match node {
-        Node::Text(text) => out.push_str(&text.value),
+        Node::Text(text) => out.push_str(&links::without_brackets(&text.value)),
         Node::InlineCode(code) => out.push_str(&code.value),
         Node::InlineMath(math) => out.push_str(&math.value),
         Node::Break(_) => out.push('\n'),
@@ -283,7 +295,7 @@ fn push_inline_text(node: &Node, out: &mut String) {
     }
 }
 
-fn truncate_chars(text: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_chars(text: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }

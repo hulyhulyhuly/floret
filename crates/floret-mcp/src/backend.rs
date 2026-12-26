@@ -10,6 +10,7 @@
 //! Library callers default to [`NoopNotifier`]; `floret-cli mcp`, which owns the
 //! IPC transport, injects a real notifier with [`McpService::with_notifier`].
 
+use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
@@ -17,8 +18,9 @@ use std::sync::{Arc, PoisonError, RwLock};
 use chrono::{DateTime, Utc};
 use floret_core::CoreError;
 use floret_core::config::AppConfig;
-use floret_core::links::linked_notes;
+use floret_core::links::LinkGraph;
 use floret_core::model::{CategoryName, Note, NoteColor, NoteId, display_order};
+use floret_core::search::SearchQuery;
 use floret_core::storage::{AppDirs, DeleteMode, FsNoteStore, MAX_IMPORT_BYTES, NoteStore as _};
 
 use crate::error::{ErrorKind, ServiceError, ServiceResult};
@@ -313,13 +315,14 @@ impl McpService {
         let mut notes = self.notes()?;
         let short_ids = ShortIds::for_notes(&notes);
         let category = filter.category.as_deref().map(str::trim);
-        let search = filter.search.as_deref().unwrap_or("");
+        let search = SearchQuery::parse(filter.search.as_deref().unwrap_or(""));
+        let links = search.links_among(&notes);
         notes.retain(|note| {
             note.in_category(category)
                 && filter.color.is_none_or(|color| note.color == color)
                 && filter.pinned.is_none_or(|pinned| note.pinned == pinned)
                 && filter.tile_open.is_none_or(|open| note.tile_open == open)
-                && note.matches_query(search)
+                && search.matches(note, &links)
         });
         notes.sort_by(display_order);
         let total = notes.len();
@@ -347,10 +350,17 @@ impl McpService {
     pub fn list_links(&self, query: &str) -> ServiceResult<LinkList> {
         let (id, notes) = self.find(query)?;
         let short_ids = ShortIds::for_notes(&notes);
-        let links: Vec<LinkRow> = linked_notes(&notes, id)
+        let links = LinkGraph::of(&notes)
+            .linked_with(id)
             .iter()
-            .map(|linked| LinkRow::new(linked, short_ids))
-            .collect();
+            .map(|linked| {
+                Ok(LinkRow::new(
+                    linked,
+                    resolved(&notes, linked.id)?,
+                    short_ids,
+                ))
+            })
+            .collect::<ServiceResult<Vec<_>>>()?;
         Ok(LinkList {
             note: NoteSummary::new(resolved(&notes, id)?, short_ids),
             total: links.len(),
@@ -711,15 +721,20 @@ impl McpService {
         let listing = self.on_library(|library| Ok(library.store.list_all()?))?;
         let id = resolve_note_id(query, listing.ids())?;
         let target_id = resolve_note_id(target_query, listing.ids())?;
+        let existing: HashSet<NoteId> = listing.ids().collect();
         let notes = listing.into_notes_with(&[id, target_id])?;
         let short_ids = ShortIds::for_notes(&notes);
         let target = NoteSummary::new(resolved(&notes, target_id)?, short_ids);
-        let (stored, changed) = self.update_stored(id, |note| change(note, target_id))?;
+        let (stored, changed) = self.update_stored(id, |note| {
+            note.forget_links(|id| !existing.contains(&id));
+            change(note, target_id)
+        })?;
         let gui_notified = changed && self.notify(&ChangeEvent::Reload);
         Ok(LinkChanged {
             note: NoteSummary::new(&stored, short_ids),
             target,
             changed,
+            linked_in_text: LinkGraph::of(&notes).is_in_text(id, target_id, &notes),
             gui_notified,
         })
     }
@@ -828,7 +843,7 @@ pub fn append_body(body: &str, addition: &str, separator: &str) -> String {
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use floret_core::links::{LinkDirection, MAX_LABEL_CHARS};
+    use floret_core::links::{LinkDirection, LinkOrigin, MAX_LABEL_CHARS};
     use floret_core::model::NoteKind;
     use floret_core::storage::{MOVED_MARKER_FILE_NAME, migrate_data_dir};
     use tempfile::TempDir;
@@ -1564,6 +1579,38 @@ mod tests {
         service.delete_note(&log, None).expect("delete");
         service.delete_note(&plan, None).expect("delete");
         assert_eq!(linked(&idea), []);
+    }
+
+    #[test]
+    fn links_in_the_text_are_listed_and_searched_but_not_removed() {
+        let (_home, service, _events) = service();
+        let [idea, plan, _log] =
+            ["see [[Plan]]", "Plan", "Log"].map(|body| create(&service, body).summary.id);
+        let origin = || service.list_links(&idea).expect("list").links[0].origin;
+        assert_eq!(origin(), LinkOrigin::Text);
+
+        let linked = service.link_notes(&idea, &plan, None).expect("link");
+        assert!(linked.changed && linked.linked_in_text);
+        assert_eq!(origin(), LinkOrigin::Stored);
+        let back = service.link_notes(&plan, &idea, None).expect("link");
+        assert!(back.changed && !back.linked_in_text);
+        service.unlink_notes(&plan, &idea).expect("unlink");
+        let unlinked = service.unlink_notes(&idea, &plan).expect("unlink");
+        assert!(unlinked.changed && unlinked.linked_in_text);
+        assert_eq!(origin(), LinkOrigin::Text);
+
+        let found = |search: String| -> Vec<String> {
+            let filter = NoteFilter {
+                search: Some(search),
+                ..NoteFilter::default()
+            };
+            let list = service.list_notes(&filter).expect("list");
+            let mut ids: Vec<String> = list.notes.into_iter().map(|note| note.id).collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(found("has:links".into()), [idea.clone(), plan.clone()]);
+        assert_eq!(found(format!("links:{plan}")), [idea]);
     }
 
     #[test]

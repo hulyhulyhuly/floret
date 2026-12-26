@@ -8,7 +8,8 @@
 //! [`SearchQuery`] parses plain terms, quoted phrases (`"exact phrase"`),
 //! negated clauses (`-draft`, `-#tag`, `-color:gray`) and structured filters
 //! (`#tag`, `tag:`, `color:`, `is:pinned`, `is:tile`, `has:todo`, `has:open`,
-//! `has:done`, `cat:`, `category:`) with zero extra dependencies. Unknown
+//! `has:done`, `has:links`, `links:`, `cat:`, `category:`) with zero extra
+//! dependencies. Unknown
 //! `key:value` tokens such as `12:30`, `std::io` or `https://example.com` fall
 //! back to plain text search so ordinary queries never break.
 
@@ -16,7 +17,9 @@ use std::collections::{HashMap, HashSet};
 
 use markdown::mdast::Node;
 
-use crate::model::{Note, NoteColor};
+use crate::links::LinkGraph;
+use crate::markdown::text_source;
+use crate::model::{NOTE_ID_PREFIX_MIN_LEN, Note, NoteColor};
 
 /// Extracts unique, lowercase-normalized tags from a Markdown note body in
 /// deterministic order (YAML front matter first, then inline `#tag` tokens in
@@ -84,6 +87,8 @@ pub fn collect_tags<'a>(notes: impl IntoIterator<Item = &'a Note>) -> Vec<(Strin
 ///   `note.tile_open`)
 /// - Tasks: `has:todo` (any GFM task item), `has:open` (unchecked `- [ ]`),
 ///   `has:done` (checked `- [x]` / `- [X]`)
+/// - Links: `has:links` (linked with any other note, in either direction),
+///   `links:0193a4b2` (linked with a note whose id begins like this)
 /// - Categories: `cat:work`, `category:"my work"` (case-insensitive exact
 ///   match on `note.category`; `cat:""` matches uncategorized notes)
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -107,6 +112,9 @@ enum Predicate {
     HasTodo,
     HasOpen,
     HasDone,
+    HasLinks,
+    /// Lowercase hex digits, without hyphens.
+    LinkedWith(String),
     Category(String),
 }
 
@@ -139,8 +147,23 @@ impl SearchQuery {
         })
     }
 
-    /// Evaluates every clause against `note`.
-    pub fn matches(&self, note: &Note) -> bool {
+    /// The links between `notes`, for [`Self::matches`], if the query asks for any.
+    pub fn links_among(&self, notes: &[Note]) -> LinkGraph {
+        let asks = self.clauses.iter().any(|clause| {
+            matches!(
+                clause.predicate,
+                Predicate::HasLinks | Predicate::LinkedWith(_)
+            )
+        });
+        if asks {
+            LinkGraph::of(notes)
+        } else {
+            LinkGraph::default()
+        }
+    }
+
+    /// Evaluates every clause against `note`. `links` are those of the whole library.
+    pub fn matches(&self, note: &Note, links: &LinkGraph) -> bool {
         if self.clauses.is_empty() {
             return true;
         }
@@ -156,6 +179,11 @@ impl SearchQuery {
                 Predicate::Color(color) => note.color == *color,
                 Predicate::IsPinned => note.pinned,
                 Predicate::IsTile => note.tile_open,
+                Predicate::HasLinks => !links.linked_with(note.id).is_empty(),
+                Predicate::LinkedWith(prefix) => links
+                    .linked_with(note.id)
+                    .iter()
+                    .any(|linked| linked.id.short(prefix.len()) == *prefix),
                 Predicate::Category(target) => {
                     let cat = category_lower.get_or_insert_with(|| note.category.to_lowercase());
                     cat == target
@@ -350,16 +378,6 @@ fn walk_inline_for_tags(
             }
         }
     }
-}
-
-/// The source of the text node spanning `start..end`.
-///
-/// markdown-rs starts a node that opens with a backslash escape *after* the
-/// backslash. An odd run of backslashes before `start` means one was left out.
-fn text_source(source: &str, start: usize, end: usize) -> &str {
-    let before = source.get(..start).unwrap_or_default();
-    let backslashes = before.len() - before.trim_end_matches('\\').len();
-    source.get(start - backslashes % 2..end).unwrap_or_default()
 }
 
 /// For every `#` that the Markdown `source` of a text node contributes to its
@@ -1082,8 +1100,10 @@ fn parse_key_value_predicate(key: &str, val_raw: &str) -> Option<Predicate> {
             "todo" => Some(Predicate::HasTodo),
             "open" => Some(Predicate::HasOpen),
             "done" => Some(Predicate::HasDone),
+            "links" => Some(Predicate::HasLinks),
             _ => None,
         },
+        "links" => parse_id_prefix(&val).map(Predicate::LinkedWith),
         "cat" | "category" => {
             if val.is_empty() && !was_quoted {
                 None
@@ -1093,6 +1113,14 @@ fn parse_key_value_predicate(key: &str, val_raw: &str) -> Option<Predicate> {
         }
         _ => None,
     }
+}
+
+/// The beginning of a note's id, as [`crate::model::resolve_note_id`] takes it.
+fn parse_id_prefix(raw: &str) -> Option<String> {
+    let digits = raw.trim().replace('-', "").to_ascii_lowercase();
+    let is_id = (NOTE_ID_PREFIX_MIN_LEN..=32).contains(&digits.len())
+        && digits.bytes().all(|byte| byte.is_ascii_hexdigit());
+    is_id.then_some(digits)
 }
 
 /// The name of a color or its code. Here the code needs its `#`: `color:bed`
@@ -1128,6 +1156,11 @@ fn unquote_inline(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whether `query` finds a `note` that is linked with no other one.
+    fn matches(query: &str, note: &Note) -> bool {
+        SearchQuery::parse(query).matches(note, &LinkGraph::default())
+    }
 
     // ----- Tag extraction -----
 
@@ -1276,25 +1309,48 @@ mod tests {
     }
 
     #[test]
+    fn query_filters_by_links() {
+        let mut notes: Vec<Note> = ["see [[Plan]]", "Plan", "alone", "links to the plan"]
+            .map(sample_note)
+            .into();
+        let plan = notes[1].id;
+        notes[3].link_to(plan, None).expect("linked");
+        let found = |query: &str| -> Vec<bool> {
+            let query = SearchQuery::parse(query);
+            let links = query.links_among(&notes);
+            let found = notes.iter().map(|note| query.matches(note, &links));
+            found.collect()
+        };
+        assert_eq!(found("has:links"), [true, true, false, true]);
+        assert_eq!(found("-HAS:LINKS"), [false, false, true, false]);
+        for id in [plan.to_string(), plan.short(32), plan.short(31)] {
+            assert_eq!(found(&format!("links:{id}")), [true, false, false, true]);
+        }
+        // Neither an id nor the beginning of one.
+        for text in ["links:", "links:abc", "links:plan"] {
+            assert_eq!(found(text), [false; 4], "{text}");
+        }
+    }
+
+    #[test]
     fn empty_and_plain_queries_remain_backward_compatible() {
         let mut note = sample_note("# Gro**ceries**\n\nBuy MILK and eggs");
         note.category = "Home".into();
         note.title_override = Some("Weekend Shopping".into());
 
-        let empty = SearchQuery::parse("   ");
-        assert!(empty.is_empty());
-        assert!(empty.matches(&note));
+        assert!(SearchQuery::parse("   ").is_empty());
+        assert!(matches("   ", &note));
 
-        assert!(SearchQuery::parse("milk").matches(&note));
-        assert!(SearchQuery::parse("EGGS milk").matches(&note));
-        assert!(SearchQuery::parse("shopping").matches(&note));
-        assert!(SearchQuery::parse("home").matches(&note));
-        assert!(!SearchQuery::parse("milk bread").matches(&note));
+        assert!(matches("milk", &note));
+        assert!(matches("EGGS milk", &note));
+        assert!(matches("shopping", &note));
+        assert!(matches("home", &note));
+        assert!(!matches("milk bread", &note));
 
         // Terms must not span field boundaries.
         let mut boundary = sample_note("tail");
         boundary.title_override = Some("head".into());
-        assert!(!SearchQuery::parse("headtail").matches(&boundary));
+        assert!(!matches("headtail", &boundary));
     }
 
     #[test]
@@ -1302,33 +1358,33 @@ mod tests {
         let note = sample_note("# Plan\n\nShip the exact phrase soon, not a rough draft.");
         let other = sample_note("# Plan\n\nExact words in a different phrase.");
 
-        assert!(SearchQuery::parse("\"exact phrase\"").matches(&note));
-        assert!(!SearchQuery::parse("\"exact phrase\"").matches(&other));
+        assert!(matches("\"exact phrase\"", &note));
+        assert!(!matches("\"exact phrase\"", &other));
 
-        assert!(SearchQuery::parse("plan -rough").matches(&other));
-        assert!(!SearchQuery::parse("plan -draft").matches(&note));
-        assert!(!SearchQuery::parse("-\"exact phrase\"").matches(&note));
-        assert!(SearchQuery::parse("-\"exact phrase\"").matches(&other));
+        assert!(matches("plan -rough", &other));
+        assert!(!matches("plan -draft", &note));
+        assert!(!matches("-\"exact phrase\"", &note));
+        assert!(matches("-\"exact phrase\"", &other));
 
         // Unclosed quote still matches while typing.
-        assert!(SearchQuery::parse("\"exact phr").matches(&note));
+        assert!(matches("\"exact phr", &note));
 
         // Escaped quote inside phrase.
         let quoted = sample_note("He said \"hello\" loudly");
-        assert!(SearchQuery::parse("\"said \\\"hello\\\"\"").matches(&quoted));
+        assert!(matches("\"said \\\"hello\\\"\"", &quoted));
 
         // Quoted filter syntax searches literally.
         let literal = sample_note("Use color:yellow in search");
-        assert!(SearchQuery::parse("\"color:yellow\"").matches(&literal));
+        assert!(matches("\"color:yellow\"", &literal));
         let mut blue_literal = sample_note("Use color:yellow in search");
         blue_literal.color = NoteColor::Blue;
-        assert!(SearchQuery::parse("\"color:yellow\"").matches(&blue_literal));
-        assert!(!SearchQuery::parse("color:yellow").matches(&blue_literal));
+        assert!(matches("\"color:yellow\"", &blue_literal));
+        assert!(!matches("color:yellow", &blue_literal));
 
         // Standalone `-` and CLI flags `--release` stay plain text.
         let cli = sample_note("cargo build --release - fast");
-        assert!(SearchQuery::parse("--release").matches(&cli));
-        assert!(SearchQuery::parse("build - fast").matches(&cli));
+        assert!(matches("--release", &cli));
+        assert!(matches("build - fast", &cli));
     }
 
     #[test]
@@ -1338,20 +1394,19 @@ mod tests {
         let code_only = sample_note("`#rust` and color #fff");
 
         for q in ["#rust", "#RUST", "tag:rust", "tag:#Rust", "tag:\"rust\""] {
-            let query = SearchQuery::parse(q);
-            assert!(query.matches(&fm), "{q} should match front matter");
-            assert!(query.matches(&inline), "{q} should match inline");
-            assert!(!query.matches(&code_only), "{q} must not match code span");
+            assert!(matches(q, &fm), "{q} should match front matter");
+            assert!(matches(q, &inline), "{q} should match inline");
+            assert!(!matches(q, &code_only), "{q} must not match code span");
         }
 
-        assert!(SearchQuery::parse("#設計").matches(&inline));
-        assert!(SearchQuery::parse("-#work").matches(&inline));
-        assert!(!SearchQuery::parse("-#work").matches(&fm));
-        assert!(!SearchQuery::parse("-tag:rust").matches(&fm));
-        assert!(SearchQuery::parse("-tag:rust").matches(&code_only));
+        assert!(matches("#設計", &inline));
+        assert!(matches("-#work", &inline));
+        assert!(!matches("-#work", &fm));
+        assert!(!matches("-tag:rust", &fm));
+        assert!(matches("-tag:rust", &code_only));
 
         // Hex color in search falls back to plain text so users can still find it.
-        assert!(SearchQuery::parse("#fff").matches(&code_only));
+        assert!(matches("#fff", &code_only));
     }
 
     #[test]
@@ -1361,19 +1416,19 @@ mod tests {
             let name = color.to_string();
             let mut note = sample_note("body");
             note.color = color;
-            assert!(SearchQuery::parse(&format!("color:{name}")).matches(&note));
-            assert!(SearchQuery::parse(&format!("COLOR:{}", name.to_uppercase())).matches(&note));
-            assert!(!SearchQuery::parse(&format!("-color:{name}")).matches(&note));
+            assert!(matches(&format!("color:{name}"), &note));
+            assert!(matches(&format!("COLOR:{}", name.to_uppercase()), &note));
+            assert!(!matches(&format!("-color:{name}"), &note));
         }
 
         let mut yellow = sample_note("body");
         yellow.color = NoteColor::Yellow;
-        assert!(SearchQuery::parse("-color:gray").matches(&yellow));
-        assert!(!SearchQuery::parse("color:gray").matches(&yellow));
+        assert!(matches("-color:gray", &yellow));
+        assert!(!matches("color:gray", &yellow));
 
         // A word that happens to be made of hex digits is still text.
         let garden = sample_note("choose a color:bed or border");
-        assert!(SearchQuery::parse("color:bed").matches(&garden));
+        assert!(matches("color:bed", &garden));
     }
 
     #[test]
@@ -1384,13 +1439,13 @@ mod tests {
         let mut tile = sample_note("tile");
         tile.tile_open = true;
 
-        assert!(SearchQuery::parse("is:pinned").matches(&pinned));
-        assert!(!SearchQuery::parse("is:pinned").matches(&plain));
-        assert!(SearchQuery::parse("-is:pinned").matches(&plain));
+        assert!(matches("is:pinned", &pinned));
+        assert!(!matches("is:pinned", &plain));
+        assert!(matches("-is:pinned", &plain));
 
-        assert!(SearchQuery::parse("is:tile").matches(&tile));
-        assert!(!SearchQuery::parse("is:tile").matches(&plain));
-        assert!(SearchQuery::parse("-is:tile").matches(&plain));
+        assert!(matches("is:tile", &tile));
+        assert!(!matches("is:tile", &plain));
+        assert!(matches("-is:tile", &plain));
     }
 
     #[test]
@@ -1400,23 +1455,23 @@ mod tests {
         let done_only = sample_note("- [x] shipped\n- [X] verified\n");
         let mixed = sample_note("- [ ] open item\n- [x] done item\n");
 
-        assert!(!SearchQuery::parse("has:todo").matches(&no_tasks));
-        assert!(SearchQuery::parse("has:todo").matches(&open_only));
-        assert!(SearchQuery::parse("has:todo").matches(&done_only));
-        assert!(SearchQuery::parse("has:todo").matches(&mixed));
+        assert!(!matches("has:todo", &no_tasks));
+        assert!(matches("has:todo", &open_only));
+        assert!(matches("has:todo", &done_only));
+        assert!(matches("has:todo", &mixed));
 
-        assert!(!SearchQuery::parse("has:open").matches(&no_tasks));
-        assert!(SearchQuery::parse("has:open").matches(&open_only));
-        assert!(!SearchQuery::parse("has:open").matches(&done_only));
-        assert!(SearchQuery::parse("has:open").matches(&mixed));
+        assert!(!matches("has:open", &no_tasks));
+        assert!(matches("has:open", &open_only));
+        assert!(!matches("has:open", &done_only));
+        assert!(matches("has:open", &mixed));
 
-        assert!(!SearchQuery::parse("has:done").matches(&no_tasks));
-        assert!(!SearchQuery::parse("has:done").matches(&open_only));
-        assert!(SearchQuery::parse("has:done").matches(&done_only));
-        assert!(SearchQuery::parse("has:done").matches(&mixed));
+        assert!(!matches("has:done", &no_tasks));
+        assert!(!matches("has:done", &open_only));
+        assert!(matches("has:done", &done_only));
+        assert!(matches("has:done", &mixed));
 
-        assert!(SearchQuery::parse("has:todo -has:open").matches(&done_only));
-        assert!(!SearchQuery::parse("has:todo -has:open").matches(&mixed));
+        assert!(matches("has:todo -has:open", &done_only));
+        assert!(!matches("has:todo -has:open", &mixed));
     }
 
     #[test]
@@ -1427,14 +1482,14 @@ mod tests {
         my_work.category = "My Work".into();
         let uncategorized = sample_note("inbox");
 
-        assert!(SearchQuery::parse("cat:work").matches(&work));
-        assert!(!SearchQuery::parse("cat:work").matches(&my_work));
-        assert!(SearchQuery::parse("category:\"my work\"").matches(&my_work));
-        assert!(SearchQuery::parse("cat:\"MY WORK\"").matches(&my_work));
-        assert!(!SearchQuery::parse("-cat:work").matches(&work));
-        assert!(SearchQuery::parse("-cat:work").matches(&my_work));
-        assert!(SearchQuery::parse("cat:\"\"").matches(&uncategorized));
-        assert!(!SearchQuery::parse("cat:\"\"").matches(&work));
+        assert!(matches("cat:work", &work));
+        assert!(!matches("cat:work", &my_work));
+        assert!(matches("category:\"my work\"", &my_work));
+        assert!(matches("cat:\"MY WORK\"", &my_work));
+        assert!(!matches("-cat:work", &work));
+        assert!(matches("-cat:work", &my_work));
+        assert!(matches("cat:\"\"", &uncategorized));
+        assert!(!matches("cat:\"\"", &work));
     }
 
     #[test]
@@ -1442,13 +1497,13 @@ mod tests {
         let note = sample_note(
             "Meeting at 12:30, see std::io and http://example.com/a:b plus foo:bar and color:plaid",
         );
-        assert!(SearchQuery::parse("12:30").matches(&note));
-        assert!(SearchQuery::parse("std::io").matches(&note));
-        assert!(SearchQuery::parse("http://example.com/a:b").matches(&note));
-        assert!(SearchQuery::parse("foo:bar").matches(&note));
-        assert!(SearchQuery::parse("color:plaid").matches(&note));
-        assert!(!SearchQuery::parse("-12:30").matches(&note));
-        assert!(!SearchQuery::parse("99:99").matches(&note));
+        assert!(matches("12:30", &note));
+        assert!(matches("std::io", &note));
+        assert!(matches("http://example.com/a:b", &note));
+        assert!(matches("foo:bar", &note));
+        assert!(matches("color:plaid", &note));
+        assert!(!matches("-12:30", &note));
+        assert!(!matches("99:99", &note));
     }
 
     #[test]
@@ -1461,10 +1516,9 @@ mod tests {
         let mut wrong_color = matching.clone();
         wrong_color.color = NoteColor::Gray;
 
-        let query =
-            SearchQuery::parse("#rust color:blue is:pinned has:open category:\"my work\" -draft");
-        assert!(query.matches(&matching));
-        assert!(!query.matches(&wrong_color));
+        let query = "#rust color:blue is:pinned has:open category:\"my work\" -draft";
+        assert!(matches(query, &matching));
+        assert!(!matches(query, &wrong_color));
     }
 
     #[test]
@@ -1561,7 +1615,7 @@ mod tests {
             assert_eq!(extract_tags(&body), vec![tag], "{tag}");
             let query = format!("#{tag}");
             assert!(SearchQuery::parse(&query).has_tag_filter(tag), "{tag}");
-            assert!(SearchQuery::parse(&query).matches(&sample_note(&body)));
+            assert!(matches(&query, &sample_note(&body)));
             assert_eq!(toggle_tag_in_query("", tag), query);
         }
     }
@@ -1592,7 +1646,7 @@ mod tests {
         // An escaped backslash leaves a literal `#` glued to a `\`.
         assert!(extract_tags("\\\\#tag").is_empty());
         assert_eq!(extract_tags("\\\\ #tag"), vec!["tag"]);
-        assert!(!SearchQuery::parse("#channel").matches(&sample_note("\\#channel")));
+        assert!(!matches("#channel", &sample_note("\\#channel")));
     }
 
     #[test]

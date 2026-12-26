@@ -14,6 +14,7 @@ pub mod markdown;
 pub mod model;
 pub mod search;
 pub mod storage;
+pub mod url;
 
 pub use error::{CoreError, Result};
 pub use fuzzy::fuzzy_score;

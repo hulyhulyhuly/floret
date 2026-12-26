@@ -811,6 +811,7 @@ mod tests {
                 "note": idea,
                 "target": plan,
                 "changed": changed,
+                "linked_in_text": false,
                 "gui_notified": changed,
             })
         };
@@ -821,7 +822,12 @@ mod tests {
                 changed(false),
                 json!({
                     "note": plan,
-                    "links": [{ "direction": "incoming", "label": "next", "note": idea }],
+                    "links": [{
+                        "direction": "incoming",
+                        "origin": "stored",
+                        "label": "next",
+                        "note": idea,
+                    }],
                     "total": 1,
                 }),
                 changed(true),

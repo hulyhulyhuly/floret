@@ -1,6 +1,7 @@
 //! Runtime context shared by every `floret-cli` subcommand: resolved
 //! folders, open store and optional IPC bridge to a running Floret app.
 
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -72,6 +73,15 @@ pub struct Context {
     pub notify_mode: NotifyMode,
 }
 
+/// The two ends of a link that a command names, and the library they are from.
+pub struct LinkEnds {
+    pub id: NoteId,
+    pub target: NoteId,
+    pub notes: Vec<Note>,
+    /// Every note there is, also the ones that cannot be read right now.
+    pub existing: HashSet<NoteId>,
+}
+
 impl Context {
     /// Resolves config and data folders the same way the GUI does, opens the
     /// store and prepares IPC notifications.
@@ -127,15 +137,16 @@ impl Context {
     }
 
     /// As [`Self::resolve_note`], for the two ends of a link.
-    pub fn resolve_link(
-        &self,
-        query: &str,
-        target_query: &str,
-    ) -> CliResult<(NoteId, NoteId, Vec<Note>)> {
+    pub fn resolve_link(&self, query: &str, target_query: &str) -> CliResult<LinkEnds> {
         let listing = self.store.list_all()?;
         let id = resolve_note_id(query, listing.ids())?;
         let target = resolve_note_id(target_query, listing.ids())?;
-        Ok((id, target, listing.into_notes_with(&[id, target])?))
+        Ok(LinkEnds {
+            id,
+            target,
+            existing: listing.ids().collect(),
+            notes: listing.into_notes_with(&[id, target])?,
+        })
     }
 }
 

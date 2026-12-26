@@ -622,6 +622,7 @@ fn links_can_be_added_listed_and_removed() {
             "note": idea_note,
             "target": plan_note,
             "changed": changed,
+            "linked_in_text": false,
             "gui_notified": gui_notified,
         })
     };
@@ -651,7 +652,12 @@ fn links_can_be_added_listed_and_removed() {
         link(&["list", &idea]),
         json!({
             "note": idea_note,
-            "links": [{ "direction": "outgoing", "label": "-next", "note": plan_note }],
+            "links": [{
+                "direction": "outgoing",
+                "origin": "stored",
+                "label": "-next",
+                "note": plan_note,
+            }],
             "total": 1,
         }),
         "the notes themselves, with their `updated_at`, are as before"
@@ -687,9 +693,67 @@ fn links_can_be_added_listed_and_removed() {
     let ambiguous = (Some(3), json!("ambiguous"));
     assert_eq!(refused(&["remove", &idea, &plan[..4]]), ambiguous);
 
+    // What the text says, only the text can take back.
+    run_json(&["note", "update", &idea, "--body", "Idea for [[plan]]"]);
+    let table = stdout_str(&run(&["link", "list", &idea]));
+    assert!(table.contains("(in the text)"), "{table}");
+    let listed = link(&["list", &plan])["links"][0].clone();
+    assert_eq!(
+        [&listed["direction"], &listed["origin"], &listed["label"]],
+        [&json!("incoming"), &json!("text"), &Value::Null]
+    );
+    let not_removed = link(&["remove", &idea, &plan]);
+    assert_eq!(
+        (&not_removed["changed"], &not_removed["linked_in_text"]),
+        (&json!(false), &json!(true))
+    );
+    let text = stdout_str(&run(&["link", "remove", &idea, &plan]));
+    let hint = format!("the text of {idea_short} links to {plan_short}");
+    assert!(text.contains(&hint), "{text}");
+    let found = |query: &str| -> Vec<Value> {
+        let found = run_json(&["note", "search", query]);
+        let notes = found["notes"].as_array().expect("notes");
+        notes.iter().map(|note| note["id"].clone()).collect()
+    };
+    assert_eq!(found("has:links").len(), 2);
+    assert_eq!(found(&format!("links:{idea}")), [json!(plan)]);
+    assert_eq!(found("-has:links"), [] as [Value; 0]);
+
     link(&["add", &idea, &plan]);
     run_json(&["note", "delete", &plan, "--permanent"]);
     assert_eq!(link(&["list", &idea])["links"], json!([]));
+}
+
+/// A link to a deleted note stays, as the note may come back from the trash, until
+/// somebody changes the links of the note.
+#[test]
+fn changing_links_drops_those_to_deleted_notes() {
+    let data = tempfile::tempdir().expect("data");
+    let base = [
+        "--data-dir",
+        data.path().to_str().expect("utf8 path"),
+        "--no-notify",
+        "--json",
+    ];
+    let run = |args: &[&str]| json_stdout(&run_cli(&[&base[..], args].concat(), None));
+    let [idea, plan, log] = ["Idea", "Plan", "Log"].map(|body| {
+        let created = run(&["note", "create", "--body", body]);
+        created["note"]["id"].as_str().expect("id").to_owned()
+    });
+    let metadata = data.path().join("meta").join(format!("{idea}.json"));
+    let stored = || -> usize {
+        let text = std::fs::read_to_string(&metadata).expect("metadata");
+        let metadata: Value = serde_json::from_str(&text).expect("json");
+        metadata["links"].as_array().map_or(0, Vec::len)
+    };
+
+    run(&["link", "add", &idea, &plan]);
+    run(&["note", "delete", &plan, "--permanent"]);
+    assert_eq!(stored(), 1);
+    run(&["link", "add", &idea, &log]);
+    assert_eq!(stored(), 1);
+    run(&["link", "remove", &idea, &log]);
+    assert_eq!(stored(), 0);
 }
 
 #[test]

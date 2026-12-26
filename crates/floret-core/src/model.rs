@@ -443,14 +443,6 @@ impl Note {
         category.is_none_or(|category| self.category == category)
     }
 
-    /// Structured and full-text search; see [`crate::search::SearchQuery`].
-    ///
-    /// Plain terms match case-insensitively across the display title, body and
-    /// category in any order, and a blank query matches every note.
-    pub fn matches_query(&self, query: &str) -> bool {
-        crate::search::SearchQuery::parse(query).matches(self)
-    }
-
     /// Replaces the body and bumps `updated_at`.
     pub fn set_body(&mut self, body: impl Into<String>) {
         self.body = body.into();
@@ -474,23 +466,18 @@ pub fn display_order(a: &Note, b: &Note) -> Ordering {
         .then_with(|| b.id.cmp(&a.id))
 }
 
-/// Filters `notes` with [`Note::in_category`] and [`Note::matches_query`] and
-/// sorts the result by [`display_order`].
+/// Filters `notes`, which are all there are, with [`Note::in_category`] and a
+/// [`SearchQuery`](crate::search::SearchQuery), and sorts the result by
+/// [`display_order`].
 ///
-/// Pure and allocation-light, so the UI can run it on its in-memory note list
-/// on every keystroke instead of going back to disk.
-pub fn search_notes(
-    notes: impl IntoIterator<Item = Note>,
-    query: &str,
-    category: Option<&str>,
-) -> Vec<Note> {
-    let parsed = crate::search::SearchQuery::parse(query);
-    let mut found: Vec<Note> = notes
-        .into_iter()
-        .filter(|note| note.in_category(category) && parsed.matches(note))
-        .collect();
-    found.sort_by(display_order);
-    found
+/// Plain terms match case-insensitively across the display title, body and category in
+/// any order, and a blank query matches every note.
+pub fn search_notes(mut notes: Vec<Note>, query: &str, category: Option<&str>) -> Vec<Note> {
+    let query = crate::search::SearchQuery::parse(query);
+    let links = query.links_among(&notes);
+    notes.retain(|note| note.in_category(category) && query.matches(note, &links));
+    notes.sort_by(display_order);
+    notes
 }
 
 #[cfg(test)]
@@ -839,35 +826,39 @@ mod tests {
         assert!(!note.in_category(Some("")));
     }
 
+    fn matches(note: &Note, query: &str) -> bool {
+        !search_notes(vec![note.clone()], query, None).is_empty()
+    }
+
     #[test]
     fn query_matching_is_case_insensitive_and_order_independent() {
         let mut note = Note::new("# Groceries\n\nBuy MILK and eggs");
         note.category = "Home".into();
         note.title_override = Some("Weekend Shopping".into());
 
-        assert!(note.matches_query(""));
-        assert!(note.matches_query("   "));
-        assert!(note.matches_query("milk"));
-        assert!(note.matches_query("EGGS milk"));
-        assert!(note.matches_query("shopping"), "matches the override title");
-        assert!(note.matches_query("home"), "matches the category");
-        assert!(note.matches_query("groceries"));
-        assert!(!note.matches_query("bread"));
-        assert!(!note.matches_query("milk bread"), "every term must match");
+        assert!(matches(&note, ""));
+        assert!(matches(&note, "   "));
+        assert!(matches(&note, "milk"));
+        assert!(matches(&note, "EGGS milk"));
+        assert!(matches(&note, "shopping"), "matches the override title");
+        assert!(matches(&note, "home"), "matches the category");
+        assert!(matches(&note, "groceries"));
+        assert!(!matches(&note, "bread"));
+        assert!(!matches(&note, "milk bread"), "every term must match");
     }
 
     #[test]
     fn query_matches_markup_free_title_and_cjk() {
         let note = Note::new("# Gro**ceries**\n\n買牛奶");
-        assert!(note.matches_query("groceries"), "title has markup stripped");
-        assert!(note.matches_query("牛奶"));
+        assert!(matches(&note, "groceries"), "title has markup stripped");
+        assert!(matches(&note, "牛奶"));
     }
 
     #[test]
     fn query_terms_do_not_span_field_boundaries() {
         let mut note = Note::new("tail");
         note.title_override = Some("head".into());
-        assert!(!note.matches_query("headtail"));
+        assert!(!matches(&note, "headtail"));
     }
 
     fn note_at(body: &str, minutes: i64, pinned: bool) -> Note {

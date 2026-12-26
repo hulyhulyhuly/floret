@@ -7,7 +7,6 @@
 
 use std::time::Duration;
 
-use floret_core::links::linked_notes;
 use floret_core::model::{NoteId, NoteKind};
 use floret_platform::placement::{self, ScreenRect, UserInput};
 use floret_platform::window_ext::{self, RawWindowHandle};
@@ -46,11 +45,15 @@ fn tile_handle(id: NoteId, cx: &mut App) -> Option<RawWindowHandle> {
 /// `window`, and opens those that are closed.
 pub(super) fn gather_linked_tiles(source: NoteId, window: &mut Window, cx: &mut App) {
     let state = FloretAppGlobal::state(cx);
-    let linked: Vec<_> = linked_notes(state.read(cx).notes(), source)
-        .into_iter()
-        // Those pinned to the desktop stay behind other windows.
-        .map(|linked| (linked.note.id, linked.note.kind != NoteKind::Tile))
-        .collect();
+    let linked: Vec<_> = {
+        let state = state.read(cx);
+        let linked = state.linked_with(source).iter();
+        linked
+            .filter_map(|linked| state.note(linked.id))
+            // Those pinned to the desktop stay behind other windows.
+            .map(|note| (note.id, note.kind != NoteKind::Tile))
+            .collect()
+    };
     for (id, _) in &linked {
         if !state.read(cx).windows.tile_windows.contains_key(id) {
             // Not `open_tile_window`: on macOS its tile takes the focus later than

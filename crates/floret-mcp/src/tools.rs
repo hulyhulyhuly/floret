@@ -58,9 +58,9 @@ const LAYER_ENUM: [&str; 3] = ["normal", "always-on-top", "desktop"];
 const SEARCH_SYNTAX: &str = "Structured query; every clause must match (case-insensitive). \
     Words and \"quoted phrases\" match text in the title, body or category. A leading - negates \
     any clause (-draft, -#tag). Filters: #tag or tag:x, color:gray, is:pinned, is:tile, \
-    has:todo (any task), has:open, has:done, cat:x or category:\"my x\" (cat:\"\" is \
-    uncategorized). Quote to search literally: \"-v\" finds the text -v, while -v excludes \
-    every note containing v.";
+    has:todo (any task), has:open, has:done, has:links, links:<id> (linked with that note), \
+    cat:x or category:\"my x\" (cat:\"\" is uncategorized). Quote to search literally: \"-v\" \
+    finds the text -v, while -v excludes every note containing v.";
 
 /// The schema of a [`NoteColor`]. The choices are in the description, not in
 /// `enum` and `pattern`: together they would need `anyOf`, which several

@@ -1,15 +1,24 @@
 //! Links between notes: "this idea led to that plan".
 //!
-//! A link starts at one note, which it is stored with, and names the other one by
-//! its id, so neither a new title nor an edit breaks it. What leads *to* a note is
-//! not stored anywhere: it is looked up among all notes, which callers have in
-//! memory anyway.
+//! There are two ways to make one. The user links a note to another, which is stored
+//! with the first one, as [`Note::links`], and names the other by its id, so neither a
+//! new title nor an edit breaks it. Or they write it into the text, by title or by id;
+//! see [`LinkTarget`]. What leads *to* a note is not stored anywhere: [`LinkGraph`]
+//! works it out from all notes, which callers have in memory anyway.
 //!
 //! The note at the other end may be gone, because deleting a note changes no other
-//! one. Such a link stays where it is, as the note may come back from the trash,
-//! but whatever shows links leaves it out.
+//! one. Whatever shows links leaves such a link out. It stays stored, as the note may
+//! come back from the trash, until the user changes the links of the note it starts at
+//! ([`Note::forget_links`]).
+
+mod graph;
+mod text;
 
 use serde::{Deserialize, Deserializer, Serialize};
+
+pub use graph::{FoundNote, LinkDirection, LinkGraph, LinkOrigin, LinkedNote};
+pub(crate) use text::without_brackets;
+pub use text::{LinkTarget, markdown_link, with_plain_links};
 
 use crate::error::{CoreError, Result};
 use crate::model::{Note, NoteId};
@@ -27,27 +36,6 @@ pub struct NoteLink {
     /// What the link means to the user, such as "next".
     #[serde(default)]
     pub label: Option<String>,
-}
-
-/// Which way a link goes, as seen from the note one is looking at.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LinkDirection {
-    /// To the other note.
-    Outgoing,
-    /// From the other note.
-    Incoming,
-    /// Each note links to the other one.
-    Both,
-}
-
-/// A note at the other end of a link.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct LinkedNote<'a> {
-    pub note: &'a Note,
-    pub direction: LinkDirection,
-    /// The label of the outgoing link, else that of the incoming one.
-    pub label: Option<&'a str>,
 }
 
 impl Note {
@@ -89,53 +77,14 @@ impl Note {
     pub fn is_linked_to(&self, target: NoteId) -> bool {
         self.links.iter().any(|link| link.target == target)
     }
-}
 
-/// The notes that are linked with `id`, each of them once: first those it links to,
-/// in the order the links were made, then those that only link to it, in the order
-/// of `notes`.
-pub fn linked_notes(notes: &[Note], id: NoteId) -> Vec<LinkedNote<'_>> {
-    let Some(this) = notes.iter().find(|note| note.id == id) else {
-        return Vec::new();
-    };
-    let mut linked: Vec<LinkedNote<'_>> = this
-        .links
-        .iter()
-        .filter(|link| link.target != id)
-        .filter_map(|link| {
-            let note = notes.iter().find(|note| note.id == link.target)?;
-            let back = link_between(note, id);
-            Some(LinkedNote {
-                note,
-                direction: match back {
-                    Some(_) => LinkDirection::Both,
-                    None => LinkDirection::Outgoing,
-                },
-                label: link
-                    .label
-                    .as_deref()
-                    .or_else(|| back.and_then(|link| link.label.as_deref())),
-            })
-        })
-        .collect();
-    linked.extend(
-        notes
-            .iter()
-            .filter(|note| note.id != id && !this.is_linked_to(note.id))
-            .filter_map(|note| {
-                let link = link_between(note, id)?;
-                Some(LinkedNote {
-                    note,
-                    direction: LinkDirection::Incoming,
-                    label: link.label.as_deref(),
-                })
-            }),
-    );
-    linked
-}
-
-fn link_between(from: &Note, to: NoteId) -> Option<&NoteLink> {
-    from.links.iter().find(|link| link.target == to)
+    /// Drops the links to notes that `is_gone` says do not exist. Nobody sees these, so
+    /// they could not be taken back, but they count towards [`MAX_LINKS`].
+    ///
+    /// Belongs before a change to the links, and nowhere else: a note can come back.
+    pub fn forget_links(&mut self, is_gone: impl Fn(NoteId) -> bool) {
+        self.links.retain(|link| !is_gone(link.target));
+    }
 }
 
 /// The trimmed label, or `None` for a blank one.
@@ -193,18 +142,6 @@ mod tests {
         (0..count).map(|n| Note::new(format!("Note {n}"))).collect()
     }
 
-    /// Who is linked with note `id`, as positions in `notes`.
-    fn seen_from(notes: &[Note], id: usize) -> Vec<(usize, LinkDirection, Option<&str>)> {
-        let position = |id: NoteId| notes.iter().position(|note| note.id == id);
-        linked_notes(notes, notes[id].id)
-            .into_iter()
-            .map(|linked| {
-                let position = position(linked.note.id).expect("one of the notes");
-                (position, linked.direction, linked.label)
-            })
-            .collect()
-    }
-
     #[test]
     fn linking_again_changes_only_the_label() {
         let mut notes = notes(2);
@@ -250,37 +187,17 @@ mod tests {
     }
 
     #[test]
-    fn links_are_seen_from_both_ends() {
-        use LinkDirection::{Both, Incoming, Outgoing};
-
-        let mut notes = notes(4);
-        let ids: Vec<NoteId> = notes.iter().map(|note| note.id).collect();
-        notes[0].link_to(ids[2], Some("plan")).expect("linked");
-        notes[0].link_to(ids[1], None).expect("linked");
-        notes[1].link_to(ids[0], Some("idea")).expect("linked");
-        notes[3].link_to(ids[0], None).expect("linked");
-
-        assert_eq!(
-            seen_from(&notes, 0),
-            [
-                (2, Outgoing, Some("plan")),
-                (1, Both, Some("idea")),
-                (3, Incoming, None),
-            ]
-        );
-        assert_eq!(seen_from(&notes, 1), [(0, Both, Some("idea"))]);
-        assert_eq!(seen_from(&notes, 2), [(0, Incoming, Some("plan"))]);
-        assert_eq!(seen_from(&notes, 3), [(0, Outgoing, None)]);
-        assert!(linked_notes(&notes, NoteId::new()).is_empty());
-    }
-
-    #[test]
-    fn a_deleted_note_is_left_out_but_not_forgotten() {
-        let mut notes = notes(2);
-        let deleted = NoteId::new();
-        notes[0].link_to(deleted, None).expect("linked");
-        assert!(seen_from(&notes, 0).is_empty());
-        assert!(notes[0].is_linked_to(deleted), "it may come back");
+    fn links_to_deleted_notes_make_room_for_others() {
+        let mut note = Note::new("");
+        for _ in 0..MAX_LINKS {
+            note.link_to(NoteId::new(), None).expect("room left");
+        }
+        let kept = note.links[3].target;
+        assert!(note.link_to(NoteId::new(), None).is_err());
+        note.forget_links(|id| id != kept);
+        assert_eq!(note.links.len(), 1);
+        assert!(note.link_to(NoteId::new(), None).expect("room again"));
+        assert!(note.is_linked_to(kept));
     }
 
     #[test]
