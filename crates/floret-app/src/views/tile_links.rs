@@ -36,7 +36,7 @@ use gpui_kit::{
     div, ease_out_quint, px,
 };
 
-use crate::actions::LinkToNote;
+use crate::actions::{LinkToNote, ToggleTileShade};
 use crate::assets::Lucide;
 use crate::state::{AppState, FloretAppGlobal, LinkChange};
 use crate::text::{AppText, tr, tr_app};
@@ -478,8 +478,10 @@ impl LinkStrip {
     /// A chip for each note linked with this one.
     fn render_chips(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let shown = self.links.read(cx).shown();
-        linked_rows(self.note_id, self.app.read(cx))
-            .into_iter()
+        let rows = linked_rows(self.note_id, self.app.read(cx));
+        // A part of the only chip says more than the menu for those without room.
+        let may_shrink = rows.len() == 1;
+        rows.into_iter()
             .enumerate()
             .map(|(index, row)| {
                 let id = row.id;
@@ -487,16 +489,24 @@ impl LinkStrip {
                     .debug_selector(move || format!("linked-note-{index}"))
                     .ghost()
                     .xsmall()
-                    .flex_none()
+                    .map(|this| {
+                        if may_shrink {
+                            this.flex_shrink(1.).min_w_0()
+                        } else {
+                            this.flex_none()
+                        }
+                    })
                     .selected(shown == Some(id))
                     .accessibility_label(row.hint.clone())
                     .tooltip(row.hint)
                     .child(
                         h_flex()
+                            .min_w_0()
                             .gap_1()
-                            .child(Icon::new(arrow(row.direction)).xsmall())
+                            .child(Icon::new(arrow(row.direction)).xsmall().flex_none())
                             .child(
                                 div()
+                                    .min_w_0()
                                     .max_w(ui_rems(CHIP_TITLE_WIDTH))
                                     .truncate()
                                     .child(row.title),
@@ -541,12 +551,22 @@ impl LinkStrip {
                 let more = Button::new("more-links")
                     .label(format!("+{hidden}"))
                     .ghost()
-                    .xsmall()
-                    .tooltip(tr_app(cx, AppText::LinkedNotes))
-                    .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, window, cx| {
-                        let menu = fitted_menu(menu, window);
-                        linked_note_items(menu, note_id, LinkPlace::Tile, cx)
-                    });
+                    .xsmall();
+                let more = if self.is_over_title {
+                    // A rolled-up tile is too low for a menu, but not its strip.
+                    more.tooltip(tr_app(cx, AppText::ExpandTile))
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(Box::new(ToggleTileShade), cx);
+                        })
+                        .into_any_element()
+                } else {
+                    more.tooltip(tr_app(cx, AppText::LinkedNotes))
+                        .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, window, cx| {
+                            let menu = fitted_menu(menu, window);
+                            linked_note_items(menu, note_id, LinkPlace::Tile, cx)
+                        })
+                        .into_any_element()
+                };
                 this.child(
                     div()
                         .debug_selector(|| "more-links".into())
@@ -873,8 +893,8 @@ mod tests {
     use gpui_kit::{AnyWindowHandle, Modifiers, TestAppContext, VisualTestContext, point, size};
 
     use super::*;
-    use crate::actions::ToggleTileShade;
     use crate::test_app::{TestApp, act_and_type, bounds, click, close, resize, view};
+    use crate::views::TITLE_BAR_START_PADDING;
     use crate::views::tile::TileView;
 
     /// Anywhere but in the window that a drag started in.
@@ -1313,6 +1333,32 @@ mod tests {
             state.windows.tile_windows.contains_key(&app.notes[1])
         });
         assert!(is_open);
+    }
+
+    #[gpui_kit::test]
+    fn a_rolled_up_tile_unrolls_for_links_without_room(cx: &mut TestAppContext) {
+        let (app, tiles) = start(&["source", "first target", "second one"], cx);
+        link(&app, 0, 1, cx);
+        link(&app, 0, 2, cx);
+        let is_rolled_up = |cx: &mut TestAppContext| {
+            app.state
+                .read_with(cx, |state, _| state.note(app.notes[0]).unwrap().shaded)
+        };
+        let width = px(TITLE_BAR_START_PADDING + 288.);
+        resize(tiles[0], size(width, px(200.)), cx);
+        cx.dispatch_action(tiles[0], ToggleTileShade);
+        cx.run_until_parked();
+        assert!(is_rolled_up(cx));
+
+        let badge = bounds(tiles[0], "link-badge", cx).expect("drawn");
+        click(tiles[0], badge.center(), cx);
+        cx.run_until_parked();
+        let more = bounds(tiles[0], "more-links", cx).expect("drawn");
+        assert!(more.right() <= badge.left());
+        click(tiles[0], more.center(), cx);
+        cx.run_until_parked();
+        assert!(!is_rolled_up(cx));
+        assert!(bounds(tiles[0], "tile-title", cx).is_some());
     }
 
     #[gpui_kit::test]

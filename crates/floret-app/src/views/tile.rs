@@ -1551,9 +1551,10 @@ mod tests {
         assert!(has_room(px(320.), 16.));
         // Bigger text needs a wider tile.
         assert!(!has_room(px(320.), 24.));
-        // As wide as tiles are at first, one has room for both badges.
+        // Beside the traffic lights of macOS, both badges need a wider tile than at first.
         let both = TASK_BADGE_WIDTH + LINK_BADGE_WIDTH;
-        assert!(has_room_for_badges(both, px(320.), px(16.)));
+        let at_first = NoteGeometry::default().width + TITLE_BAR_START_PADDING - 12.;
+        assert!(has_room_for_badges(both, px(at_first), px(16.)));
     }
 
     #[test]
