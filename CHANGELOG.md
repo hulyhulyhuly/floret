@@ -14,6 +14,7 @@ The section of a version is also the text of its release on GitHub.
   is not 100 %.
 - A tile on a second monitor comes back to its place after a restart. It opened in the
   middle of the main screen before, and far too big.
+- Windows that open on a second monitor with another scale have the right size.
 
 ## [1.0.0] - 2026-12-25
 
