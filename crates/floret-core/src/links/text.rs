@@ -200,16 +200,16 @@ fn scan(source: &str) -> Vec<WikiLink> {
     let mut at = 0;
     while at < source.len() {
         let rest = &source[at..];
-        if rest.starts_with("[[") {
-            if let Some((len, title, text)) = scan_brackets(rest) {
-                links.push(WikiLink {
-                    range: at..at + len,
-                    title,
-                    text,
-                });
-                at += len;
-                continue;
-            }
+        if rest.starts_with("[[")
+            && let Some((len, title, text)) = scan_brackets(rest)
+        {
+            links.push(WikiLink {
+                range: at..at + len,
+                title,
+                text,
+            });
+            at += len;
+            continue;
         }
         at += match rest.as_bytes()[0] {
             b'\\' => 1 + rest[1..].chars().next().map_or(0, char::len_utf8),

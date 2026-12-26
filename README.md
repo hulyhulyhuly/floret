@@ -59,6 +59,10 @@ and see [Install](#install) for what to do with it.
 - **GitHub Alerts**: `> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`,
   `> [!WARNING]` and `> [!CAUTION]` render as tinted callouts with an icon and
   a localized title.
+- **Links between notes**: write `[[Title of a note]]`, or `[[Title|other words]]`,
+  or paste what *Copy Link* in the menu of a note gives you, which keeps leading there
+  when the title changes. `Ctrl/Cmd+L` links a note to any other one without a change
+  to its text. The status bar shows the linked notes, in both directions.
 - **Command palette / quick switcher** (`Ctrl/Cmd+J`): fuzzy search over notes
   and built-in commands. Start with `>` to list commands only.
 - **Task progress badges**: notes with checklists show how many tasks are done,
@@ -105,7 +109,8 @@ and see [Install](#install) for what to do with it.
 - **Experiments** (off until you switch them on under *Settings → Desktop Tiles*):
   - *Links between tiles*: drag the link icon at the bottom of a tile onto another
     one. Linked tiles light up together and open each other, and the menu of the
-    icon gathers them side by side.
+    icon gathers them side by side. A rolled-up tile has a badge with the number of
+    its links instead.
   - *Snapping tiles*: a tile that you let go near another one, or near the edge of
     the screen, lines up with it.
 
@@ -526,6 +531,8 @@ of them. Matching ignores case. The same syntax works in
 | `is:tile` | are open as a desktop tile |
 | `has:todo` | have any task item |
 | `has:open` / `has:done` | have an unchecked / a checked task item |
+| `has:links` | are linked with another note, in either direction |
+| `links:01a2b31f` | are linked with the note of this id (or a unique prefix of at least 4 digits) |
 | `cat:work`, `category:"my work"` | are in this category (whole name) |
 | `cat:""` | have no category |
 
@@ -573,9 +580,8 @@ floret-cli mcp [--read-only]
   note that was edited since you read it. An editor in the app with unsaved text
   still wins over a change made elsewhere (see
   [Cross-process concurrency](docs/ARCHITECTURE.md#cross-process-concurrency)).
-- **Links between notes** (experimental): `link list`, `link add` and `link remove`
-  work in any case, but tiles show links only if *Settings → Desktop Tiles →
-  Experiments* is on.
+- **Links between notes**: `link list` shows those in both directions, and also those
+  in the text of notes. `link add` and `link remove` leave the text alone.
 
 **[docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md)** describes the setup of each AI tool
 and compares the CLI with the MCP server.
@@ -605,6 +611,8 @@ view the full in-app shortcut reference in *Settings → Shortcuts*.
 | `Ctrl/Cmd+P` | Pin or unpin note | Main window |
 | `Ctrl/Cmd+Shift+T` | Open or close note as a desktop tile | Main window |
 | `Ctrl/Cmd+Shift+C` | Copy Markdown | Main window, tile, quick note |
+| `Ctrl/Cmd+L` | Link to a note, or take the link back | Main window, tile |
+| `Ctrl/Cmd`+click | Follow a link to a note in the other kind of window | Main window, tile |
 | `Ctrl/Cmd+Alt+1`–`9`, `0` | Change note paper color (the first ten in the palette) | Main window, tile, quick note |
 | `Ctrl/Cmd+O` / `Ctrl/Cmd+E` | Import / export Markdown | Main window |
 | `Ctrl/Cmd+Shift+Backspace` | Move note to the trash | Main window, tile |

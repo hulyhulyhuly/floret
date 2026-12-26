@@ -210,7 +210,7 @@ Floret is designed so the desktop GUI, CLI, and MCP server can share one folder 
 
 ## 5. CLI vs MCP Capability Matrix
 
-Searching (`search_notes`, `list_notes` `search`, `note search`, `note list --search`) takes a structured query, not a plain word list: words and `"quoted phrases"`, `-` negation, `#tag` / `tag:`, `color:` (a name, or a code such as `color:#7c3aed`), `is:pinned|tile`, `has:todo|open|done`, `cat:` / `category:`. So `-v` returns every note **without** `v`; quote it (`"-v"`) to search literally. See [the skill](../skills/floret-notes/SKILL.md#search-syntax) for details. Category names are at most 64 characters.
+Searching (`search_notes`, `list_notes` `search`, `note search`, `note list --search`) takes a structured query, not a plain word list: words and `"quoted phrases"`, `-` negation, `#tag` / `tag:`, `color:` (a name, or a code such as `color:#7c3aed`), `is:pinned|tile`, `has:todo|open|done|links`, `links:<id>`, `cat:` / `category:`. So `-v` returns every note **without** `v`; quote it (`"-v"`) to search literally. See [the skill](../skills/floret-notes/SKILL.md#search-syntax) for details. Category names are at most 64 characters.
 
 
 | Capability | `floret-cli mcp` (MCP stdio) | `floret-cli --json` (Shell CLI) |
@@ -231,12 +231,17 @@ Searching (`search_notes`, `list_notes` `search`, `note search`, `note list --se
 | Category listing | Yes (`list_categories`) | Yes (`category list`) |
 | Category create / rename / delete | Auto-created on note save | Native (`category create/rename/delete`) |
 | Desktop tile open / close & layer | Yes (`open_tile`, `close_tile`) | Yes (`tile list`, `tile open`, `tile close`) |
-| Links between notes (experimental) | Yes (`list_links`, `link_notes`, `unlink_notes`) | Yes (`link list`, `link add`, `link remove`) |
+| Links between notes | Yes (`list_links`, `link_notes`, `unlink_notes`) | Yes (`link list`, `link add`, `link remove`) |
 | Focus note in running app | Yes (`open_note`, reports `app_not_running` offline) | Yes (`note open`) |
 | Live GUI reload notifications | Built-in IPC (disable with `--no-notify`) | Built-in IPC (disable with `--no-notify`) |
 | Shared JSON error envelope + `retryable` | Yes (`isError: true` content) | Yes (stderr JSON + exit codes `0`–`6`) |
 
-Links are experimental. A link starts at one note, leads to another, and can have a label of at most 32 characters. Desktop tiles show links only if *Settings → Desktop Tiles → Experiments* is on, but the commands and tools work without it. Links to deleted notes are kept, in case the note comes back from the trash, but not listed.
+A link starts at one note and leads to another. There are two kinds, and `origin` says which one it is:
+
+- `stored`: kept next to the text of the note. `link_notes` / `link add` make these, and they can have a label of at most 32 characters.
+- `text`: in the text itself, as `[[Title]]`, `[[Title|other words]]` or `[words](floret://note/<id>)`. Only an edit of the text makes or removes them. If one stays after `unlink_notes` / `link remove`, the answer says so with `linked_in_text`.
+
+A title in brackets means the note with that title. If several have it, the one in the same category counts, and if that is not clear either, the link leads nowhere: use the `floret://note/<id>` form, which also survives a new title. Links to deleted notes are kept, in case the note comes back from the trash, but not listed.
 
 ---
 

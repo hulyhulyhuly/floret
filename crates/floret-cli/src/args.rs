@@ -81,11 +81,11 @@ pub enum Command {
     /// Show or close notes as desktop tiles
     #[command(subcommand)]
     Tile(TileCommand),
-    /// List, add and remove links between notes (experimental)
+    /// List, add and remove links between notes
     ///
-    /// A link starts at one note and leads to another. Desktop tiles show links
-    /// only if Settings > Desktop Tiles > Experiments is on; these commands work
-    /// either way.
+    /// A link starts at one note and leads to another. It is kept next to the
+    /// text of the note, or is a part of that: [[Title]] or
+    /// [words](floret://note/ID). Only an edit of the text changes the latter.
     #[command(subcommand)]
     Link(LinkCommand),
     /// Run the Model Context Protocol (MCP) stdio server for AI agents
@@ -418,7 +418,8 @@ pub enum TileCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum LinkCommand {
-    /// List the notes linked with this one, in either direction
+    /// List the notes linked with this one, in either direction and also in
+    /// the text
     List {
         #[arg(help = ID_HELP)]
         id: String,

@@ -24,6 +24,15 @@ The section of a version is also the text of its release on GitHub.
 - *Settings → Appearance → Paper Tint* makes the paper of all notes paler or stronger.
 - `floret-cli`, the AI tools and the search take the new colors, too, and any other
   one by its code: `--color "#7c3aed"`, `color:#7c3aed`.
+- Links between notes. Write `[[Title of a note]]` in the text of another one, or
+  choose *Copy Link* in the menu of a note and paste it. A click in the preview, or in
+  a tile, leads there.
+- `Ctrl/Cmd+L`, *Link to a Note…* in the menu of a note and in the command palette:
+  links the note to any other one without a change to its text.
+- A button in the status bar shows how many notes the open one is linked with, in
+  either direction, and leads to them.
+- The search finds linked notes: `has:links`, and `links:<id>` for those linked with
+  one note.
 
 **Experiments**, which are off until you switch them on under *Settings → Desktop
 Tiles*:
@@ -31,14 +40,14 @@ Tiles*:
 - Links between tiles: drag the link icon at the bottom of a tile onto another one.
   Linked tiles light up together and open each other. A click on the icon links
   tiles without dragging, and gathers the linked ones side by side (Windows and
-  macOS).
+  macOS). A tile that is rolled up shows how many links it has.
 - Snapping tiles: a tile that you let go near another one, or near the edge of the
   screen, lines up with it (Windows and macOS).
 
 **For scripts and AI tools**
 
 - `floret-cli link` and the MCP tools `list_links`, `link_notes` and `unlink_notes`
-  work with links between notes (experimental).
+  work with links between notes. They list the links in the text of notes as well.
 
 ### Changed
 

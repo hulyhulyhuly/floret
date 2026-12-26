@@ -507,7 +507,7 @@ fn read_only_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "list_links",
-            description: "List the notes linked with a note, each with the `direction` of the link as seen from it (outgoing, incoming or both) and the `label`. Links are experimental: desktop tiles show them only if Settings > Desktop Tiles > Experiments is on, but the link tools work either way.",
+            description: "List the notes linked with a note, each with the `direction` of the link as seen from it (outgoing, incoming or both) and the `label`. `origin` is \"stored\" for links made with `link_notes`, and \"text\" for those in the Markdown of a note: `[[Title]]` or `[words](floret://note/<id>)`.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -656,7 +656,7 @@ fn write_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "link_notes",
-            description: "Link a note to another one, or change the label of that link. Does not advance `updated_at`. Experimental; see `list_links`.",
+            description: "Link a note to another one, or change the label of that link. Does not change the text or advance `updated_at`.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -677,7 +677,7 @@ fn write_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "unlink_notes",
-            description: "Remove the link from a note to another one. A link that leads the other way stays; swap the ids to remove it. Experimental; see `list_links`.",
+            description: "Remove the link from a note to another one. A link that leads the other way stays; swap the ids to remove it. So does one in the text (`linked_in_text`), which only an edit removes.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
