@@ -199,16 +199,16 @@ pub fn note_table(notes: &[NoteSummary]) -> String {
             .map(|note| note.category.as_deref().unwrap_or("-")),
     );
     let mut text = format!(
-        "{:id_width$}  {:3}  {:4}  {:6}  {:category_width$}  TITLE\n",
+        "{:id_width$}  {:3}  {:4}  {:7}  {:category_width$}  TITLE\n",
         "ID", "PIN", "TILE", "COLOR", "CATEGORY"
     );
     for note in notes {
         text.push_str(&format!(
-            "{:id_width$}  {:3}  {:4}  {:6}  {:category_width$}  {}\n",
+            "{:id_width$}  {:3}  {:4}  {:7}  {:category_width$}  {}\n",
             note.short_id,
             if note.pinned { "*" } else { "" },
             if note.tile_open { "*" } else { "" },
-            color_name(note.color),
+            note.color,
             note.category.as_deref().unwrap_or("-"),
             note.display_title(),
         ));
@@ -242,7 +242,7 @@ pub fn note_header(summary: &NoteSummary) -> String {
         summary.id,
         summary.display_title(),
         summary.category.as_deref().unwrap_or("-"),
-        color_name(summary.color),
+        summary.color,
         yes_no(summary.pinned),
         if summary.tile_open {
             format!("open ({})", layer_name(summary.layer))
@@ -306,17 +306,6 @@ pub fn task_table(tasks: &[TaskView]) -> String {
             )
         })
         .collect()
-}
-
-pub fn color_name(color: NoteColor) -> &'static str {
-    match color {
-        NoteColor::Yellow => "yellow",
-        NoteColor::Green => "green",
-        NoteColor::Blue => "blue",
-        NoteColor::Pink => "pink",
-        NoteColor::Purple => "purple",
-        NoteColor::Gray => "gray",
-    }
 }
 
 pub fn layer_name(layer: Layer) -> &'static str {
@@ -406,17 +395,11 @@ mod tests {
     }
 
     #[test]
-    fn layer_and_color_names_match_their_json_and_flags() {
+    fn layer_names_match_their_json_and_flags() {
         for layer in [Layer::Normal, Layer::AlwaysOnTop, Layer::Desktop] {
             assert_eq!(
                 serde_json::to_value(layer).expect("json"),
                 layer_name(layer)
-            );
-        }
-        for color in NoteColor::ALL {
-            assert_eq!(
-                serde_json::to_value(color).expect("json"),
-                color_name(color)
             );
         }
     }

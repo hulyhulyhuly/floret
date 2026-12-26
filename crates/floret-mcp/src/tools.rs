@@ -10,7 +10,7 @@
 //! `-32602` (`Invalid params`).
 
 use chrono::{DateTime, Utc};
-use floret_core::model::NoteColor;
+use floret_core::model::{NoteColor, PRESET_NAMES};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -50,7 +50,6 @@ const DESTRUCTIVE_ANNOTATIONS: ToolAnnotations = ToolAnnotations {
     open_world_hint: false,
 };
 
-const COLOR_ENUM: [&str; 6] = ["yellow", "green", "blue", "pink", "purple", "gray"];
 const LAYER_ENUM: [&str; 3] = ["normal", "always-on-top", "desktop"];
 
 /// The query language of [`floret_core::search`], as agents need to know it:
@@ -61,6 +60,16 @@ const SEARCH_SYNTAX: &str = "Structured query; every clause must match (case-ins
     has:todo (any task), has:open, has:done, cat:x or category:\"my x\" (cat:\"\" is \
     uncategorized). Quote to search literally: \"-v\" finds the text -v, while -v excludes \
     every note containing v.";
+
+/// The schema of a [`NoteColor`]. The choices are in the description, not in
+/// `enum` and `pattern`: together they would need `anyOf`, which several
+/// clients do not pass on to their model.
+fn color_schema(what: &str) -> Value {
+    json!({
+        "type": "string",
+        "description": format!("{what} One of {PRESET_NAMES}, or a code such as #7c3aed.")
+    })
+}
 
 /// Returns the tool catalog for `tools/list`.
 ///
@@ -383,11 +392,7 @@ fn read_only_tools() -> Vec<ToolDefinition> {
                         "type": "string",
                         "description": "Filter by category name. Pass \"\" (empty string) for uncategorized notes only."
                     },
-                    "color": {
-                        "type": "string",
-                        "enum": COLOR_ENUM,
-                        "description": "Filter by stationery color."
-                    },
+                    "color": color_schema("Filter by stationery color."),
                     "pinned": {
                         "type": "boolean",
                         "description": "Filter by pin state."
@@ -482,11 +487,7 @@ fn write_tools() -> Vec<ToolDefinition> {
                         "type": "string",
                         "description": "Optional category name (created if new; omit or leave blank for uncategorized)."
                     },
-                    "color": {
-                        "type": "string",
-                        "enum": COLOR_ENUM,
-                        "description": "Stationery color (defaults to the app's configured default)."
-                    },
+                    "color": color_schema("Stationery color (defaults to the app's configured default)."),
                     "pinned": {
                         "type": "boolean",
                         "description": "Pin the note to the top of the sidebar (default: false)."
@@ -520,11 +521,7 @@ fn write_tools() -> Vec<ToolDefinition> {
                         "type": "string",
                         "description": "Move to this category (created if new). Pass \"\" (blank) to make uncategorized."
                     },
-                    "color": {
-                        "type": "string",
-                        "enum": COLOR_ENUM,
-                        "description": "New stationery color."
-                    },
+                    "color": color_schema("New stationery color."),
                     "pinned": {
                         "type": "boolean",
                         "description": "Set pin state."
